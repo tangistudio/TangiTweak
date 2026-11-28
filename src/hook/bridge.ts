@@ -737,7 +737,9 @@ import type { PaneToast } from "../shared/wire";
     function createOverlay(info: OverlayInfo, now: boolean): void {
         const o: Overlay = { info, url: location.href, nonce: newNonce(), frame: null, ep: null, queue: [], closed: false };
         overlays.set(info.scriptId, o);
-        const first = PHASES[Math.min(...info.routes.map((r) => PHASES.indexOf(r.when || "document_end")))] || "document_end";
+        // the frame boots right away, so it's warm by the handlers' `when` (they wait for it inside, see "when" below);
+        // a full-page site's opaque frame waits, as it hides the page
+        const first = info.fullPage ? PHASES[Math.min(...info.routes.map((r) => PHASES.indexOf(r.when || "document_end")))] || "document_end" : "document_start";
         scheduleDocument(first, () => guard(() => void mountOverlay(o)), now);
     }
 

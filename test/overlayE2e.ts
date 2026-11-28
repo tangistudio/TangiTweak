@@ -44,6 +44,22 @@ export function overlayServerRoute(req: http.IncomingMessage, res: http.ServerRe
         res.end(PAGE(""));
         return true;
     }
+    if (url.pathname === "/ov-slow") {
+        // DOMContentLoaded waits 1.5 s for the blocking script; the page notes whether it had fired when the overlay's handler ran
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end(`<!doctype html><html><head><script>
+window.__dcl = false; addEventListener("DOMContentLoaded", () => (window.__dcl = true));
+addEventListener("message", (e) => { if (e.data === "TT-SLOW") window.__ran = window.__dcl ? "after" : "before"; });
+</script><script src="/ov-slow.js"></script></head><body>SLOW</body></html>`);
+        return true;
+    }
+    if (url.pathname === "/ov-slow.js") {
+        setTimeout(() => {
+            res.writeHead(200, { "content-type": "text/javascript" });
+            res.end("");
+        }, 1500);
+        return true;
+    }
     if (url.pathname === "/ov-keys") {
         res.writeHead(200, { "content-type": "text/html" });
         // the page's own shortcuts: it records every key it sees and handles Alt+P itself
@@ -477,6 +493,22 @@ export async function checkOverlays(ctx: any, mgr: any, origin: string, check: C
     const cspFrame = await overlayFrame(csp, "#box");
     check(t("a strict-CSP page still shows the overlay"), !!cspFrame);
     await csp.close();
+
+    // the frame boots before DOMContentLoaded, so it's warm when a default-`when` handler runs (after it)
+    const slowSaved = await save("s_ov_slow", `import { tweak } from "tangitweak"; tweak.onOverlay("${origin}/ov-slow", () => { parent.postMessage("TT-SLOW", "*"); });`, "overlay slow");
+    await mgr.waitForTimeout(500);
+    const slow = await ctx.newPage();
+    await slow.goto(`${origin}/ov-slow`, { waitUntil: "commit", timeout: 15000 });
+    const early = await waitFor<string>(
+        async () => (slow.frames().some((f: any) => f.url().includes("/overlay.html")) ? await slow.evaluate(() => document.readyState).catch(() => "?") : "none"),
+        (v) => v !== "none",
+        5000
+    );
+    await slow.waitForLoadState("load");
+    const ran = await waitFor<string>(() => slow.evaluate(() => String((window as any).__ran)), (v) => v !== "undefined", 5000);
+    check(t("the frame starts before DOMContentLoaded; a default-when handler still runs after it"), !slowSaved?.error && early === "loading" && ran === "after", JSON.stringify({ early, ran, error: slowSaved?.error }));
+    await slow.close();
+    await deleteTweak(send, "overlay slow");
 
     await send({ type: "setEnabled", id: "s_ov_switch", enabled: false });
     const left = await waitFor(

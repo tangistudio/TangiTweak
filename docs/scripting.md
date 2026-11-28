@@ -1570,8 +1570,10 @@ it right away, and the value survives restarts.
   the tab's top page. Overlays exist in the top frame only.
 - **One overlay per script per tab.** Every matching overlay handler of
   the script runs in the same frame, in registration order, sharing the
-  script's top-level variables. The frame is created at the earliest
-  matching `when`; a script whose routes don't match gets none.
+  script's top-level variables. The frame starts loading when the page
+  does, so it's ready by the time the handlers' `when` comes; each handler
+  still waits for its own `when` (`when: "document_start"` draws before
+  the page has parsed). A script whose routes don't match gets none.
 - **What runs there.** The whole script evaluates in the frame, but only
   its `onOverlay` handlers run: network, `onSite` and `onPage` handlers
   register nothing there (their handles work). Stores are live copies of
