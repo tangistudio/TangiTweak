@@ -399,3 +399,6 @@ body::-webkit-scrollbar-thumb:hover { background: var(--scroll-hover); }
 .toast-kind.error { background: #cf222e; }
 .toast-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toast-when { flex: none; color: var(--fg-dim); font-size: 11px; }
+.toast-history li.past .toast-text { color: var(--fg-dim); }
+.toast-history li.past .toast-kind { opacity: 0.45; }
+.toast-history li.live .toast-when { color: var(--fg); }

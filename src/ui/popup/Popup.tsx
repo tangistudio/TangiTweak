@@ -300,7 +300,7 @@ const ago = (t: number): string => {
     return `${Math.floor(s / 86400)} d ago`;
 };
 
-const STATUS: Record<string, string> = { shown: "", queued: "waiting for a tab", expired: "expired", dropped: "not shown" };
+const STATUS: Record<string, string> = { shown: "closed", queued: "waiting for a tab", expired: "expired", dropped: "not shown" };
 
 /** A tweak's recent alerts (toasts) and its tweak.every schedules. */
 function ToastFold({ scriptId, toasts, api, onChanged }: { scriptId: string; toasts: ToastActivity; api: PopupApi; onChanged: () => void }) {
@@ -345,16 +345,17 @@ function ToastFold({ scriptId, toasts, api, onChanged }: { scriptId: string; toa
             ) : (
                 <ul className="toast-history">
                     {history.map((h, i) => {
-                        const why = h.status === "dropped" && h.reason ? `not shown: ${h.reason}` : STATUS[h.status];
+                        const why = h.open ? "open" : h.status === "dropped" && h.reason ? `not shown: ${h.reason}` : STATUS[h.status];
+                        const live = h.open || h.status === "queued";
                         const text = (
                             <>
                                 <span className={`toast-kind ${h.kind ?? "info"}`} />
                                 <span className="toast-text">{h.title || h.message || h.id}</span>
-                                <span className="toast-when">{why ? `${ago(h.at)}, ${why}` : ago(h.at)}</span>
+                                <span className="toast-when">{`${ago(h.at)}, ${why}`}</span>
                             </>
                         );
                         return (
-                            <li key={`${h.id}:${i}`} title={h.title && h.message ? h.message : undefined}>
+                            <li key={`${h.id}:${i}`} className={live ? "live" : "past"} title={h.title && h.message ? h.message : undefined}>
                                 {h.url ? <a href={h.url} target="_blank" rel="noreferrer">{text}</a> : text}
                             </li>
                         );

@@ -2052,7 +2052,8 @@ tweak.toast({
   the toast's color. `attention: "window"` also asks the browser window for
   attention; `attention: "none"` does neither.
 - **The user is in charge.** The popup calls toasts "alerts". It can mute
-  a tweak's alerts, shows the last 20 and has **Clear** to empty that list.
+  a tweak's alerts, shows the last 20 (each one **open** while it's still in
+  a tab, or **closed**) and has **Clear** to empty that list.
   Settings can mute all, pick the corner, give every toast the
   same look and turn the title flash, the icon dot and the window flash
   off.

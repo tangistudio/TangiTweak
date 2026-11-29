@@ -70,6 +70,8 @@ export interface ToastHistoryEntry {
     /** What happened: shown, queued (still waiting), expired, dropped (with why). */
     status: "shown" | "queued" | "expired" | "dropped";
     reason?: string;
+    /** A shown toast still open in some tab: on screen, or folded into its corner's pill after it timed out (worked out when asked, not stored). */
+    open?: boolean;
 }
 
 /** What the toast center needs from the rest of the background. */
@@ -231,8 +233,10 @@ const pushHistory = (s: string, view: ToastSpec & { createdAt?: number }, status
 
 /** The last toasts of one tweak, or of every tweak, newest first. */
 export function toastHistory(s?: string): Record<string, ToastHistoryEntry[]> {
-    if (s !== undefined) return { [s]: [...(history.get(s) ?? [])] };
-    return Object.fromEntries([...history].map(([k, v]) => [k, [...v]]));
+    const up = new Set([...shown.values()].flatMap((m) => [...m.values()].map((x) => `${x.s}\0${x.view.id}\0${x.view.createdAt}`)));
+    const mark = (k: string, v: ToastHistoryEntry[]) => v.map((e) => (e.status === "shown" && up.has(`${k}\0${e.id}\0${e.at}`) ? { ...e, open: true } : e));
+    if (s !== undefined) return { [s]: mark(s, history.get(s) ?? []) };
+    return Object.fromEntries([...history].map(([k, v]) => [k, mark(k, v)]));
 }
 
 /** Forget one tweak's toast history (the popup's Clear). */

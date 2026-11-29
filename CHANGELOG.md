@@ -11,6 +11,7 @@ its section below.
 
 - **`ctx.modal(open)` in `onOverlay`.** `ctx.modal(true)` brings the overlay to the front and makes the page behind it inert, its own modal dialogs included, until `ctx.modal(false)` or the run ends. Esc doesn't end it.
 - **Clear a tweak's alerts in the popup.** The list of recent alerts under a tweak kept its last 20 until the browser restarted the extension. **Clear** now empties it.
+- **The popup tells open alerts from closed ones.** An alert still in a tab, on screen or folded into its corner's pill, reads **open**. One that was closed, or whose tab closed, reads **closed** and is dimmed.
 
 ### Changed
 

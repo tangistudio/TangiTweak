@@ -111,6 +111,15 @@ describe("toast center", () => {
         expect(l.pushed.filter(([n]) => n === "toast.dismiss")).toEqual([]);
     });
 
+    it("marks the history's toasts still open in a tab; a closed one isn't", async () => {
+        await showToast({ s: "s1" }, { id: "a", title: "first" });
+        expect(toastHistory("s1").s1[0].open).toBe(true);
+        expect(toastHistory().s1[0].open).toBe(true);
+        await links[0].on["toast.event"]({ key: shows(links[0])[0].key, actionId: "close", closed: true });
+        expect(toastHistory("s1").s1[0]).toMatchObject({ status: "shown" });
+        expect(toastHistory("s1").s1[0].open).toBeUndefined();
+    });
+
     it("where: \"this\" needs a tab", async () => {
         await expect(showToast({ s: "s1" }, { title: "x", where: "this" })).rejects.toThrow(/page and overlay code/);
         await expect(showToast({ s: "s1", tabId: 2 }, { title: "x", where: "this" })).resolves.toMatchObject({ status: "shown" });

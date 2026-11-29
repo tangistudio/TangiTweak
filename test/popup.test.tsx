@@ -391,6 +391,29 @@ describe("Popup toasts", () => {
         expect(await screen.findByText("Resume")).toBeTruthy();
     });
 
+    it("tells open alerts from closed ones", async () => {
+        const api = fakeApi([script("s1", "Price watch")]);
+        const now = Date.now();
+        api.toastActivity = vi.fn(async () => ({
+            s1: {
+                muted: false,
+                history: [
+                    { id: "up", title: "Still up", kind: "info" as const, at: now, status: "shown" as const, open: true },
+                    { id: "old", title: "Old one", kind: "info" as const, at: now - 1000, status: "shown" as const },
+                ],
+                schedules: [],
+            },
+        }));
+        render(<Popup api={api} />);
+        fireEvent.click(await screen.findByLabelText("Toggle details"));
+        const up = (await screen.findByText("Still up")).closest("li")!;
+        const old = screen.getByText("Old one").closest("li")!;
+        expect(up.className).toBe("live");
+        expect(up.textContent).toMatch(/, open/);
+        expect(old.className).toBe("past");
+        expect(old.textContent).toMatch(/closed/);
+    });
+
     it("clears a tweak's toast history", async () => {
         const api = fakeApi([script("s1", "Price watch")]);
         let history = [{ id: "drop", title: "Price dropped", kind: "success" as const, at: Date.now(), status: "shown" as const }];
