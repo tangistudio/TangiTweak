@@ -399,6 +399,17 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
         log("error", line);
         if (fullPage) ep.push("site.error", { message: e instanceof Error ? e.message : String(e) });
     };
+    /** runs that called ctx.modal(true); the frame is modal while there's one */
+    const modalRuns = new Set<AbortSignal>();
+    const setModal = (signal: AbortSignal, open: boolean) => {
+        const was = modalRuns.size > 0;
+        if (!open || signal.aborted) modalRuns.delete(signal);
+        else if (!modalRuns.has(signal)) {
+            modalRuns.add(signal);
+            signal.addEventListener("abort", () => setModal(signal, false), { once: true });
+        }
+        if (was !== modalRuns.size > 0 && !ep.closed) ep.push("modal", { open: modalRuns.size > 0 });
+    };
     const ctx = (url: string, siteRoute: boolean) => (signal: AbortSignal) => {
         const base: Record<string, any> = {
             ...pageCtxBase(url),
@@ -409,6 +420,7 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
                 return off;
             },
         };
+        base.modal = (open: boolean) => setModal(signal, open === true);
         if (siteRoute || fullPage) {
             Object.defineProperty(base, "location", { enumerable: true, get: () => parseLocation(page.url) });
             base.navigator = siteNavigator;

@@ -7,8 +7,13 @@ its section below.
 
 ## [Unreleased]
 
+### Added
+
+- **`ctx.modal(open)` in `onOverlay`.** `ctx.modal(true)` brings the overlay to the front and makes the page behind it inert, its own modal dialogs included, until `ctx.modal(false)` or the run ends. Esc doesn't end it.
+
 ### Changed
 
+- **Overlays and toasts draw in the browser's top layer.** They now show above a page's highest `z-index`, its popovers, its modal dialogs and its fullscreen element. A page's open modal dialog still keeps the clicks; use `ctx.modal(true)` to take them.
 - **Settings → Synced folder shows when a sync is running.** After you pick a folder the buttons read **Sync In Progress** and **Cancel** until the first sync ends, and **Folder path** lights up right after the pick instead of after the sync.
 - The Chrome build folder is now `dist-chrome/` (it was `dist-mv3/`). Load unpacked from there.
 - **Overlays show up sooner.** An `onOverlay` frame now starts loading as soon as the page does, and its handlers still run at their `when`. On a page with slow scripts, an overlay used to appear about 30 ms after `DOMContentLoaded` and now appears about 4 ms after it. `tweak.site` frames still wait for their `when`.

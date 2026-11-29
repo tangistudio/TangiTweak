@@ -104,9 +104,13 @@ import { FrameKeyOffers } from "../shared/frameKeys";
     let reactDom: () => ReactDomClient = () => {
         throw new Error("no React");
     };
+    /** debugger-safe overlay handlers: their floating ctx.mount UI goes in the top layer */
+    let overlayKeys = new Set<string>();
+    let modalWarned = false;
     const life = new ScriptLife({
         doc: document,
         react: () => reactDom(),
+        topLayer: (h) => overlayKeys.has(h),
         onError: (e) => log("error", formatScriptError(scriptName, e, "onPage")),
         // f.shortcut: keys pressed in that iframe
         frameCtx: (doc, signal) => ({ shortcut: (combo: string, fn: () => unknown, opts?: any) => keys.add(s, combo, fn, opts, signal, doc.defaultView!) }),
@@ -309,6 +313,7 @@ import { FrameKeyOffers } from "../shared/frameKeys";
             const moduleObj = { exports: {} as any };
             shim.top(() => scriptFunction(init.src, init.name)(shim.host, consoleProxy, requireFrom(init.name), moduleObj, moduleObj.exports));
             dom = allowShadowOverlay ? [...shim.dom, ...shim.shadowOverlays] : shim.dom;
+            overlayKeys = new Set(allowShadowOverlay ? shim.shadowOverlays.map((d) => d.h) : []);
             reactDom = () => reactOf(requireFrom(init.name));
             files = ran;
         } catch (e: any) {
@@ -333,6 +338,13 @@ import { FrameKeyOffers } from "../shared/frameKeys";
                         ...pageCtxBase(url),
                         shortcut: (combo: string, fn: () => unknown, opts?: any) => keys.add(s, combo, fn, opts, signal),
                         onNavigate: navs.onNavigate(signal, report),
+                        ...(api === "onOverlay" && {
+                            modal: () => {
+                                if (modalWarned) return;
+                                modalWarned = true;
+                                log("warn", scriptLogLine(init.name, "onOverlay", "ctx.modal does nothing in a debugger-safe overlay: it draws in the page, so it can't make the page inert"));
+                            },
+                        }),
                     }),
                     exposer,
                     report

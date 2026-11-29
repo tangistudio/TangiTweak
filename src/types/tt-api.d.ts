@@ -804,7 +804,29 @@ declare namespace TangiTweak {
     }
 
     /** The context an `onOverlay` handler gets (`url` is the page's URL). */
-    interface OverlayCtx extends RequestCtx, TrustedRunCtx, NavigateCtx, Pick<PageCtx, "shortcut"> {}
+    interface OverlayCtx extends RequestCtx, TrustedRunCtx, NavigateCtx, Pick<PageCtx, "shortcut"> {
+        /**
+         * Make the overlay modal: the page behind it can't be clicked, focused
+         * or typed into (its own modal dialogs included) until `ctx.modal(false)`
+         * or the run ends. The overlay comes in front and takes the focus.
+         * Without it, the overlay still draws above the page's dialogs and
+         * popovers, but a page's open modal dialog keeps the clicks.
+         * Esc doesn't close it: handle Esc with `ctx.shortcut`. The browser
+         * dims the page a little while it's modal.
+         * In a debugger-safe overlay (`debuggerSafe: true` or Debugger-friendly
+         * overlays on) it does nothing and the Log warns once.
+         *
+         * @example
+         * tweak.onOverlay("*://example.com/*", (ctx) => {
+         *     const palette = tweak.tabStore("palette", { open: false });
+         *     ctx.shortcut("Mod+K", () => {
+         *         palette.open = !palette.open;
+         *         ctx.modal(palette.open);
+         *     });
+         * });
+         */
+        modal(open: boolean): void;
+    }
 
     /** Current URL parts of the replaced page, matching React Router's location shape. */
     interface SiteLocation {

@@ -1592,6 +1592,24 @@ it right away, and the value survives restarts.
   visible elements take clicks and everything else lets them through to
   the page. A full-viewport element (a modal backdrop) takes every click.
   With several scripts' overlays, the one last clicked is on top.
+  Overlays and toasts sit in the browser's top layer, so they draw above
+  the page's highest `z-index`, its popovers, its modal dialogs and its
+  fullscreen element. A page's open modal dialog still keeps the clicks.
+- **Modal overlays.** `ctx.modal(true)` makes the overlay modal: it comes
+  in front, takes the focus, and the page behind it (its own modal dialogs
+  too) can't be clicked, focused or typed into. The browser dims the page
+  a little. `ctx.modal(false)` or the end of the run gives the page back.
+  Esc doesn't end it; handle Esc with `ctx.shortcut`.
+
+  ```tsx
+  tweak.onOverlay("*://app.example.com/*", (ctx) => {
+      const palette = tweak.tabStore("palette", { open: false });
+      ctx.shortcut("Mod+K", () => {
+          palette.open = !palette.open;
+          ctx.modal(palette.open);
+      });
+  });
+  ```
 - **Saving and disabling.** Saving the script updates the overlay in
   place: the frame stays and its handlers run again
   ([hot reload](#hot-reload--runs-and-ctx)) — draw with `ctx.mount`, or
@@ -1821,6 +1839,9 @@ The trade-offs:
 - Keys typed into an overlay or pane bubble out of its shadow root, so
   the page can see them. Don't type secrets into them on sites you don't
   trust.
+- `ctx.modal` does nothing (the Log warns once): an overlay drawn in the
+  page can't make the page inert. It still draws above the page's
+  popovers and dialogs.
 - They need [user scripts](#user-scripts); toast
   panes also need Chrome 135 on Chrome. Without them, overlays and panes stay in
   their frames and Problems says why.

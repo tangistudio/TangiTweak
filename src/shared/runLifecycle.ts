@@ -18,6 +18,7 @@ import { AbortError } from "./rpc";
 import { hookSignature, notHot } from "./hotRefresh";
 import { HOST_ATTR, checkSelector, findElements, followIframes, type FrameEnd, type Watch, watch } from "./domElements";
 import { handlerLayer, layerRank, type Layer, type RouteMeta, type ScriptLayers } from "./route";
+import { keepOnTop, type TopLayer } from "./topLayer";
 
 export interface ReactDomClient {
     createRoot(el: Element): { render(node: unknown): void; unmount(): void };
@@ -49,6 +50,8 @@ export interface LifeOptions {
     log?: (level: "info" | "debug", msg: string) => void;
     /** the life whose `ctx.iframes` made this one: its place is this one's */
     parent?: ScriptLife;
+    /** handlers whose floating `ctx.mount` UI goes in the browser's top layer (debugger-safe overlays) */
+    topLayer?: (h: string) => boolean;
 }
 
 /** A script's place among the tweaks of a frame: orders its links in shared `ctx.patch` chains. */
@@ -256,6 +259,8 @@ interface Slot {
     styleEls: Element[];
     /** it made its overlay anchor `position: relative` */
     positioned?: Element;
+    /** floating, in the top layer */
+    top?: TopLayer;
 }
 
 /** a ctx.mount key's owner: its UI on every anchor */
@@ -273,6 +278,8 @@ interface MountOwner extends Owner {
     slots: Map<Element | null, Slot>;
     /** look inside shadow roots for anchors */
     shadow: boolean;
+    /** floating UI goes in the top layer */
+    onTop: boolean;
     /** follows the page: a selector's matches, or (autoRestore) the page removing the UI */
     watch?: Watch;
     /** autoRestore re-insertions in the last second (a page fighting back) */
@@ -668,6 +675,7 @@ export class ScriptLife {
                 Fn: notHot((p: { anchor?: Element }) => (m.ui as (a?: Element) => unknown)(p.anchor)),
                 slots: new Map(),
                 shadow,
+                onTop: target === undefined && !!this.o.topLayer?.(run.h),
                 restores: [],
                 teardown: () => {
                     m.watch?.stop();
@@ -855,7 +863,11 @@ export class ScriptLife {
         if (m.target === undefined) {
             const sl = m.slots.get(null) ?? this.addSlot(m, null, null);
             const base = this.o.shadow !== false ? doc.documentElement : doc.body || doc.documentElement;
-            if (sl.host.parentNode !== base) base.appendChild(sl.host);
+            if (sl.host.parentNode !== base) {
+                base.appendChild(sl.host);
+                sl.top?.raise();
+            }
+            if (m.onTop) sl.top ??= keepOnTop(sl.host as HTMLElement);
             sl.root.render(this.uiOf(m, undefined));
             return;
         }
@@ -932,6 +944,7 @@ export class ScriptLife {
         this.slots.delete(sl);
         if (sl.styleEls.length) for (const entry of this.styles.values()) entry.els = entry.els.filter((el) => !sl.styleEls.includes(el));
         this.unposition(sl);
+        sl.top?.stop();
         try {
             sl.root.unmount();
         } finally {

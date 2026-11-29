@@ -454,6 +454,13 @@ export interface WireOps {
     };
     /** L3: the user pressed in the overlay. The bridge brings its frame in front of the other overlays. */
     focus: { push: {} };
+    /** L3: `ctx.modal`. While any overlay is modal, the bridge shows its overlays as a modal dialog (the page goes inert) and brings this one in front, focused. */
+    modal: {
+        push: {
+            /** True while one of the overlay's runs wants it modal. */
+            open: boolean;
+        };
+    };
     /**
      * A line for script `s`'s Log. An overlay pushes its errors, unhandled
      * rejections and console output to its host (L3); the bridge writes them

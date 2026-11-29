@@ -44,6 +44,7 @@ import type { RanApi } from "../shared/netTypes";
 import { createToastLayer, type ToastLayer } from "./toastLayer";
 import type { ToastView } from "../shared/toast";
 import type { PaneToast } from "../shared/wire";
+import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
 
 (() => {
     // ctx.elements/mount/iframes { shadow }: closed shadow roots too (Chrome: chrome.dom; Firefox: the element's own method)
@@ -664,6 +665,11 @@ import type { PaneToast } from "../shared/wire";
     const isoRelayed = new Map<string, { s: string }>();
     /** overlay → main-world calls waiting for the hook (L4), by cid */
     const l4Pending = new Map<string, { s: string; reply: (r: RpcResult) => void }>();
+    /** the top-layer box `host` sits in: a <dialog>, so ctx.modal can make it modal */
+    let layer: HTMLDialogElement | null = null;
+    let onTop: TopLayer | null = null;
+    /** scripts whose overlay called ctx.modal(true) */
+    const modals = new Set<string>();
     let host: HTMLElement | null = null;
     let shadow: ShadowRoot | null = null;
     let zTop = 0;
@@ -968,24 +974,43 @@ import type { PaneToast } from "../shared/wire";
     }
 
     function ensureHost(): ShadowRoot {
-        if (host && shadow && host.isConnected) return shadow;
-        if (!host || !shadow) {
+        if (layer && shadow && layer.isConnected) return shadow;
+        if (!layer || !shadow) {
+            // in the top layer: above the page's z-indexes, popovers, modal dialogs and fullscreen element
+            layer = document.createElement("dialog");
+            layer.setAttribute("data-tangitweak", "");
+            layer.style.cssText = TOP_LAYER_CSS;
             host = document.createElement("tangitweak-ui");
             shadow = host.attachShadow({ mode: "closed" });
             host.style.cssText = "all:initial!important;display:block!important;position:fixed!important;inset:0!important;width:auto!important;height:auto!important;z-index:2147483647!important;pointer-events:none!important;visibility:visible!important;opacity:1!important;transform:none!important;contain:strict!important";
+            layer.appendChild(host);
             // a page that rewrites its <html> drops the host: put it back (its frames reload)
+            const back = () => {
+                document.documentElement.appendChild(layer!);
+                onTop?.raise();
+            };
             new MutationObserver(() => {
-                if (host && !host.isConnected && !overlays.size && toastLayer?.keys().length && !dead) document.documentElement.appendChild(host);
-                if (host && !host.isConnected && overlays.size && !dead) {
-                    document.documentElement.appendChild(host);
+                if (layer && !layer.isConnected && !overlays.size && toastLayer?.keys().length && !dead) back();
+                if (layer && !layer.isConnected && overlays.size && !dead) {
+                    back();
                     for (const s of [...overlays.keys()]) removeOverlay(s, "reloaded");
                     syncOverlays(lastOverlays, true);
                 }
             }).observe(document, { childList: true, subtree: true });
             new MutationObserver((records) => guard(() => noteRemovedFrames(records))).observe(shadow, { childList: true });
         }
-        document.documentElement.appendChild(host);
+        document.documentElement.appendChild(layer);
+        if (onTop) onTop.raise();
+        else onTop = keepOnTop(layer, () => modals.size > 0);
         return shadow;
+    }
+
+    /** ctx.modal: while any overlay wants it, ours is a modal dialog and the page is inert */
+    function setModal(s: string, open: boolean): void {
+        const was = modals.size > 0;
+        if (open) modals.add(s);
+        else modals.delete(s);
+        if (was !== modals.size > 0) onTop?.raise();
     }
 
     async function mountOverlay(o: Overlay): Promise<void> {
@@ -1124,6 +1149,13 @@ import type { PaneToast } from "../shared/wire";
         ep.on("focus", () => {
             if (proven && o.frame && o.frame.style.zIndex !== String(zTop)) o.frame.style.zIndex = String(++zTop);
         });
+        ep.on("modal", (a) => {
+            if (!proven || o.closed || !o.frame) return;
+            setModal(s, a?.open === true);
+            if (a?.open !== true) return;
+            if (o.frame.style.zIndex !== String(zTop)) o.frame.style.zIndex = String(++zTop);
+            o.frame.focus();
+        });
         ep.on("shortcut.add", (a) => {
             if (!proven || o.closed || typeof a?.id !== "string" || typeof a.keys !== "string" || a.id.length > 32 || a.keys.length > 64) return;
             let r: ReturnType<ShortcutRegistry["add"]>;
@@ -1194,6 +1226,7 @@ import type { PaneToast } from "../shared/wire";
         if (!o) return;
         overlays.delete(s);
         o.closed = true;
+        setModal(s, false);
         shortcuts.removeScript(s);
         for (const k of [...overlayKeyUnfollow.keys()]) if (k.startsWith(s + "\n")) unfollowOverlayKey(s, k.slice(s.length + 1));
         dropOverlaySubs(s);
