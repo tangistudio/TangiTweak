@@ -2166,7 +2166,9 @@ tweak.onToastAction(({ actionId, value }) => {
 - `data` must be JSON, up to 32 KB.
 - **Always fill `title` and `message` too.** They show when the pane can't
   be drawn (a page that blocks extension frames, a pane name that doesn't
-  exist). Problems warns about a `pane` name the script doesn't register.
+  exist, or a debugger extension such as Playwriter removing the pane's
+  frame when it attaches). The Log says why. Problems warns about a `pane`
+  name the script doesn't register.
 - `sample` fills the pane in the Editor's **Preview**: pick **Toasts** and
   a pane. What its `ui` calls would do goes to the Log.
 

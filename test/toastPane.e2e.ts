@@ -1,7 +1,9 @@
 /**
  * Standalone MV3 Chromium e2e: a `tweak.toastPane` toast dragged between
  * corners keeps its pane (it used to fall back to the default toast after
- * four moves) and its frame doesn't reload on each move.
+ * four moves) and its frame doesn't reload on each move. A pane whose frame
+ * another extension removes (Playwriter does when chrome.debugger can't attach)
+ * falls back to the toast's title and message, with a warning in the Log.
  *
  * Usage: npm run build && PATH="$(mise where node@24.22.0)/bin:$PATH" npx tsx test/toastPane.e2e.ts
  */
@@ -128,6 +130,37 @@ try {
     check("dragged the toast between corners 6 times", moved === 6, String(moved));
     check("the pane is still drawn after 6 moves", !!(await paneFrame()));
     check("moving the toast doesn't reload its pane frame", paneLoads === loadsBefore, `loads ${loadsBefore} → ${paneLoads}`);
+
+    // a debugger extension (Playwriter) that can't attach removes other extensions' frames, even in closed shadow roots
+    const last = await paneFrame();
+    if (last) {
+        const el = await last.frameElement();
+        const root = await el.evaluateHandle((n: Element) => n.getRootNode());
+        await el.evaluate((n: Element) => n.remove());
+        const shown = await root.evaluate(async (r: ShadowRoot) => {
+            for (let i = 0; i < 60; i++) {
+                const t = r.querySelector("[part=title]")?.textContent;
+                if (t) return `${t} / ${r.querySelector("[part=message]")?.textContent}`;
+                await new Promise((w) => setTimeout(w, 50));
+            }
+            return null;
+        });
+        check("a pane whose frame is removed shows the toast's title and message instead", shown === "Plain title / Plain message", String(shown));
+        const warns = await mgr.evaluate(
+            () =>
+                new Promise<string[]>((done) => {
+                    const out: string[] = [];
+                    const port = chrome.runtime.connect({ name: "logs" });
+                    port.onMessage.addListener((m: any) => m?.type === "log" && m.entry.level === "warn" && out.push(m.entry.message));
+                    setTimeout(() => (port.disconnect(), done(out)), 500);
+                })
+        );
+        check(
+            "the Log says the pane's frame was removed and names Debugger-friendly overlays",
+            warns.some((w: string) => w.includes("toast pane") && w.includes("removed") && w.includes("Debugger-friendly overlays")),
+            JSON.stringify(warns)
+        );
+    } else check("a pane frame to remove", false);
 
     await deleteTweak(send, "Pane Drag");
 } catch (err) {

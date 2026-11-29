@@ -14,6 +14,10 @@ its section below.
 - **Overlays show up sooner.** An `onOverlay` frame now starts loading as soon as the page does, and its handlers still run at their `when`. On a page with slow scripts, an overlay used to appear about 30 ms after `DOMContentLoaded` and now appears about 4 ms after it. `tweak.site` frames still wait for their `when`.
 - **What an overlay opens shows right away.** A palette or panel an `onOverlay` shows (from a shortcut, say) used to stay hidden and unclickable for about 35 ms, until the overlay re-measured where it draws. It now shows in about 4 ms.
 
+### Fixed
+
+- **A toast pane no longer stays an empty card when a debugger removes its frame.** Playwriter removes other extensions' frames from a tab when it attaches. A toast pane's frame went with them and left the card empty, with nothing in the Log. The toast now shows its `title` and `message`, and the Log says the frame was removed and suggests turning on **Debugger-friendly overlays**.
+
 ## [0.42.0-alpha] - 2026-11-27
 
 ### Changed

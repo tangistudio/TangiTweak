@@ -804,6 +804,17 @@ import type { PaneToast } from "../shared/wire";
         paneFrames.set(view.key, p);
         frame.addEventListener("load", () => guard(() => paneLoaded(p)));
         openPane(p);
+        // a debugger extension that can't attach (Playwriter) removes other extensions' frames, even in closed shadow roots
+        queueMicrotask(() => {
+            const box = frame.parentNode;
+            if (!box) return;
+            new MutationObserver((records, mo) => {
+                if (p.closed) return mo.disconnect();
+                if (!records.some((r) => [...r.removedNodes].includes(frame))) return;
+                mo.disconnect();
+                guard(() => failPane(p, "its frame was removed by another extension (a debugger such as Playwriter does this when it attaches to the tab)", 'Turn on "Debugger-friendly overlays" in Settings to draw panes in the page.'));
+            }).observe(box, { childList: true });
+        });
         return frame;
     }
 
@@ -934,9 +945,9 @@ import type { PaneToast } from "../shared/wire";
         }, 15000);
     }
 
-    function failPane(p: PaneFrame, why: string): void {
+    function failPane(p: PaneFrame, why: string, hint = ""): void {
         if (p.closed) return;
-        scriptLog(p.s, "warn", scriptLogLine(p.view.source, "toast pane", `"${p.view.pane}" ${why}; showing the default toast`));
+        scriptLog(p.s, "warn", scriptLogLine(p.view.source, "toast pane", `"${p.view.pane}" ${why}; showing the default toast.${hint ? " " + hint : ""}`));
         // the layer calls paneRemoved (closePane)
         if (toastLayer) toastLayer.paneFailed(p.key);
         else closePane(p.key);
