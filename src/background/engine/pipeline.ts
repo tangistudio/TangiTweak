@@ -60,7 +60,7 @@ import { contentHash } from "../../shared/folderSync";
 import { reactChunkSource } from "../reactChunk";
 import { createSchedules } from "./schedules";
 import { sandboxRunner } from "./scheduleRunners";
-import { dismissToasts, getToastPrefs, muteToasts, restyleToasts, setToastPrefs, showToast, startToastCenter, toastHistory } from "./toastCenter";
+import { clearToastHistory, dismissToasts, getToastPrefs, muteToasts, restyleToasts, setToastPrefs, showToast, startToastCenter, toastHistory } from "./toastCenter";
 
 const FILTER: chrome.webRequest.RequestFilter = { urls: ["<all_urls>"] };
 
@@ -1343,6 +1343,7 @@ export function createPipeline(
             : t === "toasts.setPrefs" ? setToastPrefs(msg.prefs ?? {})
             : t === "toasts.mute" && s ? muteToasts(s, !!msg.muted)
             : t === "toasts.history" ? Promise.resolve(toastHistory(s))
+            : t === "toasts.clearHistory" && s ? Promise.resolve(clearToastHistory(s))
             : undefined;
         if (!answer) return false;
         answer.then(

@@ -211,8 +211,8 @@ function ScriptRow({ script, api, onChanged, version, activeHere, toasts }: { sc
                 {toasts && api.muteToasts && (
                     <button
                         className={"btn-icon btn-mute" + (toasts.muted ? " muted" : "")}
-                        title={toasts.muted ? "Toasts are muted. Click to unmute" : "Mute this tweak's toasts"}
-                        aria-label={toasts.muted ? "Unmute toasts" : "Mute toasts"}
+                        title={toasts.muted ? "Alerts are muted. Click to unmute" : "Mute this tweak's alerts"}
+                        aria-label={toasts.muted ? "Unmute alerts" : "Mute alerts"}
                         aria-pressed={toasts.muted}
                         onClick={async () => {
                             await api.muteToasts!(script.id, !toasts.muted);
@@ -302,7 +302,7 @@ const ago = (t: number): string => {
 
 const STATUS: Record<string, string> = { shown: "", queued: "waiting for a tab", expired: "expired", dropped: "not shown" };
 
-/** A tweak's recent toasts and its schedules. */
+/** A tweak's recent alerts (toasts) and its tweak.every schedules. */
 function ToastFold({ scriptId, toasts, api, onChanged }: { scriptId: string; toasts: ToastActivity; api: PopupApi; onChanged: () => void }) {
     const { history, schedules } = toasts;
     const allPaused = schedules.length > 0 && schedules.every((r) => r.paused);
@@ -324,8 +324,24 @@ function ToastFold({ scriptId, toasts, api, onChanged }: { scriptId: string; toa
                     )}
                 </div>
             )}
+            {history.length > 0 && (
+                <div className="toast-fold-head">
+                    <span>Recent alerts</span>
+                    {api.clearToasts && (
+                        <button
+                            className="btn-fold"
+                            onClick={async () => {
+                                await api.clearToasts!(scriptId);
+                                onChanged();
+                            }}
+                        >
+                            Clear
+                        </button>
+                    )}
+                </div>
+            )}
             {history.length === 0 ? (
-                <div className="toast-none">No toasts yet.</div>
+                <div className="toast-none">No alerts yet.</div>
             ) : (
                 <ul className="toast-history">
                     {history.map((h, i) => {

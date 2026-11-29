@@ -2051,8 +2051,9 @@ tweak.toast({
   timer waits too. The TangiTweak button in the other tabs gets a dot in
   the toast's color. `attention: "window"` also asks the browser window for
   attention; `attention: "none"` does neither.
-- **The user is in charge.** The popup can mute a tweak's toasts and shows
-  the last 20. Settings can mute all, pick the corner, give every toast the
+- **The user is in charge.** The popup calls toasts "alerts". It can mute
+  a tweak's alerts, shows the last 20 and has **Clear** to empty that list.
+  Settings can mute all, pick the corner, give every toast the
   same look and turn the title flash, the icon dot and the window flash
   off.
 

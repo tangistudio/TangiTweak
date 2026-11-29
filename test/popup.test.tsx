@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
 import { Popup } from "../src/ui/popup/Popup";
-import type { PopupApi, ScriptInfo, ScriptParams } from "../src/ui/popup/api";
+import type { PopupApi, ScriptInfo, ScriptParams, ToastActivity } from "../src/ui/popup/api";
 import type { TabStatus } from "../src/shared/tabStatus";
 import type { UserScriptsStatus } from "../src/shared/userScriptsStatus";
 
@@ -378,15 +378,29 @@ describe("Popup toasts", () => {
         api.muteToasts = vi.fn(async (_s: string, m: boolean) => void (muted = m));
         api.pauseSchedules = vi.fn(async (_s: string, p: boolean) => void (paused = p));
         render(<Popup api={api} />);
-        fireEvent.click(await screen.findByLabelText("Mute toasts"));
+        fireEvent.click(await screen.findByLabelText("Mute alerts"));
         await waitFor(() => expect(api.muteToasts).toHaveBeenCalledWith("s1", true));
-        await screen.findByLabelText("Unmute toasts");
-        expect(screen.getAllByLabelText(/mute toasts/i).length).toBe(1);
+        await screen.findByLabelText("Unmute alerts");
+        expect(screen.getAllByLabelText(/mute alerts/i).length).toBe(1);
         fireEvent.click(screen.getByLabelText("Toggle details"));
         expect(await screen.findByText("Price dropped")).toBeTruthy();
         expect(screen.getByText(/not shown: muted/)).toBeTruthy();
+        expect(screen.getByText("Recent alerts")).toBeTruthy();
         fireEvent.click(screen.getByText("Pause"));
         await waitFor(() => expect(api.pauseSchedules).toHaveBeenCalledWith("s1", true));
         expect(await screen.findByText("Resume")).toBeTruthy();
+    });
+
+    it("clears a tweak's toast history", async () => {
+        const api = fakeApi([script("s1", "Price watch")]);
+        let history = [{ id: "drop", title: "Price dropped", kind: "success" as const, at: Date.now(), status: "shown" as const }];
+        api.toastActivity = vi.fn(async (): Promise<Record<string, ToastActivity>> => (history.length ? { s1: { muted: false, history, schedules: [] } } : {}));
+        api.clearToasts = vi.fn(async () => void (history = []));
+        render(<Popup api={api} />);
+        fireEvent.click(await screen.findByLabelText("Toggle details"));
+        expect(await screen.findByText("Price dropped")).toBeTruthy();
+        fireEvent.click(screen.getByText("Clear"));
+        await waitFor(() => expect(api.clearToasts).toHaveBeenCalledWith("s1"));
+        await waitFor(() => expect(screen.queryByText("Price dropped")).toBeNull());
     });
 });

@@ -235,6 +235,11 @@ export function toastHistory(s?: string): Record<string, ToastHistoryEntry[]> {
     return Object.fromEntries([...history].map(([k, v]) => [k, [...v]]));
 }
 
+/** Forget one tweak's toast history (the popup's Clear). */
+export function clearToastHistory(s: string): void {
+    history.delete(s);
+}
+
 /** Whether `s` may show a new toast now (rate limit); records it when it may. */
 function allowRate(s: string, now: number): string | undefined {
     const times = (sent.get(s) ?? []).filter((t) => now - t < 3_600_000);

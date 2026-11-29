@@ -26,4 +26,5 @@ export const toastsApi = {
     setPrefs: (prefs: ToastPrefsPatch) => ask<ToastPrefs>({ type: "toasts.setPrefs", prefs }),
     mute: (scriptId: string, muted: boolean) => ask<void>({ type: "toasts.mute", scriptId, muted }),
     history: (scriptId?: string) => ask<Record<string, ToastHistoryEntry[]>>({ type: "toasts.history", scriptId }),
+    clearHistory: (scriptId: string) => ask<void>({ type: "toasts.clearHistory", scriptId }),
 };

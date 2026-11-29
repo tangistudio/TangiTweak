@@ -85,6 +85,8 @@ export interface PopupApi {
     /** each tweak's toasts and schedules, by script id (tweaks with none are left out) */
     toastActivity?(): Promise<Record<string, ToastActivity>>;
     muteToasts?(scriptId: string, muted: boolean): Promise<void>;
+    /** forgets a tweak's recent toasts */
+    clearToasts?(scriptId: string): Promise<void>;
     /** pauses or resumes all of a tweak's schedules */
     pauseSchedules?(scriptId: string, paused: boolean): Promise<void>;
     /** scripts or params changed elsewhere (manager, import, folder sync) — returns an unsubscribe */
@@ -170,6 +172,7 @@ export const chromePopupApi: PopupApi = {
         return out;
     },
     muteToasts: (scriptId, muted) => toastsApi.mute(scriptId, muted),
+    clearToasts: (scriptId) => toastsApi.clearHistory(scriptId),
     pauseSchedules: (scriptId, paused) => toastsApi.pause(scriptId, undefined, paused),
     onChange(fn) {
         const l = (c: Record<string, chrome.storage.StorageChange>, area: string) => {
