@@ -168,6 +168,7 @@ describe("toast helpers", () => {
     it("matchesWhere and cleanPrefs", () => {
         expect(matchesWhere("https://*.example/*", "https://a.example/x")).toBe(true);
         expect(matchesWhere("https://*.example/*", "https://a.other/x")).toBe(false);
+        expect(matchesWhere(["https://a.other/*", "https://*.example/*"], "https://a.example/x")).toBe(true);
         expect(cleanPrefs({ muteAll: "yes", muted: ["a", 3], corner: "middle", sites: { h: "top-left", g: "nope" } })).toEqual({ muted: ["a"], sites: { h: "top-left" } });
     });
 });

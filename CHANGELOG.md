@@ -17,6 +17,7 @@ its section below.
 ### Fixed
 
 - **A toast pane no longer stays an empty card when a debugger removes its frame.** Playwriter removes other extensions' frames from a tab when it attaches. A toast pane's frame went with them and left the card empty, with nothing in the Log. The toast now shows its `title` and `message`, and the Log says the frame was removed and suggests turning on **Debugger-friendly overlays**.
+- **A typo in a toast's `where` is caught.** `where: "body"` used to type-check and leave the toast queued for a tab that never came. It's now a type error, and the call throws. A list of URL patterns in `where` works too; it used to throw.
 
 ## [0.42.0-alpha] - 2026-11-27
 

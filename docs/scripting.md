@@ -2015,7 +2015,8 @@ tweak.toast({
   in background code), `"this"` the calling page's tab (the default in
   `onPage` and `onOverlay` code) and a URL pattern or list every open tab
   that matches. From a network handler `"this"` is the tab that made the
-  request. With no tab to show it, it waits up to `ttl`.
+  request. With no tab to show it, it waits up to `ttl`. Any other word
+  (a typo like `"body"`) is a type error, and the call throws.
 - **Where it's called from.** An `every`, a network handler, `onPage` or
   `onOverlay` code, or `tweak.onToastAction`. Not at top level, and not in
   `onSite` code (it rejects: the site's scripts could call it).

@@ -183,6 +183,13 @@ declare namespace TangiTweak {
     type UrlPatterns = string | string[];
 
     /**
+     * One URL pattern as a type: `"<all_urls>"` or a string with a scheme
+     * (`"*://example.com/*"`), so a bare word like `"body"` is a type error.
+     * See {@link UrlPatterns}.
+     */
+    type UrlPattern = "<all_urls>" | `${string}:${string}`;
+
+    /**
      * Where a network handler (`onRequest`, `onResponseHeaders`, `onResponseBody`)
      * applies and which {@link Strategy} runs it. A bare URL pattern isn't accepted: it names no strategy.
      */
@@ -1386,8 +1393,10 @@ declare namespace TangiTweak {
          * - `"active"`: the tab in front (the default in background code);
          * - `"this"`: the calling page's tab (the default in `onPage` and `onOverlay` code);
          * - a URL pattern or list: every open tab that matches.
+         *
+         * A word that is none of these (a typo like `"body"`) is a type error and makes the call throw.
          */
-        where?: "active" | "this" | UrlPatterns;
+        where?: "active" | "this" | UrlPattern | UrlPattern[];
         /** How long it waits for a tab that can show it (default `"1h"`, at most `"7d"`). */
         ttl?: Duration;
         /** Its own look, over the tweak's {@link Tweak.toastStyle}. */

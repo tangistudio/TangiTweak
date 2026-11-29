@@ -20,6 +20,12 @@ describe("normalizeToast", () => {
         expect(() => normalizeToast({ title: "x", ttl: "1x" })).toThrow(/ttl/);
         expect(() => normalizeToast({ title: "x", data: { s: "a".repeat(40_000) } })).toThrow(/KB/);
     });
+    it("checks where: a word that isn't active, this or a URL pattern throws; a list of patterns is kept", () => {
+        expect(() => normalizeToast({ title: "x", where: "body" })).toThrow(/where.*"body" is not a valid URLPattern/);
+        expect(() => normalizeToast({ title: "x", where: ["https://a.example/*", "nope"] })).toThrow(/"nope" is not a valid URLPattern/);
+        expect(normalizeToast({ title: "x", where: ["https://a.example/*", "https://b.example/*"] }).where).toEqual(["https://a.example/*", "https://b.example/*"]);
+        expect(normalizeToast({ title: "x", where: "<all_urls>" }).where).toBe("<all_urls>");
+    });
     it("maps string actions to id and label", () => {
         expect(normalizeToast({ title: "x", actions: ["Open", { id: "snooze", label: "Later" }] }).actions).toEqual([
             { id: "Open", label: "Open" },

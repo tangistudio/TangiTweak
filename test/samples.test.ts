@@ -56,6 +56,11 @@ describe("sample helpers", () => {
         expect(typeErrors(`import { tweak } from "tangitweak"; const p = tweak.onPage("*://a/*", () => ({ n: () => 1 }));\ntweak.onOverlay("*://a/*", async () => { const s: string = await p.n(); });`)).toHaveLength(1);
         expect(typeErrors(`import { useState } from "react";\nconst [n] = useState(0);\nconst el = <div>{n}</div>;`)).toEqual([]);
     });
+    it("types a toast's where: a typo is an error, URL patterns and lists are fine", () => {
+        const call = (where: string) => typeErrors(`import { tweak } from "tangitweak";\ntweak.toast({ title: "x", where: ${where} });`);
+        expect(call(`"body"`)).toHaveLength(1);
+        for (const ok of [`"active"`, `"this"`, `"<all_urls>"`, `"*://a.example/*"`, `["https://a.example/*", "https://b.example/*"]`]) expect(call(ok)).toEqual([]);
+    });
     it("reads the Try it URL", () => {
         expect(sampleTryUrl(`import { tweak } from "tangitweak"; // Try it: open https://example.com/a?b=1 and reload\ntweak.onPage("*://a/*", () => {});`)).toBe("https://example.com/a?b=1");
         expect(sampleTryUrl(`import { tweak } from "tangitweak"; tweak.onPage("*://a/*", () => {});`)).toBeNull();

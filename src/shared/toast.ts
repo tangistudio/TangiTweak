@@ -14,6 +14,7 @@
  */
 
 import { parseDuration } from "./duration";
+import { matchPatternError } from "./matcher";
 
 /** How a toast reads: its accent color and icon. `"error"` toasts stay until closed unless `duration` says otherwise. */
 export type ToastKind = "info" | "success" | "warning" | "error";
@@ -121,8 +122,8 @@ export interface ToastOptionsInput {
     duration?: number | string;
     /** Its id in the tweak: a toast with the same id replaces it. */
     id?: string;
-    /** Which tab shows it: `"active"`, `"this"` or a URL pattern. */
-    where?: string;
+    /** Which tab shows it: `"active"`, `"this"` or a URL pattern or list. */
+    where?: string | string[];
     /** How long it waits for a tab: milliseconds or a duration such as `"1h"` or `"1d"`. */
     ttl?: number | string;
     /** Its own look, over the tweak's `tweak.toastStyle`. */
@@ -153,8 +154,8 @@ export interface ToastSpec {
     actions?: ToastActionSpec[];
     /** How long it stays on screen in milliseconds (the timer pauses while the tab is hidden or hovered), or `"sticky"` until closed. */
     duration: number | "sticky";
-    /** Which tab shows it: `"active"`, `"this"` (the calling page's) or a URL pattern. */
-    where: string;
+    /** Which tab shows it: `"active"`, `"this"` (the calling page's) or URL patterns. */
+    where: string | string[];
     /** How long it waits for a tab, in milliseconds. */
     ttl: number;
     /** Its own look, over its tweak's. */
@@ -261,9 +262,16 @@ export function normalizeToast(input: ToastInput, defaultWhere = "active"): Toas
     else if (o.duration === "sticky") spec.duration = "sticky";
     else spec.duration = parseDuration(o.duration, "tweak.toast: duration");
     if (o.where !== undefined) {
-        const w = text(o.where, "where", 2000)!;
-        if (!w) throw new Error(`tweak.toast: where is "active", "this" or a URL pattern`);
-        spec.where = w;
+        const what = `tweak.toast: where is "active", "this" or a URL pattern`;
+        if (o.where !== "active" && o.where !== "this") {
+            const list: unknown[] = Array.isArray(o.where) ? o.where : [o.where];
+            if (!list.length) throw new Error(what);
+            for (const p of list) {
+                const err = matchPatternError(p);
+                if (err) throw new Error(`${what}: ${err.replace(/^match /, "")}`);
+            }
+        }
+        spec.where = o.where;
     }
     if (o.ttl !== undefined) spec.ttl = Math.min(parseDuration(o.ttl, "tweak.toast: ttl"), TOAST_MAX_TTL_MS);
     if (o.style !== undefined) spec.style = normalizeToastStyle(o.style, "tweak.toast: style");

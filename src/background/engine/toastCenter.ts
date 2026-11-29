@@ -300,7 +300,7 @@ export async function showToast(from: ToastFrom, raw: unknown): Promise<ToastRes
     queue.push(w);
     saveQueue();
     pushHistory(from.s, view, "queued");
-    log(-1, `toast "${spec.title ?? spec.message ?? spec.id}" waits for a tab (${spec.where})`, "info", from.s);
+    log(-1, `toast "${spec.title ?? spec.message ?? spec.id}" waits for a tab (${[spec.where].flat().join(", ")})`, "info", from.s);
     return { id: spec.id, status: "queued" };
 }
 
@@ -348,9 +348,9 @@ async function targetsOf(w: Waiting): Promise<chrome.tabs.Tab[]> {
 }
 
 /** Whether a tab's URL matches a toast's `where` pattern. */
-export function matchesWhere(where: string, url: string): boolean {
+export function matchesWhere(where: string | string[], url: string): boolean {
     try {
-        return matchAny([where], url);
+        return matchAny(Array.isArray(where) ? where : [where], url);
     } catch {
         return false;
     }
