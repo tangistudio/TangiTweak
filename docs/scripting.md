@@ -1539,7 +1539,9 @@ are made again.
 `tweak.onOverlay(route, fn)` gives a script its own GUI on a page: `fn` runs
 in a transparent frame laid over the tab, and whatever it draws in that
 frame's `document` shows on top of the page. Clicks on empty areas go
-through to the page.
+through to the page. The frame stays loaded while the page is open, so a GUI
+you show and hide (a palette behind a `ctx.shortcut`) is already warm: what
+it opens shows within a few milliseconds.
 
 ```tsx
 import { useSnapshot } from "valtio";

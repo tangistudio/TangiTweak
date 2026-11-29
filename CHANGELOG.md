@@ -12,6 +12,7 @@ its section below.
 - **Settings → Synced folder shows when a sync is running.** After you pick a folder the buttons read **Sync In Progress** and **Cancel** until the first sync ends, and **Folder path** lights up right after the pick instead of after the sync.
 - The Chrome build folder is now `dist-chrome/` (it was `dist-mv3/`). Load unpacked from there.
 - **Overlays show up sooner.** An `onOverlay` frame now starts loading as soon as the page does, and its handlers still run at their `when`. On a page with slow scripts, an overlay used to appear about 30 ms after `DOMContentLoaded` and now appears about 4 ms after it. `tweak.site` frames still wait for their `when`.
+- **What an overlay opens shows right away.** A palette or panel an `onOverlay` shows (from a shortcut, say) used to stay hidden and unclickable for about 35 ms, until the overlay re-measured where it draws. It now shows in about 4 ms.
 
 ## [0.42.0-alpha] - 2026-11-27
 

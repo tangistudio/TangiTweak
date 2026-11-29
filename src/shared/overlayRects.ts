@@ -108,11 +108,21 @@ export function collectRects(doc: Document, win: Window): Rect[] | null {
 /** call `measure` (debounced) whenever the overlay's layout may have changed */
 export function watchRects(doc: Document, win: Window, measure: () => void): () => void {
     let timer: ReturnType<typeof setTimeout> | null = null;
-    // timers, not requestAnimationFrame: a clipped-away frame may not get frames
+    let dirty = false;
+    // the first change is measured right away (what just opened shows without a wait), the rest at most every 30 ms
+    // and once more at the end; timers, not requestAnimationFrame: a clipped-away frame may not get frames
     const schedule = () => {
-        timer ??= setTimeout(() => {
+        if (timer) {
+            dirty = true;
+            return;
+        }
+        measure();
+        timer = setTimeout(() => {
             timer = null;
-            measure();
+            if (dirty) {
+                dirty = false;
+                schedule();
+            }
         }, 30);
     };
     const mo = new MutationObserver(schedule);

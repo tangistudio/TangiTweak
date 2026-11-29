@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import "../src/shared/transpile";
 import { endpointPair, type Endpoint, type OverlayInit } from "../src/shared/wire";
 import { StoreOwner, type StoreOwnerDeps } from "../src/background/engine/storeOwner";
 import { startOverlay, type OverlayRuntime } from "../src/overlay/overlayRuntime";
-import { clipPathFor, normalizeRects, MAX_RECTS, type Rect } from "../src/shared/overlayRects";
+import { clipPathFor, normalizeRects, watchRects, MAX_RECTS, type Rect } from "../src/shared/overlayRects";
 import { DisconnectedError, type RpcCall, type RpcResult } from "../src/shared/rpc";
 import { toWireResponse } from "../src/shared/ttFetch";
 import { ReplicaHub } from "../src/shared/storeReplica";
@@ -404,5 +404,28 @@ describe("overlay rects", () => {
     it("clip-path is the union of the rects, nothing when empty", () => {
         expect(clipPathFor([])).toBe("polygon(0 0, 0 0, 0 0)");
         expect(clipPathFor([[1, 2, 3, 4], [10, 10, 5, 5]])).toBe('path("M1 2h3v4h-3zM10 10h5v5h-5z")');
+    });
+
+    it("a change is measured right away (what just opened isn't clipped for a debounce), a burst once more at its end", async () => {
+        vi.useFakeTimers();
+        let n = 0;
+        const stop = watchRects(document, window, () => n++);
+        try {
+            document.body.appendChild(document.createElement("div"));
+            await Promise.resolve();
+            expect(n).toBe(1);
+            document.body.appendChild(document.createElement("div"));
+            await Promise.resolve();
+            document.body.appendChild(document.createElement("div"));
+            await Promise.resolve();
+            expect(n).toBe(1);
+            await vi.advanceTimersByTimeAsync(30);
+            expect(n).toBe(2);
+            await vi.advanceTimersByTimeAsync(30);
+            expect(n).toBe(2);
+        } finally {
+            stop();
+            vi.useRealTimers();
+        }
     });
 });
