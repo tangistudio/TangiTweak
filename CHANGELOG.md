@@ -15,6 +15,7 @@ its section below.
 
 ### Changed
 
+- **A toast's action buttons look like buttons.** They have a rounded border and a light fill in the toast's accent color that gets stronger on hover, in light and dark.
 - **The popup calls toasts "alerts".** The bell reads **Mute alerts** and the list under a tweak is headed **Recent alerts**.
 - **Overlays and toasts draw in the browser's top layer.** They now show above a page's highest `z-index`, its popovers, its modal dialogs and its fullscreen element. A page's open modal dialog still keeps the clicks; use `ctx.modal(true)` to take them.
 - **Settings → Synced folder shows when a sync is running.** After you pick a folder the buttons read **Sync In Progress** and **Cancel** until the first sync ends, and **Folder path** lights up right after the pick instead of after the sync.

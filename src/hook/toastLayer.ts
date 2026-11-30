@@ -94,8 +94,11 @@ const TOAST_CSS = `
 [part=icon] img{width:20px;height:20px;object-fit:contain}
 [part=title]{font-weight:600;grid-column:2}
 [part=message]{grid-column:2;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;white-space:pre-line}
-[part=actions]{grid-column:2;display:flex;gap:8px;margin-top:4px}
-[part=action]{font:inherit;font-weight:600;color:var(--tt-accent);background:none;border:0;padding:2px 0;cursor:pointer}
+[part=actions]{grid-column:2;display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+[part=action]{font:inherit;font-size:13px;font-weight:600;line-height:1.3;color:var(--tt-accent);background:color-mix(in srgb,var(--tt-accent) 10%,transparent);border:1px solid color-mix(in srgb,var(--tt-accent) 45%,transparent);border-radius:6px;padding:4px 10px;cursor:pointer;transition:background-color .12s,border-color .12s}
+[part=action]:hover{background:color-mix(in srgb,var(--tt-accent) 20%,transparent);border-color:var(--tt-accent)}
+[part=action]:active{background:color-mix(in srgb,var(--tt-accent) 28%,transparent)}
+[part=action]:focus-visible{outline:2px solid var(--tt-accent);outline-offset:2px}
 [part=close]{grid-column:3;grid-row:1;font:inherit;font-size:16px;line-height:1;color:inherit;opacity:.6;background:none;border:0;padding:2px 4px;cursor:pointer}
 [part=close]:hover,[part=close]:focus-visible{opacity:1}
 [part=source]{grid-column:2;font-size:12px;opacity:.65;cursor:grab;user-select:none}
