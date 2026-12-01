@@ -246,10 +246,10 @@ try {
     await mgr.waitForFunction(() => document.querySelector("#btn-save")?.getAttribute("data-state") === "saved", null, { timeout: 20000 });
     const saveStates = await mgr.evaluate(() => ({ seen: (window as any).__saveStates, status: document.querySelector("#editor-status")?.textContent }));
     check("Save button goes saving → saved; no separate saved text", saveStates.seen.includes("saving") && saveStates.seen.at(-1) === "saved" && !saveStates.status, JSON.stringify(saveStates));
-    const sawAnalyze = await mgr.waitForFunction(() =>
-        [...document.querySelectorAll("#log-entries .log-line")].some((l) => (l.textContent || "").includes("[sandbox] analyze")), null, { timeout: 8000 }
+    const sawSandbox = await mgr.waitForFunction(() =>
+        [...document.querySelectorAll("#log-entries .log-line")].some((l) => /\[sandbox\] (analyze|compileMany)/.test(l.textContent || "")), null, { timeout: 8000 }
     ).then(() => true, () => false);
-    check("sandbox analyze diagnostics visible in the Log view", sawAnalyze);
+    check("sandbox compile/analyze diagnostics visible in the Log view", sawSandbox);
     const sawCompile = await mgr.evaluate(() =>
         [...document.querySelectorAll("#log-entries .log-line")].some((l) => (l.textContent || "").includes("[compile]"))
     );
@@ -1328,6 +1328,43 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
         hotcall = await bp.evaluate(() => document.documentElement.dataset.hotcall).catch(() => null);
         check("onPage: a save that brings the onSite code to the open page answers its call (no reload)", hotcall === "site-page-badge|fast", String(hotcall));
         await deleteTweak(warmSend, "Hot call");
+        // onSite hot reload in MV3 chrome.userScripts: unchanged libraries stay cached and import.meta.hot preserves data across saves without reloading the page
+        await save("s_hmr_steady", "Hmr site", `export const steadyInits = (import.meta.hot?.data.inits ?? 0) + 1; import.meta.hot?.dispose((d) => { d.inits = steadyInits; });`, "steady");
+        const hmrCounter = (step: number) => `
+            export const count = (import.meta.hot?.data.count ?? 0) + ${step};
+            const hd = import.meta.hot?.data;
+            export const accepted: number[] = hd ? (hd.accepted ??= []) : [];
+            import.meta.hot?.dispose((d) => { d.count = count; });
+            import.meta.hot?.accept((m) => { accepted.push(m.count); });`;
+        const hmrIndex = (tag: string) => `
+            import { tweak } from "tangitweak";
+            import { steadyInits } from "./steady";
+            import { count, accepted } from "./counter";
+            const reloads = (import.meta.hot?.data.reloads ?? 0) + 1;
+            import.meta.hot?.dispose((d) => { d.reloads = reloads; });
+            tweak.onSite("*://*:*/page-badge*", () => {
+                (window as any).__hmrMv3 = ["${tag}", reloads, count, steadyInits, accepted.join(",")].join("|");
+            });`;
+        await save("s_hmr_counter", "Hmr site", hmrCounter(1), "counter");
+        await save("s_hmr_index", "Hmr site", hmrIndex("v1"));
+        let hmrVal: any = null;
+        for (let i = 0; i < 40 && hmrVal !== "v1|1|1|1|"; i++) {
+            if (i % 8 === 0) await bp.reload();
+            await warm.waitForTimeout(250);
+            hmrVal = await bp.evaluate(() => (window as any).__hmrMv3).catch(() => null);
+        }
+        check("onSite HMR (MV3): initial load runs with import.meta.hot", hmrVal === "v1|1|1|1|", String(hmrVal));
+        // Edit entry only (no page reload): entry carries data (reloads 1 -> 2), unchanged steady & counter stay cached
+        await save("s_hmr_index", "Hmr site", hmrIndex("v2"));
+        await bp.waitForFunction(() => (window as any).__hmrMv3 === "v2|2|1|1|", null, { timeout: 10000 }).catch(() => {});
+        hmrVal = await bp.evaluate(() => (window as any).__hmrMv3).catch(() => null);
+        check("onSite HMR (MV3): editing entry preserves data and keeps unchanged libs cached (no reload)", hmrVal === "v2|2|1|1|", String(hmrVal));
+        // Edit counter only (no page reload): counter carries data (1 -> 11) and fires accept(11); steady still cached
+        await save("s_hmr_counter", "Hmr site", hmrCounter(10), "counter");
+        await bp.waitForFunction(() => (window as any).__hmrMv3 === "v2|3|11|1|11", null, { timeout: 10000 }).catch(() => {});
+        hmrVal = await bp.evaluate(() => (window as any).__hmrMv3).catch(() => null);
+        check("onSite HMR (MV3): editing a lib preserves its data, fires accept and keeps sibling libs cached (no reload)", hmrVal === "v2|3|11|1|11", String(hmrVal));
+        await deleteTweak(warmSend, "Hmr site");
         await bp.close();
     }
 

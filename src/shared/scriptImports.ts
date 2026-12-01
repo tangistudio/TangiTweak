@@ -644,6 +644,8 @@ export function makeLibRequire<L extends ShippedLib>(
         module: {
             /** The library's exports, set or filled by its code. */
             exports: any;
+            /** Optional HMR runtime handle attached before evaluation. */
+            hot?: any;
         }
     ) => void,
     opts: LibRequireOptions<L> = {}

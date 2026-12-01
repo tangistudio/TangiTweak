@@ -286,7 +286,9 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
         throw new Error("no React");
     };
     const life = new ScriptLife({ doc, shadow: false, iframes: false, react: () => reactDom(), onError: (e) => log("error", errorLine(e, "teardown")) });
-    const runtime = new ScriptModuleRuntime();
+    const runtime = new ScriptModuleRuntime({
+        onError: (e, ctx) => log("error", errorLine(e, ctx)),
+    });
     let gen: Generation | null = null;
     let handlers: PageDocumentHandler[] = [];
     /** CSS imported by the script's libraries, added once */
@@ -315,7 +317,7 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
         const requireFrom = makeLibRequire(
             next.libs,
             (lib, require, moduleObj) => {
-                if (runInTweak(lib.src!, lib.name, require, moduleObj, common.logSink)) return;
+                if (runInTweak(lib.src!, lib.name, require, moduleObj, common.logSink, () => !lib.syntaxError && runtime.prepareModule(lib.name, moduleObj))) return;
                 const libId = lib.id ?? s;
                 const c = compileScript(lib.src!, {
                     ...common,
@@ -327,6 +329,9 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
                     siteStore: undefined,
                     setParam: async (key, value) => void (await ep.call("param.set", { key, value, lib: lib.name })),
                     importModule: require,
+                    prepareModule: (m) => {
+                        if (!lib.syntaxError) runtime.prepareModule(lib.name, m);
+                    },
                     remote: () => inertRemote(LIB_REMOTE),
                 });
                 if (c.error) throw new Error(`${lib.name}: ${c.error}`);
@@ -351,6 +356,7 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
             paramValues: next.params,
             importModule: requireFrom(init.name),
             wrapHost: (h) => runtime.bindHost(h as TweakHost),
+            prepareModule: (m) => runtime.prepareModule(init.name, m),
             remote: (r) => {
                 if (r.kind === "onDocument") return client.remote(r.key!, sig);
                 exposer.register(r.key!);

@@ -88,7 +88,7 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
     let dead = false;
     /** id of the live bridge that sent our current status (a reloaded extension injects a new one and revives us) */
     let activeBridgeId: string | null = null;
-    let domHandlers: { scriptId: string; name: string; src: string; params?: Record<string, any>; v?: string; fk?: string; depFks?: string[]; codeHash?: string; layers?: ScriptLayers }[] = [];
+    let domHandlers: { scriptId: string; name: string; src: string; params?: Record<string, any>; v?: string; fk?: string; depFks?: string[]; codeHash?: string; layers?: ScriptLayers; syntaxError?: string }[] = [];
     let libSources: ShippedLib[] = [];
     /** why onSite code doesn't run (user scripts are off), if it doesn't */
     let siteOff: string | null = null;
@@ -474,21 +474,32 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
             const gen = refire ? life.begin() : null;
             if (gen) gens.push([life, gen]);
             let runtime = runtimes.get(d.scriptId);
-            if (!runtime) runtimes.set(d.scriptId, (runtime = new ScriptModuleRuntime()));
+            if (!runtime)
+                runtimes.set(
+                    d.scriptId,
+                    (runtime = new ScriptModuleRuntime({
+                        onError: (e, ctx) => scriptLogUp(d.scriptId, "error", formatScriptError(d.name, e, ctx)),
+                    }))
+                );
             runtime.begin();
             try {
                 // shadow `console` inside the script so its console.* calls
                 // land in the extension LOG (not the page console);
                 // require resolves the shipped libs, reusing unchanged modules across hot reloads
                 const fn = scriptFn(d.name, d.src, d.fk);
-                const moduleObj = { exports: {} as any };
+                const moduleObj: { exports: any; hot?: any } = { exports: {} as any };
                 const shim = makeDocumentShim(d.scriptId, d.name, d.params || {}, ex);
                 const requireFrom = makeLibRequire(
                     libSources,
-                    (lib, require, m) => scriptFn(lib.name, lib.src!, lib.fk)(runtime.liveHost, scriptConsole(d.scriptId, lib.name), require, m, m.exports),
+                    (lib, require, m) => {
+                        const libFn = scriptFn(lib.name, lib.src!, lib.fk);
+                        if (!lib.syntaxError) runtime!.prepareModule(lib.name, m);
+                        libFn(runtime!.liveHost, scriptConsole(d.scriptId, lib.name), require, m, m.exports);
+                    },
                     { builtin: siteBuiltin, onSite: true, packageFn, cache: runtime.cache }
                 );
                 runtime.bindHost(shim.host);
+                if (!d.syntaxError) runtime.prepareModule(d.name, moduleObj);
                 shim.top(() => fn(shim.host, scriptConsole(d.scriptId, d.name), requireFrom(d.name), moduleObj, moduleObj.exports));
                 runtime.commit(!refire);
                 if (refire && d.codeHash) ranHash.set(d.scriptId, d.codeHash);

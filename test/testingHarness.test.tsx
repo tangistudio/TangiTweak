@@ -460,6 +460,94 @@ describe("tangitweak/test harness", () => {
         await t.dispose();
     });
 
+    it("supports import.meta.hot (data, dispose, accept, prune) across onSite, onPage and onOverlay reloads", async () => {
+        const t = await loadTweak({
+            name: "hmr",
+            files: {
+                "state.ts": `
+                    import { tweak } from "tangitweak";
+                    const cfg = tweak.params({ step: { type: "number", default: 1 } });
+                    export let count = (import.meta.hot?.data.count ?? 0) + cfg.step;
+                    const hotData = import.meta.hot?.data;
+                    export const accepted: number[] = hotData ? (hotData.accepted ??= []) : [];
+                    import.meta.hot?.dispose((d) => { d.count = count; });
+                    import.meta.hot?.accept((m) => { accepted.push(m.count); });
+                `,
+                "steady.ts": `
+                    export const steadyInits = (import.meta.hot?.data.inits ?? 0) + 1;
+                    import.meta.hot?.dispose((d) => {
+                        d.inits = steadyInits;
+                        console.log("DISPOSED:steady");
+                    });
+                `,
+                "extra.ts": `
+                    export const tag = "extra";
+                    import.meta.hot?.dispose(() => {
+                        console.log("DISPOSED:extra");
+                    });
+                    import.meta.hot?.prune(() => {
+                        console.log("PRUNED:extra");
+                    });
+                `,
+            },
+            code: `
+                import { tweak } from "tangitweak";
+                import { count, accepted } from "./state";
+                import { steadyInits } from "./steady";
+                const cfg = tweak.params({ useExtra: { type: "boolean", default: true } });
+                const tag = cfg.useExtra ? require("./extra").tag : "none";
+                const reloads = (import.meta.hot?.data.reloads ?? 0) + 1;
+                import.meta.hot?.dispose((d) => { d.reloads = reloads; });
+                tweak.onSite("*://example.com/*", () => {
+                    (window as any).__hmrSite = [reloads, count, steadyInits, tag, accepted.join(",")].join("|");
+                });
+                tweak.onPage("*://example.com/*", () => {
+                    document.body.dataset.hmrPage = [reloads, count, steadyInits, tag, accepted.join(",")].join("|");
+                });
+                tweak.onOverlay("*://example.com/*", (ctx) => {
+                    const el = ctx.once("hmr", () => {
+                        const d = document.createElement("div");
+                        d.dataset.testid = "hmr-ov";
+                        document.body.appendChild(d);
+                        return d;
+                    });
+                    el.textContent = [reloads, count, steadyInits, tag, accepted.join(",")].join("|");
+                });
+            `,
+        });
+        const countLogs = (needle: string) => t.logs.filter((l) => l.message.includes(needle)).length;
+        const page = await t.openPage("https://example.com/");
+        await page.flush();
+        expect((page.window as any).__hmrSite).toBe("1|1|1|extra|");
+        expect(page.document.body.dataset.hmrPage).toBe("1|1|1|extra|");
+        expect(page.overlay?.querySelector('[data-testid="hmr-ov"]')?.textContent).toBe("1|1|1|extra|");
+
+        // Entry reload: entry + dynamic state.ts advance via import.meta.hot.data, unchanged steady.ts stays cached (0 disposes)
+        await page.reload();
+        await page.flush();
+        expect((page.window as any).__hmrSite).toBe("2|2|1|extra|2");
+        expect(page.document.body.dataset.hmrPage).toBe("2|2|1|extra|2");
+        expect(page.overlay?.querySelector('[data-testid="hmr-ov"]')?.textContent).toBe("2|2|1|extra|2");
+        expect(countLogs("DISPOSED:steady")).toBe(0);
+        expect(countLogs("DISPOSED:extra")).toBe(0);
+
+        // Change step + drop extra.ts -> state carries via data (2 -> 12), accept receives 12, extra disposes & prunes in all 3 worlds
+        await t.setParams({ step: 10, useExtra: false });
+        await page.flush();
+        expect((page.window as any).__hmrSite).toBe("3|12|1|none|2,12");
+        expect(page.document.body.dataset.hmrPage).toBe("3|12|1|none|2,12");
+        expect(page.overlay?.querySelector('[data-testid="hmr-ov"]')?.textContent).toBe("3|12|1|none|2,12");
+        expect(countLogs("DISPOSED:extra")).toBe(3);
+        expect(countLogs("PRUNED:extra")).toBe(3);
+        expect(countLogs("DISPOSED:steady")).toBe(0);
+
+        // Closing the page disposes steady (onSite + onPage logs flush synchronously; overlay closes its bridge)
+        await page.close();
+        expect(countLogs("DISPOSED:steady")).toBe(2);
+        expect(t.logs.filter((l) => l.level === "error")).toEqual([]);
+        await t.dispose();
+    });
+
     it("catches invalid dynamic reads inside strategy: 'rules' handlers", async () => {
         await expect(
             loadTweak({

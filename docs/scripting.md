@@ -1534,6 +1534,43 @@ Handlers are told apart by position: the n-th `tweak.onPage` (or `onSite`,
 kind swaps their keys, so their mounts start over and their `once` values
 are made again.
 
+### Module caching and `import.meta.hot`
+
+Across `onSite`, `onPage`, `onOverlay` and `tangitweak/test`, editing one
+file in a multi-file tweak keeps unchanged imported modules cached in
+memory. Their module-level state and closures stay alive across saves while
+changed modules and their importers re-run. If a save fails to compile or
+throws at top level, the previous modules and state remain untouched.
+
+When a changed module needs to carry state across its own edit or clean up
+resources before re-running, use `import.meta.hot` (guard with `?.` because
+`import.meta.hot` is `undefined` during background compiles):
+
+```ts
+export let count = import.meta.hot?.data.count ?? 0;
+export const inc = () => ++count;
+
+import.meta.hot?.dispose((data) => {
+    data.count = count;
+});
+
+import.meta.hot?.accept((next) => {
+    // Runs after the reload commits with the new module's exports.
+});
+```
+
+- **`import.meta.hot.data`** is a mutable object preserved for that module
+  across hot reloads until the module is pruned or the script stops.
+- **`import.meta.hot.dispose(cb)`** runs with `data` right before a
+  previously loaded module re-evaluates on a hot reload (not on initial
+  load, not on syntax errors and not when served unchanged from cache). It
+  also runs before `prune` when a module is unimported or the script stops.
+- **`import.meta.hot.prune(cb)`** runs with `data` after a save drops the
+  last import of a library module or when the script stops, then clears
+  `data`.
+- **`import.meta.hot.accept(cb)`** runs with the reloaded module's new
+  exports once the reload commits.
+
 ## Overlays — `tweak.onOverlay`
 
 `tweak.onOverlay(route, fn)` gives a script its own GUI on a page: `fn` runs

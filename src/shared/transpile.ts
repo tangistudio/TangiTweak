@@ -25,17 +25,59 @@
  * @module
  */
 
+import { parse } from "acorn";
 import { transform } from "sucrase";
 import { jsxImportSource } from "./builtinSpecs";
 import { setTranspiler } from "./compile";
 import { dlogLevel } from "./debugLog";
 
+/**
+ * Rewrites `import.meta` MetaProperty AST nodes to `({hot:module.hot})` while
+ * preserving exact 1:1 line numbers. Fast-paths out when the source contains no
+ * `import.meta` tokens, and never touches strings, comments or property accesses.
+ */
+function rewriteImportMeta(js: string): string {
+    if (!/\bimport\s*\.\s*meta\b/.test(js)) return js;
+    let ast: any;
+    try {
+        ast = parse(js, { ecmaVersion: "latest", sourceType: "module", allowReturnOutsideFunction: true, allowHashBang: true });
+    } catch {
+        return js;
+    }
+    const spans: { start: number; end: number }[] = [];
+    const visit = (node: any) => {
+        if (!node || typeof node !== "object") return;
+        if (node.type === "MetaProperty" && node.meta?.name === "import" && node.property?.name === "meta") {
+            spans.push({ start: node.start, end: node.end });
+            return;
+        }
+        for (const key of Object.keys(node)) {
+            if (key === "type" || key === "start" || key === "end" || key === "loc") continue;
+            const v = node[key];
+            if (Array.isArray(v)) {
+                for (let i = 0; i < v.length; i++) visit(v[i]);
+            } else if (v && typeof v === "object" && typeof v.type === "string") {
+                visit(v);
+            }
+        }
+    };
+    visit(ast);
+    if (!spans.length) return js;
+    spans.sort((a, b) => b.start - a.start);
+    let out = js;
+    for (const { start, end } of spans) {
+        const nl = out.slice(start, end).split("\n").length - 1;
+        out = out.slice(0, start) + `({hot:module.hot}${nl > 0 ? "\n".repeat(nl) : ""})` + out.slice(end);
+    }
+    return out;
+}
+
 setTranspiler((code) => {
     try {
-        return transform(code, { transforms: ["typescript", "jsx", "imports"], jsxRuntime: "automatic", jsxImportSource: jsxImportSource(code), production: true, disableESTransforms: true }).code;
+        return rewriteImportMeta(transform(code, { transforms: ["typescript", "jsx", "imports"], jsxRuntime: "automatic", jsxImportSource: jsxImportSource(code), production: true, disableESTransforms: true }).code);
     } catch {}
     try {
-        return transform(code, { transforms: ["typescript", "imports"], disableESTransforms: true }).code;
+        return rewriteImportMeta(transform(code, { transforms: ["typescript", "imports"], disableESTransforms: true }).code);
     } catch (e: any) {
         // The script's error (Problems view) carries the syntax error and its line.
         dlogLevel("compile", "debug", "TS transpile failed (a syntax error — see the Problems view)");

@@ -9,6 +9,7 @@ its section below.
 
 ### Added
 
+- **`import.meta.hot` module lifecycle hooks.** Multi-file and single-file tweaks running in `onSite`, `onPage`, `onOverlay` and `tangitweak/test` now expose `import.meta.hot` (`data`, `dispose`, `prune` and `accept`) so edited modules can preserve state across saves or clean up resources before re-running. Unchanged imported modules stay cached without triggering `dispose`; failed compiles roll back cleanly.
 - **`ctx.modal(open)` in `onOverlay`.** `ctx.modal(true)` brings the overlay to the front and makes the page behind it inert, its own modal dialogs included, until `ctx.modal(false)` or the run ends. Esc doesn't end it.
 - **Clear a tweak's alerts in the popup.** The list of recent alerts under a tweak kept its last 20 until the browser restarted the extension. **Clear** now empties it.
 - **The popup tells open alerts from closed ones.** An alert still in a tab, on screen or folded into its corner's pill, reads **open**. One that was closed, or whose tab closed, reads **closed** and is dimmed.
@@ -22,7 +23,7 @@ its section below.
 - The Chrome build folder is now `dist-chrome/` (it was `dist-mv3/`). Load unpacked from there.
 - **Overlays show up sooner.** An `onOverlay` frame now starts loading as soon as the page does, and its handlers still run at their `when`. On a page with slow scripts, an overlay used to appear about 30 ms after `DOMContentLoaded` and now appears about 4 ms after it. `tweak.site` frames still wait for their `when`.
 - **What an overlay opens shows right away.** A palette or panel an `onOverlay` shows (from a shortcut, say) used to stay hidden and unclickable for about 35 ms, until the overlay re-measured where it draws. It now shows in about 4 ms.
-- **Hot-reloading `onSite` tweaks is faster, preserves unchanged modules, reaches more frames and survives extension reloads.** Updated `onSite` units now ship proactively with the hot-update bundle instead of waiting for a follow-up request. Untouched `onSite` tweaks keep their live state when you edit another tweak. Editing one file in a multi-file `onSite` tweak reuses unchanged imported modules so their module-level state survives saves while changed modules and their importers re-run. `about:blank` and `srcdoc` iframes run and hot-reload `onSite` tweaks on load. Already-open tabs reattach automatically after installing, updating or reloading TangiTweak without needing a page reload (uses the `scripting` permission).
+- **Hot-reloading tweaks is incremental across the background and all execution worlds.** Saving one file now rebuilds only that file and its reverse importers in the background instead of recompiling every tweak and pushes updates only to affected `onPage`, `onOverlay` and `onSite` scopes. Unchanged imported modules stay cached in `onSite`, `onPage`, `onOverlay` and `tangitweak/test` with transactional rollback on errors. Updated `onSite` units ship proactively with the hot-update bundle, untouched `onSite` tweaks keep their live state, `about:blank` and `srcdoc` iframes run and hot-reload `onSite` tweaks on load and already-open tabs reattach automatically after installing, updating or reloading TangiTweak without needing a page reload (uses the `scripting` permission).
 
 ### Fixed
 

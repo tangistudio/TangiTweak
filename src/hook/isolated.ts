@@ -58,7 +58,9 @@ import { FrameKeyOffers } from "../shared/frameKeys";
     /** the port under the link */
     let linkPort: chrome.runtime.Port | null = null;
     /** the owner refused this frame: nothing more to do */
-    const runtime = new ScriptModuleRuntime();
+    const runtime = new ScriptModuleRuntime({
+        onError: (e, ctx) => log("error", formatScriptError(scriptName, e, ctx)),
+    });
     let stopped = false;
     /** keep the link up (top frame with an overlay: its calls must find us) */
     let eager = false;
@@ -344,17 +346,24 @@ import { FrameKeyOffers } from "../shared/frameKeys";
         const ran = new Set([init.name]);
         runtime.begin();
         try {
+            const entryFn = scriptFunction(init.src, init.name);
             const codeOf = (importer: string) => (importer === init.name ? init.src : (init.libs.find((l) => l.name === importer)?.src ?? ""));
             const shim = makeShim();
             runtime.bindHost(shim.host);
             // the tweak's modules run with its `tweak`: their handlers, params and stores are its own
             const requireFrom = makeLibRequire(
                 init.libs,
-                (lib, require, moduleObj) => (ran.add(lib.name), scriptFunction(lib.src!, lib.name)(runtime.liveHost, consoleProxy, require, moduleObj, moduleObj.exports)),
+                (lib, require, moduleObj) => {
+                    ran.add(lib.name);
+                    const libFn = scriptFunction(lib.src!, lib.name);
+                    if (!lib.syntaxError) runtime.prepareModule(lib.name, moduleObj);
+                    libFn(runtime.liveHost, consoleProxy, require, moduleObj, moduleObj.exports);
+                },
                 { builtin: scriptBuiltin(codeOf, hotRegistry(init.name).begin()), cache: runtime.cache }
             );
-            const moduleObj = { exports: {} as any };
-            shim.top(() => scriptFunction(init.src, init.name)(shim.host, consoleProxy, requireFrom(init.name), moduleObj, moduleObj.exports));
+            const moduleObj: { exports: any; hot?: any } = { exports: {} as any };
+            runtime.prepareModule(init.name, moduleObj);
+            shim.top(() => entryFn(shim.host, consoleProxy, requireFrom(init.name), moduleObj, moduleObj.exports));
             for (const name of runtime.cache.usedNames()) ran.add(name);
             runtime.commit();
             dom = allowShadowOverlay ? [...shim.dom, ...shim.shadowOverlays] : shim.dom;

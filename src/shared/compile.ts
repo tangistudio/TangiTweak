@@ -246,6 +246,16 @@ export interface ResApiOverrides {
      * (this context can't show toasts).
      */
     toast?: (spec: ToastSpec) => Promise<ToastResult>;
+    /**
+     * Optional hook called right before the parsed entry script executes,
+     * allowing runtimes to attach `module.hot` and run prior dispose hooks.
+     */
+    prepareModule?: (moduleObj: {
+        /** The module's exports object. */
+        exports: any;
+        /** Optional HMR runtime handle attached before evaluation. */
+        hot?: any;
+    }) => void;
     /** Which tab a toast goes to when it doesn't say (`where`): `"this"` in page and overlay code. Default `"active"`. */
     toastWhere?: string;
 }
@@ -379,10 +389,11 @@ export function compileScript(code: string, overrides?: ResApiOverrides): Compil
         const r = runnableOf(code);
         syntax = r.syntax;
         const js = r.js;
-        const moduleObj = { exports: {} as any };
+        const moduleObj: { exports: any; hot?: any } = { exports: {} as any };
         // eslint-disable-next-line no-new-func
         const fn = scriptFunction(js, overrides?.name ?? "");
         parsed = true;
+        overrides?.prepareModule?.(moduleObj);
         const shim = makeShim(owner, overrides, overrides?.name ?? "");
         const libHost = overrides?.wrapHost ? (overrides.wrapHost(shim.host) as TweakHost) : shim.host;
         const requireShim = overrides?.importModule
@@ -428,13 +439,18 @@ export function runInTweak(
     moduleObj: {
         /** The module's exports, set or filled by its code. */
         exports: any;
+        /** Optional HMR runtime handle attached before evaluation. */
+        hot?: any;
     },
-    logSink?: ResApiOverrides["logSink"]
+    logSink?: ResApiOverrides["logSink"],
+    beforeRun?: () => void
 ): boolean {
     const top = collectors[collectors.length - 1];
     const host = top && collectorOf.get(top)?.host;
     if (!host) return false;
-    scriptFunction(runnableOf(code).js, name)(host, makeForwardingConsole(logSink), require, moduleObj, moduleObj.exports);
+    const fn = scriptFunction(runnableOf(code).js, name);
+    beforeRun?.();
+    fn(host, makeForwardingConsole(logSink), require, moduleObj, moduleObj.exports);
     return true;
 }
 

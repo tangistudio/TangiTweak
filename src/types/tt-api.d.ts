@@ -1731,6 +1731,55 @@ declare namespace TangiTweak {
         readonly [K in keyof T as ParamIsReadonly<T[K]> extends true ? K : never]: ParamEntryValue<T[K]>;
     };
 
+    /**
+     * Per-module hot-reload handle exposed on `import.meta.hot` (and
+     * `module.hot`) in `onSite`, `onPage`, `onOverlay` and `tangitweak/test`.
+     * `undefined` during background and sandbox compiles, so guard access with
+     * `import.meta.hot?.…`.
+     *
+     * @example
+     * export let count = import.meta.hot?.data.count ?? 0;
+     * import.meta.hot?.dispose((data) => { data.count = count; });
+     */
+    interface ImportMetaHot {
+        /**
+         * Persistent mutable object preserved for this module across hot
+         * reloads until the module is pruned or the script stops.
+         */
+        readonly data: Record<string, any>;
+        /**
+         * Registers a callback invoked with {@link data} right before this
+         * module re-evaluates on a hot reload, when it is pruned or when the
+         * script stops. Not called on initial load or when the module is
+         * served unchanged from cache.
+         */
+        dispose(cb: (data: Record<string, any>) => void): void;
+        /**
+         * Registers a callback invoked with {@link data} when a previously
+         * imported module is no longer reached by the script or when the
+         * script stops. The module's {@link data} is cleared afterward.
+         */
+        prune(cb: (data: Record<string, any>) => void): void;
+        /**
+         * Registers a callback invoked with this module's new exports object
+         * after a hot reload commits. Errors thrown by the callback are logged
+         * without breaking the reload.
+         */
+        accept(cb?: (newModule: any) => void): void;
+    }
+
+}
+
+/**
+ * Standard module metadata augmented with TangiTweak's hot-reload API.
+ */
+interface ImportMeta {
+    /**
+     * Per-module hot-reload handle (`data`, `dispose`, `prune`, `accept`) in
+     * `onSite`, `onPage`, `onOverlay` and `tangitweak/test`; `undefined`
+     * during background and sandbox compiles.
+     */
+    readonly hot?: TangiTweak.ImportMetaHot;
 }
 
 /**

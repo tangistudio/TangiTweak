@@ -288,4 +288,161 @@ register(${JSON.stringify(v)} + ":" + p.x);`;
         }
         expect(runs).toBe(2);
     });
+
+    it("rewrites import.meta to ({hot:module.hot}) with 1:1 lines without touching strings, comments or properties", () => {
+        const src = [
+            `const a = import.meta.hot?.data;`,
+            `const b = "import.meta.hot";`,
+            `const c = \`import.meta.hot\`;`,
+            `// import.meta.hot`,
+            `const d = ({ import: { meta: 1 } }).import.meta;`,
+            `const e = import`,
+            `  .meta.hot;`,
+            `export const line = new Error().stack;`,
+        ].join("\n");
+        const out = toRunnableJs(src);
+        expect(out.split("\n").length).toBe(src.split("\n").length);
+        expect(out).toContain(`const a = ({hot:module.hot}).hot?.data;`);
+        expect(out).toContain(`const b = "import.meta.hot";`);
+        expect(out).toContain("const c = `import.meta.hot`;");
+        expect(out).toContain(`// import.meta.hot`);
+        expect(out).toContain(`({ import: { meta: 1 } }).import.meta;`);
+        expect(out).toContain(`({hot:module.hot}\n).hot;`);
+
+        // Background compile (no prepareModule): import.meta.hot is undefined
+        const bg = compileScript(`export const hasHot = Boolean(import.meta.hot); export const val = import.meta.hot?.data.x ?? "bg";`, { name: "bg/index" });
+        expect(bg.error).toBeNull();
+        expect(bg.exports).toEqual({ hasHot: false, val: "bg" });
+    });
+
+    it("ScriptModuleRuntime drives import.meta.hot data, dispose, accept, prune, rollback and error isolation", () => {
+        const events: string[] = [];
+        const errors: string[] = [];
+        const rt = new ScriptModuleRuntime({
+            onError: (e, ctx) => errors.push(`${ctx}: ${(e as Error).message}`),
+        });
+        (globalThis as any).__hmrEv = events;
+        try {
+            const runPass = (entryCode: string, libs: ShippedLib[]) => {
+                rt.begin();
+                try {
+                    const entryFn = scriptFunction(toRunnableJs(entryCode), "t/index");
+                    const shim = makePageShim({ ...base, world: "page" });
+                    rt.bindHost(shim.host);
+                    const req = makeLibRequire(
+                        libs,
+                        (l, r, m) => {
+                            const libFn = scriptFunction(l.src!, l.name);
+                            if (!l.syntaxError) rt.prepareModule(l.name, m);
+                            libFn(rt.liveHost, console, r, m, m.exports);
+                        },
+                        { cache: rt.cache }
+                    );
+                    const m: { exports: any; hot?: any } = { exports: {} };
+                    rt.prepareModule("t/index", m);
+                    shim.top(() => entryFn(shim.host, console, req("t/index"), m, m.exports));
+                    rt.commit();
+                    return m.exports;
+                } catch (e) {
+                    rt.rollback();
+                    throw e;
+                }
+            };
+
+            const steady = lib(
+                "t/steady",
+                `const ev = (globalThis as any).__hmrEv;
+                ev.push("steady:eval");
+                export let hits = (import.meta.hot?.data.hits ?? 0) + 1;
+                import.meta.hot?.dispose((d) => { ev.push("steady:dispose"); d.hits = hits; });
+                import.meta.hot?.prune(() => { ev.push("steady:prune"); });
+                import.meta.hot?.accept((m) => { ev.push("steady:accept:" + m.hits); });`
+            );
+            const makeCounter = (step: number, extra = "") =>
+                lib(
+                    "t/counter",
+                    `const ev = (globalThis as any).__hmrEv;
+                    export let n = (import.meta.hot?.data.n ?? 0) + ${step};
+                    ev.push("counter:eval:" + n);
+                    import.meta.hot?.dispose((d) => { ev.push("counter:dispose:" + n); d.n = n; ${extra} });
+                    import.meta.hot?.prune((d) => { ev.push("counter:prune:" + d.n); });
+                    import.meta.hot?.accept((m) => { ev.push("counter:accept:" + m.n); });`
+                );
+            const makeEntry = (tag: string, withSteady = true, fail = "") =>
+                `import { n } from "./counter";
+                ${withSteady ? `import { hits } from "./steady";` : `const hits = -1;`}
+                const ev = (globalThis as any).__hmrEv;
+                export const info = "${tag}:" + n + ":" + hits + ":" + (import.meta.hot?.data.prev ?? "none");
+                ev.push("entry:eval:" + info);
+                import.meta.hot?.dispose((d) => { ev.push("entry:dispose:${tag}"); d.prev = "${tag}"; });
+                import.meta.hot?.prune(() => { ev.push("entry:prune:${tag}"); });
+                import.meta.hot?.accept((m) => { ev.push("entry:accept:" + m.info); });
+                ${fail}`;
+
+            // 1. Initial load: no dispose, accept or prune fires
+            const r1 = runPass(makeEntry("e1"), [steady, makeCounter(1)]);
+            expect(r1.info).toBe("e1:1:1:none");
+            expect(events).toEqual(["counter:eval:1", "steady:eval", "entry:eval:e1:1:1:none"]);
+            events.length = 0;
+
+            // 2. Edit entry + counter; steady is unchanged -> steady stays cached (no dispose/accept)
+            const r2 = runPass(makeEntry("e2"), [steady, makeCounter(10)]);
+            expect(r2.info).toBe("e2:11:1:e1");
+            expect(events).toEqual([
+                "entry:dispose:e1",
+                "counter:dispose:1",
+                "counter:eval:11",
+                "entry:eval:e2:11:1:e1",
+                "counter:accept:11",
+                "entry:accept:e2:11:1:e1",
+            ]);
+            events.length = 0;
+
+            // 3. Syntax error in entry skips dispose completely
+            expect(() => runPass(`export const broken = (`, [steady, makeCounter(10)])).toThrow();
+            expect(events).toEqual([]);
+
+            // 4. Runtime throw after dispose rolls back staged callbacks and skips accept
+            expect(() => runPass(makeEntry("eBad", true, `throw new Error("boom");`), [steady, makeCounter(10)])).toThrow("boom");
+            expect(events).toEqual(["entry:dispose:e2", "entry:eval:eBad:11:1:e2"]);
+            events.length = 0;
+
+            // 5. Drop steady import + throwing dispose callback -> error isolated, steady disposed & pruned
+            const r3 = runPass(makeEntry("e3", false), [steady, makeCounter(5, `throw new Error("dispose fail");`)]);
+            expect(r3.info).toBe("e3:16:-1:e2");
+            expect(events).toEqual([
+                "entry:dispose:e2",
+                "counter:dispose:11",
+                "counter:eval:16",
+                "entry:eval:e3:16:-1:e2",
+                "counter:accept:16",
+                "entry:accept:e3:16:-1:e2",
+                "steady:dispose",
+                "steady:prune",
+            ]);
+            events.length = 0;
+
+            // 6. Re-importing pruned steady starts with fresh empty data; counter's throwing dispose is isolated
+            const r4 = runPass(makeEntry("e4", true), [steady, makeCounter(1)]);
+            expect(r4.info).toBe("e4:17:1:e3");
+            expect(errors).toEqual(["t/counter import.meta.hot.dispose: dispose fail"]);
+            events.length = 0;
+
+            // 7. runtime.dispose() runs dispose + prune for every active module once (idempotent)
+            rt.dispose();
+            expect(events).toEqual([
+                "steady:dispose",
+                "steady:prune",
+                "entry:dispose:e4",
+                "entry:prune:e4",
+                "counter:dispose:17",
+                "counter:prune:17",
+            ]);
+            events.length = 0;
+            rt.dispose();
+            expect(events).toEqual([]);
+        } finally {
+            delete (globalThis as any).__hmrEv;
+        }
+    });
 });

@@ -1857,8 +1857,12 @@ export async function loadTweak(source: TweakSource, options: LoadTweakOptions =
                     react: () => isoReact(),
                     onError: (e) => logSink(s.name, "error", "onPage teardown", formatScriptError(s.name, e, "teardown")),
                 }),
-                siteRuntime: new ScriptModuleRuntime(),
-                isoRuntime: new ScriptModuleRuntime(),
+                siteRuntime: new ScriptModuleRuntime({
+                    onError: (e, ctx) => logSink(s.name, "error", `onSite ${ctx}`, formatScriptError(s.name, e, ctx)),
+                }),
+                isoRuntime: new ScriptModuleRuntime({
+                    onError: (e, ctx) => logSink(s.name, "error", `onPage ${ctx}`, formatScriptError(s.name, e, ctx)),
+                }),
                 setIsoReact: (fn) => {
                     isoReact = fn;
                 },
@@ -1967,13 +1971,19 @@ export async function loadTweak(source: TweakSource, options: LoadTweakOptions =
                     st.siteRuntime.begin(shim.host);
                     try {
                         inScope(siteScope, () => {
+                            const entryFn = scriptFunction(src, s.name);
                             const requireFrom = makeLibRequire(
                                 libs,
-                                (lib, req, mod) => scriptFunction(lib.src!, lib.name)(st.siteRuntime.liveHost, consoleSite, wrapReq(req), mod, mod.exports),
+                                (lib, req, mod) => {
+                                    const libFn = scriptFunction(lib.src!, lib.name);
+                                    if (!lib.syntaxError) st.siteRuntime.prepareModule(lib.name, mod);
+                                    libFn(st.siteRuntime.liveHost, consoleSite, wrapReq(req), mod, mod.exports);
+                                },
                                 { builtin: siteBuiltin, onSite: true, cache: st.siteRuntime.cache }
                             );
-                            const mod = { exports: {} as any };
-                            shim.top(() => scriptFunction(src, s.name)(shim.host, consoleSite, wrapReq(requireFrom(s.name)), mod, mod.exports));
+                            const mod: { exports: any; hot?: any } = { exports: {} as any };
+                            st.siteRuntime.prepareModule(s.name, mod);
+                            shim.top(() => entryFn(shim.host, consoleSite, wrapReq(requireFrom(s.name)), mod, mod.exports));
                         });
                         st.siteRuntime.commit();
                     } catch (e) {
@@ -2161,13 +2171,19 @@ export async function loadTweak(source: TweakSource, options: LoadTweakOptions =
                     let requireFrom: (importer: string) => (spec: string) => any;
                     try {
                         requireFrom = inScope(isoScope, () => {
+                            const entryFn = scriptFunction(src, s.name);
                             const req = makeLibRequire(
                                 libs,
-                                (lib, r, mod) => scriptFunction(lib.src!, lib.name)(st.isoRuntime.liveHost, consoleIso, wrapReq(r), mod, mod.exports),
+                                (lib, r, mod) => {
+                                    const libFn = scriptFunction(lib.src!, lib.name);
+                                    if (!lib.syntaxError) st.isoRuntime.prepareModule(lib.name, mod);
+                                    libFn(st.isoRuntime.liveHost, consoleIso, wrapReq(r), mod, mod.exports);
+                                },
                                 { builtin: scriptBuiltin(codeOf, hotRegistry(`${s.name}\u0000${pageId}`).begin()), cache: st.isoRuntime.cache }
                             );
-                            const mod = { exports: {} as any };
-                            shim.top(() => scriptFunction(src, s.name)(shim.host, consoleIso, wrapReq(req(s.name)), mod, mod.exports));
+                            const mod: { exports: any; hot?: any } = { exports: {} as any };
+                            st.isoRuntime.prepareModule(s.name, mod);
+                            shim.top(() => entryFn(shim.host, consoleIso, wrapReq(req(s.name)), mod, mod.exports));
                             return req;
                         });
                         st.isoRuntime.commit();
