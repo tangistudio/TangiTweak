@@ -45,7 +45,7 @@ import { builtinSpec } from "./builtinSpecs";
 import { proxy } from "valtio/vanilla";
 import { ReplicaHub } from "./storeReplica";
 import { claimStoreName, storePersist } from "./storeOps";
-import { analyzeScript, lintLineWarning, rulesMessage, type LintAnalysis, type NetAnalysis } from "./scriptLint";
+import { analyzeScript, lintLineWarning, rulesMessage, scriptLint, type LintAnalysis, type NetAnalysis } from "./scriptLint";
 import type { StorePersist, WireRequest, WireResponse } from "./wire";
 import { fromWireResponse, splitFetchInit, toWireRequest, type WtFetchInit } from "./ttFetch";
 
@@ -1431,6 +1431,20 @@ export function siteProblems(code: string, routes: RouteMeta[]): string[] {
     }
     for (const d of a.checks) out.push(lintLineWarning(d));
     return out;
+}
+
+const MODULE_EFFECT_HINT = /\b(?:window|document|globalThis|self|console|fetch|setInterval|setTimeout|requestAnimationFrame|addEventListener|removeEventListener|dispatchEvent|localStorage|sessionStorage|history|navigator|visualViewport|observe|prototype|defineProperty|defineProperties|assign|log|toast|storage)\b/;
+
+/**
+ * Problems view warnings (`"line N (warning): …"`) for top-level side effects
+ * in a cached library module (one without top-level compile-bound `tweak.*`
+ * calls or `import.meta.hot`).
+ */
+export function moduleSideEffectProblems(code: string): string[] {
+    if (!MODULE_EFFECT_HINT.test(code)) return [];
+    return scriptLint(code, { isModule: true })
+        .filter((d) => d.rule === "no-cached-module-side-effects")
+        .map(lintLineWarning);
 }
 
 const lineAt = (code: string, at: number) => code.slice(0, at).split("\n").length;

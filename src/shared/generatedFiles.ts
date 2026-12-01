@@ -135,6 +135,7 @@ export function tsconfigText(): string {
 export const ESLINT_RULES = {
     "no-invalid-world-access": { level: "error", description: "onSite handlers can't use stores or handles; network handlers can't use tweak.siteStore" },
     "no-rules-side-effects": { level: "warn", description: 'code in strategy "rules" handlers runs once, not for each request' },
+    "no-cached-module-side-effects": { level: "warn", description: "top-level side effects in a cached module run once and don't re-run when importing scripts change" },
     "valid-selectors-and-shortcuts": { level: "error", description: "static selectors and shortcut keys must be valid" },
     "valid-package-imports": { level: "error", description: "URL imports aren't supported: import packages by name from package.json dependencies" },
 } satisfies Record<LintRule | "valid-package-imports", { level: "error" | "warn"; description: string }>;
@@ -191,12 +192,15 @@ function importProblem(spec) {
     return isUrlSpec(spec) && !builtinSpecIn(spec, BUILTINS) ? urlImportMessage(spec) : null;
 }
 
+const ENTRY_OR_TEST = /(?:^|[/\\\\])(?:__tests__[/\\\\]|index\\.[cm]?[jt]sx?$)|\\.(?:test|spec|config)\\.[cm]?[jt]sx?$/i;
 const analyses = new WeakMap();
 function diagnosticsOf(context) {
     const sourceCode = context.sourceCode ?? context.getSourceCode();
     let found = analyses.get(sourceCode.ast);
     if (!found) {
-        found = core.diagnostics(core.analyze(sourceCode.ast, sourceCode.scopeManager));
+        const file = context.filename ?? context.getFilename?.() ?? "";
+        const opts = file && ENTRY_OR_TEST.test(file) ? { isModule: false } : undefined;
+        found = core.diagnostics(core.analyze(sourceCode.ast, sourceCode.scopeManager), opts);
         analyses.set(sourceCode.ast, found);
     }
     return found;

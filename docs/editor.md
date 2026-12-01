@@ -461,6 +461,10 @@ The Editor's own checks come along as ESLint rules, in
   code, `tweak.siteStore` in network handlers;
 - `tangitweak/no-rules-side-effects` (a warning): logging, timers or store
   writes in `strategy: "rules"` handlers;
+- `tangitweak/no-cached-module-side-effects` (a warning): top-level side
+  effects (DOM/global mutations, listeners, timers, observers, fetch or
+  logging) in a library module that stays cached when importing scripts
+  change;
 - `tangitweak/valid-selectors-and-shortcuts`: bad CSS selectors and
   shortcut keys;
 - `tangitweak/valid-package-imports`: URL imports (import packages by name

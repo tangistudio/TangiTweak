@@ -7,6 +7,9 @@
  *   network handlers using `tweak.siteStore`;
  * - `no-rules-side-effects`: per-request-looking code (logging, fetch,
  *   timers, store writes) in `strategy: "rules"` handlers;
+ * - `no-cached-module-side-effects`: top-level side effects (DOM/global
+ *   mutations, listeners, timers, observers, fetch, logging) in library
+ *   modules that stay cached across edits to importing scripts;
  * - `valid-selectors-and-shortcuts`: static CSS selectors of `ctx.elements`
  *   / `ctx.mount` / `ctx.iframes` / `ctx.shortcut({ iframes })` and static
  *   `ctx.shortcut` keys; a `shadow: true` selector that looks like it spans
@@ -26,8 +29,20 @@ import { transform } from "sucrase";
 import { NO_SITE_STORE, SITE_NO_HANDLES, SITE_NO_STORES } from "./remote";
 import { parseShortcut } from "./shortcut";
 
-export type LintRule = "no-invalid-world-access" | "no-rules-side-effects" | "valid-selectors-and-shortcuts";
+export type LintRule =
+    | "no-invalid-world-access"
+    | "no-rules-side-effects"
+    | "no-cached-module-side-effects"
+    | "valid-selectors-and-shortcuts";
 export type LintSeverity = "error" | "warning";
+
+export interface LintOptions {
+    /**
+     * Whether this file is a library module (cached when unchanged) rather than
+     * an entry script. When omitted, files with exports are treated as modules.
+     */
+    isModule?: boolean;
+}
 
 export interface LintDiagnostic {
     rule: LintRule;
@@ -78,6 +93,10 @@ export interface LintAnalysis {
     sites: SiteAnalysis[];
     nets: NetAnalysis[];
     checks: LintDiagnostic[];
+    hasExports: boolean;
+    hasCompileBound: boolean;
+    hasHot: boolean;
+    topEffects: { text: string; line: number; node: unknown }[];
 }
 
 /** The rules over an ESTree AST and its eslint-scope ScopeManager. Self-contained: embedded in the ESLint plugin. */
@@ -85,6 +104,24 @@ export function scriptLintCore(env: LintEnv) {
     const NET = ["onRequest", "onResponseHeaders", "onResponseBody"];
     const STORES = ["pageStore", "tabStore", "globalStore"];
     const HANDLES = ["onSite", "onPage", "onOverlay"];
+    const COMPILE_BOUND = [
+        "every", "onToastAction", "toastPane", "toastStyle",
+        "onRequest", "onResponseHeaders", "onResponseBody",
+        "onSite", "onPage", "onOverlay",
+        "site", "params", "globalStore", "tabStore", "pageStore", "siteStore",
+    ];
+    const GLOBALS = ["window", "globalThis", "self"];
+    const DOM_TARGETS = ["window", "document", "globalThis", "self", "history", "navigator", "visualViewport"];
+    const LIVE_DOM_QUERIES = ["querySelector", "getElementById", "closest"];
+    const DOM_MUTATE = ["append", "prepend", "appendChild", "insertBefore", "insertAdjacentElement", "insertAdjacentHTML", "insertAdjacentText", "remove", "removeChild", "replaceChild", "replaceChildren", "setAttribute", "removeAttribute", "write", "writeln"];
+    const CLASSLIST_MUTATE = ["add", "remove", "toggle", "replace"];
+    const EVENT_METHODS = ["addEventListener", "removeEventListener", "dispatchEvent"];
+    const STORAGE_MUTATE = ["setItem", "removeItem", "clear"];
+    const HISTORY_MUTATE = ["pushState", "replaceState", "back", "forward", "go"];
+    const TIMERS = ["setInterval", "setTimeout", "requestAnimationFrame"];
+    const OBSERVERS = ["MutationObserver", "ResizeObserver", "IntersectionObserver"];
+    const TWEAK_EFFECTS = ["fetch", "log", "toast"];
+    const TWEAK_STORAGE_MUTATE = ["set", "delete", "clear"];
     const CONSOLE = ["log", "info", "warn", "error", "debug", "trace", "table", "dir"];
     const DOM_CALLS = ["elements", "mount", "iframes", "shortcut"];
     const SKIP = new Set(["parent", "loc", "range", "start", "end", "leadingComments", "trailingComments", "comments", "tokens"]);
@@ -108,6 +145,10 @@ export function scriptLintCore(env: LintEnv) {
 
     function rulesMessage(label: string, text: string, does: string): string {
         return `${label}: \`${text}\` runs once, when scripts load — not for each request: on strategy "rules" the handler only computes a fixed rule that the browser then applies by itself. To ${does}, use a per-request strategy ("extension", "debugger" or "helper")`;
+    }
+
+    function cachedModuleMessage(text: string): string {
+        return `Top-level \`${text}\` runs once because this module stays cached when importing scripts change. Move it into a tweak handler or an exported setup function. Use \`import.meta.hot.dispose()\` if it should run once on module load.`;
     }
 
     /** blank what's inside quotes, () and [] (same length), so only the top level is left */
@@ -394,10 +435,195 @@ export function scriptLintCore(env: LintEnv) {
                 if (args.length >= 2) checkSelector(args[0], isTrue(prop(args[2], "shadow")));
             } else if (args.length) checkSelector(args[0], isTrue(prop(lastObject(), "shadow")));
         }
-        return { sites, nets, checks };
+
+        // Top-level side effects in a cached library module (one without top-level
+        // compile-bound tweak.* calls and without import.meta.hot lifecycle handling).
+        let hasExports = false;
+        for (const stmt of ast.body || []) {
+            if (stmt.type === "ExportNamedDeclaration" || stmt.type === "ExportDefaultDeclaration" || stmt.type === "ExportAllDeclaration") {
+                hasExports = true;
+                break;
+            }
+            if (stmt.type === "ExpressionStatement" && stmt.expression?.type === "AssignmentExpression") {
+                const l = unwrap(stmt.expression.left);
+                if (l?.type === "MemberExpression" && !l.computed) {
+                    const obj = unwrap(l.object);
+                    if (obj?.type === "Identifier" && ((obj.name === "module" && l.property?.name === "exports") || obj.name === "exports") && isGlobal(obj)) {
+                        hasExports = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const globalNamed = (n: any, names: string[]): string | null => {
+            n = unwrap(n);
+            if (!n) return null;
+            if (n.type === "Identifier" && isGlobal(n) && names.includes(n.name)) return n.name;
+            if (n.type === "MemberExpression" && !n.computed && n.property?.type === "Identifier" && names.includes(n.property.name)) {
+                const obj = unwrap(n.object);
+                if (obj?.type === "Identifier" && isGlobal(obj) && GLOBALS.includes(obj.name)) return n.property.name;
+            }
+            return null;
+        };
+        const isLiveDom = (n: any, seen = new Set<any>()): boolean => {
+            n = unwrap(n);
+            if (!n || seen.has(n)) return false;
+            seen.add(n);
+            if (n.type === "Identifier") {
+                if (isGlobal(n)) return DOM_TARGETS.includes(n.name);
+                const v = varOf(n);
+                const d = v?.defs?.length === 1 ? v.defs[0] : null;
+                if (d && d.type === "Variable" && d.node.id.type === "Identifier" && d.node.init) return isLiveDom(d.node.init, seen);
+                return false;
+            }
+            if (n.type === "MemberExpression") return isLiveDom(n.object, seen);
+            if (n.type === "CallExpression") {
+                const c = unwrap(n.callee);
+                return c?.type === "MemberExpression" && !c.computed && LIVE_DOM_QUERIES.includes(c.property?.name) && isLiveDom(c.object, seen);
+            }
+            return false;
+        };
+        const observerKind = (n: any, seen = new Set<any>()): string | null => {
+            n = unwrap(n);
+            if (!n || seen.has(n)) return null;
+            seen.add(n);
+            if (n.type === "NewExpression") return globalNamed(n.callee, OBSERVERS);
+            if (n.type === "Identifier" && !isGlobal(n)) {
+                const v = varOf(n);
+                const d = v?.defs?.length === 1 ? v.defs[0] : null;
+                if (d && d.type === "Variable" && d.node.id.type === "Identifier" && d.node.init) return observerKind(d.node.init, seen);
+            }
+            return null;
+        };
+        const isPrototypeTarget = (n: any): string | null => {
+            n = unwrap(n);
+            if (n?.type === "MemberExpression" && !n.computed && n.property?.type === "Identifier" && n.property.name === "prototype") {
+                const base = unwrap(n.object);
+                if (base?.type === "Identifier" && isGlobal(base)) return `${base.name}.prototype`;
+            }
+            return null;
+        };
+        const shortChain = (n: any, fallback: string): string => {
+            const parts: string[] = [];
+            let cur = unwrap(n);
+            while (cur?.type === "MemberExpression" && !cur.computed && cur.property?.type === "Identifier" && parts.length < 4) {
+                parts.unshift(cur.property.name);
+                cur = unwrap(cur.object);
+            }
+            if (cur?.type === "Identifier") parts.unshift(cur.name);
+            return parts.length ? parts.join(".") : fallback;
+        };
+
+        let hasCompileBound = false;
+        let hasHot = false;
+        const topEffects: { text: string; line: number; node: unknown }[] = [];
+        const seenTopEffects = new Set<string>();
+        const seenTopFns = new Set<any>();
+        const addTopEffect = (text: string, node: any) => {
+            const line = lineOf(node);
+            const key = `${line}\0${text}`;
+            if (seenTopEffects.has(key)) return;
+            seenTopEffects.add(key);
+            topEffects.push({ text, line, node });
+        };
+
+        const walkTop = (n: any, via: any): void => {
+            if (!n || typeof n.type !== "string") return;
+            if (n.type === "FunctionDeclaration" || n.type === "FunctionExpression" || n.type === "ArrowFunctionExpression") return;
+            if (/^TS(?:Type|Interface|Declare)/.test(n.type)) return;
+            if (n.type === "ClassDeclaration" || n.type === "ClassExpression") {
+                if (n.superClass) walkTop(n.superClass, via);
+                for (const m of n.body?.body || []) {
+                    if (m.type === "StaticBlock") for (const s of m.body || []) walkTop(s, via);
+                    else if (m.type === "PropertyDefinition") {
+                        if (m.computed) walkTop(m.key, via);
+                        if (m.static && m.value) walkTop(m.value, via);
+                    } else if (m.type === "MethodDefinition" && m.computed) walkTop(m.key, via);
+                }
+                return;
+            }
+            const here = via ?? n;
+            if (n.type === "MemberExpression") {
+                const api = apiMember(n);
+                if (api && COMPILE_BOUND.includes(api)) hasCompileBound = true;
+                if (!n.computed && n.property?.type === "Identifier" && n.property.name === "hot" && n.object?.type === "MetaProperty" && n.object.meta?.name === "import" && n.object.property?.name === "meta") {
+                    hasHot = true;
+                }
+            } else if (n.type === "VariableDeclarator" && n.id?.type === "ObjectPattern" && isApi(unwrap(n.init))) {
+                for (const p of n.id.properties || []) {
+                    const k = p.type === "Property" && !p.computed ? (p.key?.type === "Identifier" ? p.key.name : p.key?.value) : null;
+                    if (k && COMPILE_BOUND.includes(k)) hasCompileBound = true;
+                }
+            } else if (n.type === "CallExpression") {
+                const callee = unwrap(n.callee);
+                let effect: string | null = null;
+                const direct = globalNamed(callee, [...TIMERS, "fetch", ...EVENT_METHODS]);
+                if (direct) effect = shortChain(callee, direct);
+                else {
+                    const api = apiMember(callee);
+                    if (api && TWEAK_EFFECTS.includes(api)) effect = `${callee.object.name}.${api}`;
+                    else if (callee?.type === "MemberExpression" && !callee.computed && callee.property?.type === "Identifier") {
+                        const propName = callee.property.name;
+                        const obj = unwrap(callee.object);
+                        if (apiMember(obj) === "storage" && TWEAK_STORAGE_MUTATE.includes(propName)) effect = `${obj.object.name}.storage.${propName}`;
+                        else if (globalNamed(obj, ["console"]) && CONSOLE.includes(propName)) effect = `console.${propName}`;
+                        else if (EVENT_METHODS.includes(propName) && isLiveDom(obj)) effect = shortChain(callee, propName);
+                        else if (DOM_MUTATE.includes(propName) && isLiveDom(obj)) effect = shortChain(callee, propName);
+                        else if (CLASSLIST_MUTATE.includes(propName) && obj?.type === "MemberExpression" && !obj.computed && obj.property?.name === "classList" && isLiveDom(obj.object)) effect = shortChain(callee, `classList.${propName}`);
+                        else if (STORAGE_MUTATE.includes(propName)) {
+                            const st = globalNamed(obj, ["localStorage", "sessionStorage"]);
+                            if (st) effect = `${st}.${propName}`;
+                        } else if (HISTORY_MUTATE.includes(propName) && globalNamed(obj, ["history"])) effect = `history.${propName}`;
+                        else if (propName === "sendBeacon" && globalNamed(obj, ["navigator"])) effect = "navigator.sendBeacon";
+                        else if (propName === "observe") {
+                            const obs = observerKind(obj);
+                            if (obs) effect = `${obs}.observe`;
+                        } else if (globalNamed(obj, ["Object"]) && (propName === "defineProperty" || propName === "defineProperties" || propName === "assign")) {
+                            const target = unwrap(n.arguments?.[0]);
+                            if (target && (globalNamed(target, [...GLOBALS, "document"]) || isPrototypeTarget(target))) effect = `Object.${propName}`;
+                        }
+                    }
+                }
+                if (effect) addTopEffect(effect, here);
+                if (callee && (callee.type === "FunctionExpression" || callee.type === "ArrowFunctionExpression")) {
+                    for (const a of n.arguments || []) walkTop(a, via);
+                    walkTop(callee.body, via);
+                    return;
+                }
+                if (callee?.type === "Identifier") {
+                    const fn = fnOf(varOf(callee));
+                    if (fn && !seenTopFns.has(fn)) {
+                        seenTopFns.add(fn);
+                        walkTop(fn.body, here);
+                    }
+                }
+            } else if (n.type === "AssignmentExpression" || n.type === "UpdateExpression" || (n.type === "UnaryExpression" && n.operator === "delete")) {
+                const target = unwrap(n.type === "AssignmentExpression" ? n.left : n.argument);
+                if (target?.type === "MemberExpression") {
+                    const proto = isPrototypeTarget(target.object);
+                    if (proto) {
+                        const propName = !target.computed && target.property?.type === "Identifier" ? `.${target.property.name}` : "";
+                        addTopEffect(`${proto}${propName}`, here);
+                    } else if (isLiveDom(target.object)) {
+                        addTopEffect(shortChain(target, "DOM mutation"), here);
+                    }
+                }
+            }
+            for (const k in n) {
+                if (SKIP.has(k)) continue;
+                const v = n[k];
+                if (Array.isArray(v)) {
+                    for (const c of v) if (c && typeof c.type === "string") walkTop(c, via);
+                } else if (v && typeof v.type === "string") walkTop(v, via);
+            }
+        };
+        for (const stmt of ast.body || []) walkTop(stmt, null);
+
+        return { sites, nets, checks, hasExports, hasCompileBound, hasHot, topEffects };
     }
 
-    function diagnostics(a: LintAnalysis): LintDiagnostic[] {
+    function diagnostics(a: LintAnalysis, opts?: LintOptions): LintDiagnostic[] {
         const out: LintDiagnostic[] = [];
         const names = (u: Use[]) => u.map((x) => `\`${x.name}\``).join(", ");
         for (const s of a.sites) {
@@ -411,11 +637,16 @@ export function scriptLintCore(env: LintEnv) {
             if (n.siteStores.length) out.push({ rule: "no-invalid-world-access", severity: "error", line: n.siteStores[0].line, node: n.siteStores[0].node, message: `${label}: uses ${names(n.siteStores)} — ${env.NO_SITE_STORE}` });
             if (n.strategy === "rules") for (const e of n.effects) out.push({ rule: "no-rules-side-effects", severity: "warning", line: e.line, node: e.node, message: rulesMessage(label, e.text, e.does) });
         }
+        if ((opts?.isModule ?? a.hasExports) && !a.hasCompileBound && !a.hasHot) {
+            for (const e of a.topEffects) {
+                out.push({ rule: "no-cached-module-side-effects", severity: "warning", line: e.line, node: e.node, message: cachedModuleMessage(e.text) });
+            }
+        }
         out.push(...a.checks);
         return out.sort((x, y) => x.line - y.line);
     }
 
-    return { analyze: analyzeAst, diagnostics, rulesMessage, selectorProblem };
+    return { analyze: analyzeAst, diagnostics, rulesMessage, cachedModuleMessage, selectorProblem };
 }
 
 /** a shortcut's keys checked the way `parseShortcut` does, given its named keys (the ESLint plugin's stand-in for it). Self-contained. */
@@ -530,9 +761,9 @@ export function analyzeScript(code: string): LintAnalysis | null {
 }
 
 /** every lint diagnostic of a script, by line */
-export function scriptLint(code: string): LintDiagnostic[] {
+export function scriptLint(code: string, opts?: LintOptions): LintDiagnostic[] {
     const a = analyzeScript(code);
-    return a ? core.diagnostics(a) : [];
+    return a ? core.diagnostics(a, opts) : [];
 }
 
 export const rulesMessage = core.rulesMessage;

@@ -25,7 +25,7 @@ import { loadPackages, packagesSnapshot, requestPackages } from "./packageImport
 import { isUrlSpec, packageClosure, type PackageModules } from "../../shared/packageImports";
 import { packageUnit, scriptUnit, siteKey } from "../../shared/siteCode";
 import { dlog, dlogLevel } from "../../shared/debugLog";
-import { isThenable, rulesProblems, siteProblems, syntaxErrorOf, toastEveryProblems, toRunnableJs } from "../../shared/compile";
+import { isThenable, moduleSideEffectProblems, rulesProblems, siteProblems, syntaxErrorOf, toastEveryProblems, toRunnableJs } from "../../shared/compile";
 import "../../shared/transpile";
 import { log, noteRan, getScriptErrors, getScriptTypeErrors, getScriptRuleErrors, getScriptRouteWarnings, setScriptRouteWarnings, bodyObservedSince, bodySkipSince, noteBodySkip } from "./logs";
 import { bypassed } from "./bypass";
@@ -408,7 +408,13 @@ export function createPipeline(
         const problems: { id: string; msg: string }[] = [];
         const helperDown: { id: string; name: string; labels: string[] }[] = [];
         const nextSiteInfo = new Map<string, { name: string; label: string }>();
+        const roles = scriptRoles(scripts, dataFilesSnapshot());
+        const enabledByName = new Map(scripts.map((s) => [s.meta.name.toLowerCase(), s.enabled]));
         for (const s of scripts) {
+            const role = roles.get(s.id);
+            if (role?.role === "module" && (!role.entry || enabledByName.get(role.entry.toLowerCase()) !== false)) {
+                for (const msg of moduleSideEffectProblems(s.code)) problems.push({ id: s.id, msg });
+            }
             if (!s.enabled) continue;
             if (!s.meta.active) continue;
             const down: string[] = [];

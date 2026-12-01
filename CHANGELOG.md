@@ -9,6 +9,7 @@ its section below.
 
 ### Added
 
+- **`no-cached-module-side-effects` lint warning.** The editor, Problems view and generated ESLint plugin (`tangitweak/no-cached-module-side-effects`) now warn when a cached library module runs top-level side effects (DOM or global mutations, listeners, timers, observers, `fetch` or logging) without compile-bound `tweak.*` registrations or `import.meta.hot`.
 - **`import.meta.hot` module lifecycle hooks.** Multi-file and single-file tweaks running in `onSite`, `onPage`, `onOverlay` and `tangitweak/test` now expose `import.meta.hot` (`data`, `dispose`, `prune` and `accept`) so edited modules can preserve state across saves or clean up resources before re-running. Unchanged imported modules stay cached without triggering `dispose`; failed compiles roll back cleanly.
 - **`ctx.modal(open)` in `onOverlay`.** `ctx.modal(true)` brings the overlay to the front and makes the page behind it inert, its own modal dialogs included, until `ctx.modal(false)` or the run ends. Esc doesn't end it.
 - **Clear a tweak's alerts in the popup.** The list of recent alerts under a tweak kept its last 20 until the browser restarted the extension. **Clear** now empties it.

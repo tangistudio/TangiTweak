@@ -1,13 +1,13 @@
 import { parse } from "acorn";
 import { analyze } from "eslint-scope";
 import { describe, expect, it } from "vitest";
-import { compileScript, rulesProblems, siteProblems } from "../src/shared/compile";
+import { compileScript, moduleSideEffectProblems, rulesProblems, siteProblems } from "../src/shared/compile";
 import { eslintPluginText } from "../src/shared/generatedFiles";
 import { NO_SITE_STORE, SITE_NO_STORES } from "../src/shared/remote";
-import { scriptLint } from "../src/shared/scriptLint";
+import { scriptLint, type LintOptions } from "../src/shared/scriptLint";
 import { collectProblems, type ProblemMarker } from "../src/ui/problems";
 
-const rules = (code: string, rule?: string) => scriptLint(code).filter((d) => !rule || d.rule === rule);
+const rules = (code: string, rule?: string, opts?: LintOptions) => scriptLint(code, opts).filter((d) => !rule || d.rule === rule);
 
 describe("no-invalid-world-access", () => {
     it("follows outside helpers a handler calls, and ignores a local that shadows a store", () => {
@@ -92,11 +92,125 @@ describe("valid-selectors-and-shortcuts", () => {
     });
 });
 
+describe("no-cached-module-side-effects", () => {
+    const check = (code: string, opts?: LintOptions) => rules(code, "no-cached-module-side-effects", opts);
+
+    it("warns on top-level DOM, global, timer, observer, network and log side effects in a cached library", () => {
+        const code = [
+            `export const v = 1;`,
+            `window.addEventListener("keydown", () => {});`,
+            `const root = document.documentElement;`,
+            `root.classList.add("ready");`,
+            `document.head.appendChild(document.createElement("style"));`,
+            `setInterval(() => {}, 1000);`,
+            `const obs = new MutationObserver(() => {});`,
+            `obs.observe(document.body, { childList: true });`,
+            `History.prototype.pushState = () => {};`,
+            `localStorage.setItem("k", "v");`,
+            `fetch("/ping");`,
+            `console.log("loaded");`,
+            `(() => { document.title = "patched"; })();`,
+        ].join("\n");
+        const found = check(code);
+        expect(found.map((d) => [d.line, d.severity])).toEqual([
+            [2, "warning"],
+            [4, "warning"],
+            [5, "warning"],
+            [6, "warning"],
+            [8, "warning"],
+            [9, "warning"],
+            [10, "warning"],
+            [11, "warning"],
+            [12, "warning"],
+            [13, "warning"],
+        ]);
+        expect(found[0].message).toContain("window.addEventListener");
+        expect(found[0].message).toContain("import.meta.hot.dispose()");
+    });
+
+    it("follows top-level helper calls and catches export-less modules when isModule is true", () => {
+        const helper = [
+            `export const x = 1;`,
+            `function boot() { document.body.appendChild(document.createElement("div")); }`,
+            `boot();`,
+        ].join("\n");
+        expect(check(helper).map((d) => d.line)).toEqual([3]);
+
+        const sideEffectOnly = `document.documentElement.classList.add("patched");`;
+        expect(check(sideEffectOnly)).toEqual([]);
+        expect(check(sideEffectOnly, { isModule: true }).map((d) => d.line)).toEqual([1]);
+        expect(check(`export const x = 1;\nsetTimeout(() => {}, 10);`, { isModule: false })).toEqual([]);
+    });
+
+    it("ignores pure module init, uncalled functions, shadowed globals, compile-bound tweak APIs and import.meta.hot", () => {
+        const pureLib = [
+            `export const map = new Map<string, number>();`,
+            `map.set("a", 1);`,
+            `export const style = document.createElement("style");`,
+            `style.textContent = ".x { color: red; }";`,
+            `export const obs = new ResizeObserver(() => {});`,
+            `export const host = location.hostname;`,
+            `export const el = document.querySelector("#app");`,
+            `export function mount() {`,
+            `    document.head.appendChild(style);`,
+            `    window.addEventListener("resize", () => {});`,
+            `    obs.observe(document.body);`,
+            `}`,
+            `export class Controller { start() { setInterval(() => {}, 100); } }`,
+            `const window = { addEventListener() {} };`,
+            `window.addEventListener();`,
+        ].join("\n");
+        expect(check(pureLib)).toEqual([]);
+
+        const dynamicLib = [
+            `import { tweak } from "tangitweak";`,
+            `export const cfg = tweak.params({ title: "ok" });`,
+            `document.title = cfg.title;`,
+        ].join("\n");
+        expect(check(dynamicLib)).toEqual([]);
+
+        const dynamicViaHelper = [
+            `import { tweak } from "tangitweak";`,
+            `export const v = 1;`,
+            `function install() { tweak.onPage("*", () => {}); }`,
+            `install();`,
+            `console.log("runs every reload");`,
+        ].join("\n");
+        expect(check(dynamicViaHelper)).toEqual([]);
+
+        const hotManaged = [
+            `export const v = 1;`,
+            `const id = setInterval(() => {}, 1000);`,
+            `import.meta.hot?.dispose(() => clearInterval(id));`,
+        ].join("\n");
+        expect(check(hotManaged)).toEqual([]);
+    });
+
+    it("surfaces in the Problems view via moduleSideEffectProblems and deduplicates with live markers", () => {
+        const code = `export const v = 1;\nwindow.addEventListener("click", () => {});`;
+        const routeWarnings = moduleSideEffectProblems(code);
+        expect(routeWarnings).toEqual([expect.stringMatching(/^line 2 \(warning\): Top-level `window\.addEventListener`/)]);
+        const script = { id: "lib", label: "lib.ts", error: null, code, routeWarnings };
+        const [g] = collectProblems([script], new Map<string, ProblemMarker[]>());
+        expect(g.problems.map((p) => [p.severity, p.line])).toEqual([["warning", 2]]);
+        const live = [{ severity: "warning" as const, message: routeWarnings[0].replace(/^line 2 \(warning\): /, ""), line: 2, column: 1 }];
+        const [g2] = collectProblems([script], new Map([["lib", live]]));
+        expect(g2.problems).toHaveLength(1);
+    });
+});
+
 describe("ESLint plugin (.tangitweak/eslint-plugin.mjs)", () => {
     it("runs the same rules in ESLint's rule format", () => {
         const plugin = new Function(eslintPluginText().replace(/^export default plugin;$/m, "return plugin;"))();
-        expect(Object.keys(plugin.rules)).toEqual(["no-invalid-world-access", "no-rules-side-effects", "valid-selectors-and-shortcuts", "valid-package-imports"]);
+        expect(Object.keys(plugin.rules)).toEqual([
+            "no-invalid-world-access",
+            "no-rules-side-effects",
+            "no-cached-module-side-effects",
+            "valid-selectors-and-shortcuts",
+            "valid-package-imports",
+        ]);
         expect(plugin.configs.recommended.rules["tangitweak/no-rules-side-effects"]).toBe("warn");
+        expect(plugin.configs.recommended.rules["tangitweak/no-cached-module-side-effects"]).toBe("warn");
         const code = [
             `const g = tweak.globalStore("g", {});`,
             `tweak.onSite("*", () => { g.n = 1; });`,
@@ -126,5 +240,23 @@ describe("ESLint plugin (.tangitweak/eslint-plugin.mjs)", () => {
             ["valid-package-imports", 6],
             ["valid-package-imports", 7],
         ]);
+
+        // no-cached-module-side-effects in ESLint: warns on library files, skips index.ts and tests
+        const libCode = `export const v = 1;\nwindow.addEventListener("click", () => {});`;
+        const runFor = (filename: string) => {
+            const a = parse(libCode, { ecmaVersion: "latest", sourceType: "module", locations: true, ranges: true });
+            const sc = { ast: a, scopeManager: analyze(a as any, { ecmaVersion: 2022, sourceType: "module" }) };
+            const out: number[] = [];
+            const visit = plugin.rules["no-cached-module-side-effects"].create({
+                filename,
+                sourceCode: sc,
+                report: (r: any) => out.push(r.node?.loc.start.line ?? r.loc.line),
+            });
+            visit["Program:exit"]?.();
+            return out;
+        };
+        expect(runFor("/tweak/helper.ts")).toEqual([2]);
+        expect(runFor("/tweak/index.ts")).toEqual([]);
+        expect(runFor("/tweak/helper.test.ts")).toEqual([]);
     });
 });

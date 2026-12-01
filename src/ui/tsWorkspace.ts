@@ -12,7 +12,7 @@ import { declarationCandidates, normalizePath, PACKAGE_MODULES_KEY, PACKAGE_ORIG
 import { badPackageImports, coveredMissingModule, dependantsOf, importSpecs, isImageDataPath, isMarkdownPath, isSvgPath } from "../shared/scriptImports";
 import { isGitignorePath, isTsxName } from "../shared/scriptName";
 import { scriptLint } from "../shared/scriptLint";
-import { bareImport, dataReader } from "../shared/tweakBundle";
+import { bareImport, bundleRole, dataReader } from "../shared/tweakBundle";
 import { baseName } from "./explorerTree";
 import { jsonDeclPath, jsonModuleDts } from "./jsonTypes";
 import { BUILTIN_ROOT } from "./monacoSetup";
@@ -272,11 +272,17 @@ export function createTsWorkspace(host: TsWorkspaceHost): TsWorkspace {
         host.setModelMarkers(m, IMPORT_OWNER, markers);
     }
 
-    /** scriptLint's diagnostics (world access, rules side effects, selectors and shortcuts), whole-line: lint sees transpiled code, which keeps lines but not columns */
-    function updateLintMarkers(m: TsModelLike): void {
+    function lintOptsFor(name: string): { isModule?: boolean } | undefined {
+        if (!lastData.length) return undefined;
+        const role = bundleRole(name, [...entries.values()].map((e) => e.name), dataReader(lastData)).role;
+        return role === "rewrite" ? undefined : { isModule: role === "module" };
+    }
+
+    /** scriptLint's diagnostics (world access, rules side effects, cached module side effects, selectors and shortcuts), whole-line: lint sees transpiled code, which keeps lines but not columns */
+    function updateLintMarkers(m: TsModelLike, name?: string): void {
         if (m.isDisposed()) return;
         const code = m.getValue();
-        const found = scriptLint(code);
+        const found = scriptLint(code, name ? lintOptsFor(name) : undefined);
         const had = host.getModelMarkers(m.uri, LINT_OWNER);
         if (!found.length && !had.length) return;
         const lines = code.split("\n");
@@ -417,7 +423,7 @@ export function createTsWorkspace(host: TsWorkspaceHost): TsWorkspace {
                 entry.syncedVersion = m.getVersionId();
                 updateJsxMarker(m, entry.name);
                 updateImportMarkers(m);
-                updateLintMarkers(m);
+                updateLintMarkers(m, entry.name);
                 const live = liveScripts();
                 dirty.add(m);
                 for (const depId of dependantsOf(entry.name, live, "script")) {
@@ -661,10 +667,15 @@ export function createTsWorkspace(host: TsWorkspaceHost): TsWorkspace {
 
             const changedDeclUris = applyDataFilesInternal(getDataFiles(), live, toCheck);
 
+            const refreshed = new Set<TsModelLike>();
             for (const { model, name } of markerRefresh) {
                 updateJsxMarker(model, name);
                 updateImportMarkers(model);
-                updateLintMarkers(model);
+                updateLintMarkers(model, name);
+                refreshed.add(model);
+            }
+            if (changedDeclUris.length) {
+                for (const e of entries.values()) if (!refreshed.has(e.model)) updateLintMarkers(e.model, e.name);
             }
 
             if (structuralChange) epoch++;
@@ -676,6 +687,9 @@ export function createTsWorkspace(host: TsWorkspaceHost): TsWorkspace {
         setDataFiles(dataFiles): string[] {
             const toCheck = new Set<TsModelLike>();
             const changedDeclUris = applyDataFilesInternal(dataFiles, liveScripts(), toCheck);
+            if (changedDeclUris.length) {
+                for (const e of entries.values()) updateLintMarkers(e.model, e.name);
+            }
             for (const m of toCheck) dirty.add(m);
             kickDrain();
             return changedDeclUris;
