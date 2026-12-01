@@ -101,6 +101,8 @@ export class RulesStrategy {
     private probing = false;
     private quietUntil = 0;
     private reprobeTimer: ReturnType<typeof setTimeout> | null = null;
+    /** the rules and errors last applied: a re-probe that finds the same leaves them alone */
+    private applied: { sig: string; cache: { active: ActiveRule[]; errors: Record<string, string[]>; names: Record<string, string> } } | null = null;
 
     reload(scripts: Script[], paramValues?: ParamValues): Promise<void> {
         this.last = { scripts, paramValues: paramValues || {} };
@@ -137,6 +139,7 @@ export class RulesStrategy {
         this.owners = new Set(owners.map((s) => s.id));
         const names = new Map(scripts.map((s) => [s.id, s.meta.name]));
         if (!owners.length) {
+            this.applied = null;
             await this.replace([]);
             await setScriptRuleErrors(new Map(), names);
             await this.saveCache(null);
@@ -188,6 +191,12 @@ export class RulesStrategy {
         const all = handlerRules.flat();
         const priorities = this.priorities(all);
         const asRules = (list: ActiveRule[]) => list.map((r) => toRule(r, priorities.get(r.id)!));
+        // a store write re-probes (storeChanged): most don't change the rules
+        const appliedSig = JSON.stringify([all, asRules(all), [...errors], [...names]]);
+        if (appliedSig === this.applied?.sig) {
+            await this.saveCache({ sig, ...this.applied.cache });
+            return;
+        }
         let applied: ActiveRule[] = all;
         try {
             await this.replace(asRules(all));
@@ -208,7 +217,9 @@ export class RulesStrategy {
         await setScriptRuleErrors(errors, names);
         this.setActive(applied);
         dlogLevel("rules", "info", `${applied.length} session rule(s) active for ${[...new Set(applied.map((r) => `"${r.name}"`))].join(", ") || "no script"}`);
-        await this.saveCache({ sig, active: applied, errors: Object.fromEntries(errors), names: Object.fromEntries(names) });
+        const cache = { active: applied, errors: Object.fromEntries(errors), names: Object.fromEntries(names) };
+        this.applied = { sig: appliedSig, cache };
+        await this.saveCache({ sig, ...cache });
     }
 
     /** each rule's priority from its handler's run order ({@link rulePriority}) */

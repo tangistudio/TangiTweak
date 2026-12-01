@@ -1,0 +1,69 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { normalizeRoute } from "../src/shared/route";
+
+let rev = 0;
+const infos: string[] = [];
+vi.mock("../src/background/compileHost", () => ({
+    probeRules: vi.fn(async () => ({
+        s1: { rules: [{ route: normalizeRoute("onRequest", { url: "*://a.test/*", strategy: "rules" }, 0), specs: [{ pattern: "*://a.test/*", action: { type: "block" }, condition: { regexFilter: "^https?://a\\.test/" } }] }], errors: [] },
+    })),
+}));
+vi.mock("../src/background/engine/stores", () => ({
+    storeOwner: { init: async () => ({ s1: { docks: { rev: ++rev, data: {} } } }), tabsOf: async () => [] },
+}));
+vi.mock("../src/background/engine/logs", () => ({ log: vi.fn(), setScriptRuleErrors: vi.fn(async () => {}) }));
+vi.mock("../src/shared/debugLog", async (orig) => ({
+    ...(await orig<any>()),
+    dlogLevel: (_tag: string, level: string, msg: string) => level === "info" && infos.push(msg),
+}));
+
+const { RulesStrategy } = await import("../src/background/engine/strategies/rulesStrategy");
+
+let live: any[] = [];
+const update = vi.fn((a: any, cb: () => void) => {
+    live = live.filter((r) => !(a.removeRuleIds || []).includes(r.id)).concat(a.addRules || []);
+    cb();
+});
+beforeEach(() => {
+    live = [];
+    infos.length = 0;
+    update.mockClear();
+    const session: Record<string, any> = {};
+    (globalThis as any).chrome = {
+        runtime: {},
+        declarativeNetRequest: { getSessionRules: (cb: (r: any[]) => void) => cb(live), updateSessionRules: update },
+        storage: { session: { get: async (k: string) => ({ [k]: session[k] }), set: async (v: any) => Object.assign(session, v), remove: async () => {} } },
+    };
+});
+
+const script = {
+    id: "s1",
+    enabled: true,
+    code: "",
+    createdAt: 1,
+    updatedAt: 1,
+    error: null,
+    meta: { name: "bonsai/index.tsx", match: [], active: true, routes: [normalizeRoute("onRequest", { url: "*://a.test/*", strategy: "rules" }, 0)] },
+} as any;
+
+describe("RulesStrategy", () => {
+    it("a store write that doesn't change the rules leaves them alone and logs nothing", async () => {
+        const r = new RulesStrategy();
+        await r.reload([script]);
+        await r.reload([script]); // a new store rev: the probe re-runs
+        await r.reload([script]);
+        expect(update).toHaveBeenCalledTimes(1);
+        expect(infos).toEqual(['1 session rule(s) active for "bonsai/index.tsx"']);
+        expect(live).toHaveLength(1);
+    });
+
+    it("a store write that changes the rules applies them", async () => {
+        const r = new RulesStrategy();
+        await r.reload([script]);
+        const { probeRules } = await import("../src/background/compileHost");
+        vi.mocked(probeRules).mockResolvedValueOnce({});
+        await r.reload([script]);
+        expect(update).toHaveBeenCalledTimes(2);
+        expect(live).toHaveLength(0);
+    });
+});
