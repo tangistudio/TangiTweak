@@ -723,6 +723,8 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
     await mgr.evaluate(stubClipboard);
     const at = (line: number, col: number) => mgr.evaluate(([l, c]: number[]) => {
         const ed = (window as any).monaco.editor.getEditors()[0];
+        // a narrow editor (the full run's 756px window) leaves the column off to the right
+        ed.revealPosition({ lineNumber: l, column: c }, 1 /* Immediate */);
         const p = ed.getScrolledVisiblePosition({ lineNumber: l, column: c });
         const r = ed.getDomNode().getBoundingClientRect();
         return { x: r.left + p.left + 2, y: r.top + p.top + p.height / 2 };
@@ -798,13 +800,13 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
         return { file: ed.getModel()?.uri.path, pos: ed.getPosition(), focused: ed.hasTextFocus() };
     });
     check("clicking a problem opens its script with the cursor on its line", jumped.file === "/Typed/index.ts" && jumped.pos?.lineNumber === 3 && jumped.pos?.column === 7 && jumped.focused, JSON.stringify(jumped));
-    await mgr.keyboard.press("Control+Shift+KeyM");
+    await mgr.keyboard.press("ControlOrMeta+Shift+KeyM");
     await mgr.waitForTimeout(200);
     const pFocused = await mgr.evaluate(() => document.activeElement?.id);
-    await mgr.keyboard.press("Control+Shift+KeyM");
+    await mgr.keyboard.press("ControlOrMeta+Shift+KeyM");
     await mgr.waitForTimeout(200);
     const toggled = await mgr.evaluate(() => document.getElementById("app")!.classList.contains("panel-hidden"));
-    await mgr.keyboard.press("Control+Shift+KeyM");
+    await mgr.keyboard.press("ControlOrMeta+Shift+KeyM");
     await mgr.waitForTimeout(200);
     const reshown = await mgr.evaluate(() => !document.getElementById("app")!.classList.contains("panel-hidden") && document.getElementById("log-panel")!.dataset.tab);
     check("⌘⇧M focuses the Problems filter, then toggles the panel", pFocused === "problems-filter" && toggled && reshown === "problems", JSON.stringify({ pFocused, toggled, reshown }));
