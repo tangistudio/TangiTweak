@@ -32,6 +32,40 @@ export function tweakHost(make: (file: string) => object): TweakHost {
     };
 }
 
+const COMPILE_BOUND_TWEAK = new Set<PropertyKey>([
+    "onSite",
+    "onPage",
+    "onOverlay",
+    "site",
+    "params",
+    "globalStore",
+    "tabStore",
+    "pageStore",
+    "siteStore",
+]);
+
+/**
+ * Wraps a script's active `TweakHost` so cached library modules always reach
+ * the latest compile's `tweak`, and notifies `onCompileBound` whenever a
+ * compile-bound registration, param or store property is read.
+ */
+export function liveTweakHost(current: () => TweakHost, onCompileBound: () => void): TweakHost {
+    return tweakHost((file) =>
+        new Proxy({} as any, {
+            get: (_t, p) => {
+                if (COMPILE_BOUND_TWEAK.has(p)) onCompileBound();
+                return current().module(file).tweak[p];
+            },
+            has: (_t, p) => p in current().module(file).tweak,
+            ownKeys: () => Reflect.ownKeys(current().module(file).tweak),
+            getOwnPropertyDescriptor: (_t, p) => {
+                const d = Reflect.getOwnPropertyDescriptor(current().module(file).tweak, p);
+                return d ? { ...d, configurable: true } : undefined;
+            },
+        })
+    );
+}
+
 /** `require` for `file`'s code run with `host`: "tangitweak" is that file's `tweak`, anything else `load`'s */
 export function tweakRequire(host: TweakHost | undefined, file: string, load: unknown): (spec: string) => any {
     return (spec) => {

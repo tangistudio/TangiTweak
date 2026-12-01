@@ -1713,6 +1713,61 @@ tweak.onSite({ url: "${origin}/ov-site-hot", when: "document_end" }, (ctx) => {
         await deleteTweak(send, "keepb");
     }
 
+    // ---- unchanged-module cache: editing one file preserves module-level state in unchanged imports while re-running stale dependents ----
+    {
+        const stateCode = `import { tweak } from "tangitweak";
+const w = window as any;
+w.__mcStateInits = (w.__mcStateInits || 0) + 1;
+export const counts = new Map<string, number>();
+export function mount(url: string, label: () => string) {
+    tweak.onSite({ url, when: "document_end" }, () => {
+        const n = (counts.get("hits") || 0) + 1;
+        counts.set("hits", n);
+        document.documentElement.dataset.mc = label() + "|hits=" + n + "|stateInits=" + w.__mcStateInits + "|midInits=" + w.__mcMidInits;
+    });
+}`;
+        const leafCode = (val: string) => `export const leaf = ${JSON.stringify(val)};`;
+        const midCode = `import { leaf } from "./leaf";
+const w = window as any;
+w.__mcMidInits = (w.__mcMidInits || 0) + 1;
+export const derived = leaf + "!";`;
+        const entryCode = (val: string) => `import { mount } from "./state";
+import { derived } from "./mid";
+mount(${JSON.stringify(`${origin}/ov-site-hot`)}, () => ${JSON.stringify(val)} + ":" + derived);`;
+
+        await saveTweak(send, "s_mc_state", "modcache", stateCode, { file: "state" });
+        await saveTweak(send, "s_mc_leaf", "modcache", leafCode("L1"), { file: "leaf" });
+        await saveTweak(send, "s_mc_mid", "modcache", midCode, { file: "mid" });
+        await saveTweak(send, "s_mc_index", "modcache", entryCode("e1"));
+        await mgr.waitForTimeout(800);
+        const mcPage = await ctx.newPage();
+        await mcPage.goto(`${origin}/ov-site-hot`, { waitUntil: "load", timeout: 15000 });
+        const readMc = (): Promise<string> => mcPage.evaluate(() => document.documentElement.dataset.mc || "").catch(() => "");
+        const r1 = await waitFor(readMc, (v) => v.startsWith("e1:L1!|"), 8000);
+        check(t("unchanged-module cache: initial multi-file run initializes modules once"), r1 === "e1:L1!|hits=1|stateInits=1|midInits=1", r1);
+
+        // Edit entry only: state (with its Map and exported tweak.onSite helper) and mid stay cached
+        await saveTweak(send, "s_mc_index", "modcache", entryCode("e2"));
+        const r2 = await waitFor(readMc, (v) => v.startsWith("e2:"), 8000);
+        check(
+            t("unchanged-module cache: editing entry preserves unchanged modules' state and helper registrations"),
+            r2 === "e2:L1!|hits=2|stateInits=1|midInits=1",
+            r2
+        );
+
+        // Edit leaf: mid re-runs transitively while unrelated state stays cached
+        await saveTweak(send, "s_mc_leaf", "modcache", leafCode("L2"), { file: "leaf" });
+        const r3 = await waitFor(readMc, (v) => v.includes("L2!"), 8000);
+        check(
+            t("unchanged-module cache: editing a dependency invalidates importers while keeping unrelated modules cached"),
+            r3 === "e2:L2!|hits=3|stateInits=1|midInits=2",
+            r3
+        );
+
+        await mcPage.close();
+        await deleteTweak(send, "modcache");
+    }
+
     // ---- about:srcdoc and about:blank iframes run onSite on load and hot-reload on save ----
     {
         const frameCode = (val: string) => `import { tweak } from "tangitweak";

@@ -11,7 +11,8 @@ import { formatScriptError } from "../shared/scriptError";
 import { makeScriptConsole, formatLogArgs, scriptLogLine, type ScriptLogLevel } from "../shared/scriptLog";
 import { withTweak, type RawScriptFn, type ScriptFn } from "../shared/scriptFn";
 import { siteUnits, unitsGate, type PackageFn } from "../shared/siteCode";
-import { makeLibRequire, type ShippedLib } from "../shared/scriptImports";
+import { LibModuleCache, makeLibRequire, type ShippedLib } from "../shared/scriptImports";
+import { liveTweakHost } from "../shared/tweakApi";
 import { followsNav, indexRoutes, takesBinary, type DocumentWhen, type RouteMeta, type ScriptLayers } from "../shared/route";
 import { checkUrl, NavRoutes, watchUrl } from "../shared/navRoutes";
 import { makePageShim, domHandlersFor, scheduleDocument, fireRun, type PageDocumentHandler, type PageShim } from "../shared/pageShim";
@@ -177,6 +178,19 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
     const lives = new Map<string, ScriptLife>();
     /** per script: the last compiled codeHash, so unrelated saves don't tear down and re-run untouched scripts */
     const ranHash = new Map<string, string>();
+    /** per script: cached unchanged imported modules across onSite hot reloads */
+    const modCaches = new Map<string, LibModuleCache>();
+    /** per script: delegating TweakHost so cached modules always target the current compile's shim */
+    const liveHosts = new Map<string, { host: PageShim["host"]; get: () => PageShim["host"] | undefined; set: (h: PageShim["host"] | undefined) => void }>();
+    const liveHostOf = (id: string, cache: LibModuleCache) => {
+        let box = liveHosts.get(id);
+        if (!box) {
+            let current: PageShim["host"] | undefined;
+            const host = liveTweakHost(() => current!, () => cache.markDynamic());
+            liveHosts.set(id, (box = { host, get: () => current, set: (h) => (current = h) }));
+        }
+        return box;
+    };
     /** per script: its onSite handlers with `navigation`, and ctx.onNavigate */
     const navs = new Map<string, NavRoutes<PageDocumentHandler>>();
     const navsOf = (id: string): NavRoutes<PageDocumentHandler> => {
@@ -348,6 +362,8 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
                 reportedReload = "";
                 reportedHave.clear();
                 ranHash.clear();
+                modCaches.clear();
+                liveHosts.clear();
             }
             markKnown();
             active = !!data.active;
@@ -409,7 +425,7 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
         const refire = hot || !domFired;
         const activeIds = siteOff !== null ? new Set<string>() : new Set(domHandlers.map((d) => d.scriptId));
         if (refire) {
-            for (const id of new Set([...exposers.keys(), ...lives.keys(), ...navs.keys(), ...ranHash.keys()])) {
+            for (const id of new Set([...exposers.keys(), ...lives.keys(), ...navs.keys(), ...ranHash.keys(), ...modCaches.keys()])) {
                 if (activeIds.has(id)) continue;
                 exposers.get(id)?.close();
                 exposers.delete(id);
@@ -418,6 +434,8 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
                 navs.get(id)?.set({ dom: [], url: location.href, fire: () => {}, stop: () => {}, schedule: scheduleDocument });
                 navs.delete(id);
                 ranHash.delete(id);
+                modCaches.delete(id);
+                liveHosts.delete(id);
             }
         }
         // user scripts off: none of it is here (calls say why, answerCall)
@@ -426,17 +444,6 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
             return;
         }
         reportHaveUnits();
-        // module registry over the shipped module sources and data files:
-        // the page-side `require` backing ES imports ("./utils" → the script
-        // named utils, "./a.json" → the data file)
-        // the tweak whose top level runs: its modules run with its `tweak` (their handlers, params and stores are its own)
-        let entry: { id: string; host: PageShim["host"] } | undefined;
-        const requireFrom = makeLibRequire(
-            libSources,
-            (lib, require, moduleObj) =>
-                scriptFn(lib.name, lib.src!, lib.fk)(entry?.host ?? makeDocumentShim(null, lib.name, lib.params || {}).host, scriptConsole(entry?.id ?? null, lib.name), require, moduleObj, moduleObj.exports),
-            { builtin: siteBuiltin, onSite: true, packageFn }
-        );
         const compiledDocument: { scriptId: string; name: string; when: DocumentWhen; d: PageDocumentHandler; exposer: Exposer; life: ScriptLife; gen: Generation }[] = [];
         /** each compiled script's handlers, for its NavRoutes */
         const navSets: { scriptId: string; name: string; dom: PageDocumentHandler[]; exposer: Exposer; life: ScriptLife; gen: Generation }[] = [];
@@ -477,19 +484,26 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
             // a repeated status recompiles but fires nothing: no new generation
             const gen = refire ? life.begin() : null;
             if (gen) gens.push([life, gen]);
+            let modCache = modCaches.get(d.scriptId);
+            if (!modCache) modCaches.set(d.scriptId, (modCache = new LibModuleCache()));
+            const liveHost = liveHostOf(d.scriptId, modCache);
+            const prevHost = liveHost.get();
             try {
                 // shadow `console` inside the script so its console.* calls
                 // land in the extension LOG (not the page console);
-                // require resolves the shipped libs
+                // require resolves the shipped libs, reusing unchanged modules across hot reloads
                 const fn = scriptFn(d.name, d.src, d.fk);
                 const moduleObj = { exports: {} as any };
                 const shim = makeDocumentShim(d.scriptId, d.name, d.params || {}, ex);
-                entry = { id: d.scriptId, host: shim.host };
-                try {
-                    shim.top(() => fn(shim.host, scriptConsole(d.scriptId, d.name), requireFrom(d.name), moduleObj, moduleObj.exports));
-                } finally {
-                    entry = undefined;
-                }
+                const requireFrom = makeLibRequire(
+                    libSources,
+                    (lib, require, m) => scriptFn(lib.name, lib.src!, lib.fk)(liveHost.host, scriptConsole(d.scriptId, lib.name), require, m, m.exports),
+                    { builtin: siteBuiltin, onSite: true, packageFn, cache: modCache }
+                );
+                liveHost.set(shim.host);
+                shim.top(() => fn(shim.host, scriptConsole(d.scriptId, d.name), requireFrom(d.name), moduleObj, moduleObj.exports));
+                if (!refire && prevHost) liveHost.set(prevHost);
+                modCache.prune();
                 if (refire && d.codeHash) ranHash.set(d.scriptId, d.codeHash);
                 if (gen) {
                     for (const h of domHandlersFor(shim.dom, location.href, ex))
@@ -498,6 +512,7 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
                 }
             } catch (e: any) {
                 // the previous code keeps running (none: calls get `not running`)
+                liveHost.set(prevHost);
                 ex?.revert();
                 if (gen) {
                     life.discard(gen);

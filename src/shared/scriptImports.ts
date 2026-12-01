@@ -32,7 +32,7 @@
 
 import { builtinSpec, jsxImportSource, usesJsx } from "./builtinSpecs";
 import { scriptFrame } from "./scriptError";
-import { isUrlSpec, makePackageLoader, urlImportMessage, type PackageModule, type PackageModules } from "./packageImports";
+import { finalUrl, isUrlSpec, makePackageLoader, packageClosure, urlImportMessage, type PackageModule, type PackageModules } from "./packageImports";
 import type { PackageFn } from "./siteCode";
 import { bareImport, dataReader, dependenciesOf } from "./tweakBundle";
 
@@ -489,6 +489,69 @@ export interface LibRequireOptions<L extends ShippedLib = ShippedLib> {
     onSite?: boolean;
     /** Gives a package module's function. Default: compiled from its code. The MV3 hook, which can't compile, passes the module's registered user-script unit. */
     packageFn?: (lib: L) => PackageFn;
+    /** Optional per-script cache that keeps unchanged imported modules alive across hot recompiles. */
+    cache?: LibModuleCache;
+}
+
+type CachedMod = {
+    key: string;
+    exports: any;
+    scriptDeps: Map<string, string>;
+    dataDeps: Map<string, [string, string]>;
+    pkgDeps: Map<string, string>;
+    builtinDeps: Set<string>;
+};
+
+type ActiveLibFrame = {
+    name: string;
+    dynamic: boolean;
+    scriptDeps: Map<string, string>;
+    dataDeps: Map<string, [string, string]>;
+    pkgDeps: Map<string, string>;
+    builtinDeps: Set<string>;
+};
+
+type CacheState = {
+    entries: Map<string, CachedMod>;
+    active: ActiveLibFrame[];
+    resolveRequire: ((importer: string) => (spec: string) => any) | undefined;
+    used: Set<string>;
+};
+
+const cacheStates = new WeakMap<LibModuleCache, CacheState>();
+
+function stateOf(cache: LibModuleCache): CacheState {
+    let s = cacheStates.get(cache);
+    if (!s) cacheStates.set(cache, (s = { entries: new Map(), active: [], resolveRequire: undefined, used: new Set() }));
+    return s;
+}
+
+/**
+ * Persists evaluated library modules across hot recompiles of one script.
+ * Unchanged modules (whose source, params and transitive imports didn't
+ * change, and whose top level didn't touch compile-bound `tweak` APIs) keep
+ * their exports and module-level state; stale ones re-run.
+ */
+export class LibModuleCache {
+    /** Marks the library currently running its top level as non-cacheable. */
+    markDynamic(): void {
+        const active = stateOf(this).active;
+        const top = active[active.length - 1];
+        if (top) top.dynamic = true;
+    }
+
+    /** Drops cached modules not reached by the latest compile. Call after a compile succeeds. */
+    prune(): void {
+        const s = stateOf(this);
+        for (const name of [...s.entries.keys()]) if (!s.used.has(name)) s.entries.delete(name);
+    }
+
+    /** Empties the cache. */
+    clear(): void {
+        const s = stateOf(this);
+        s.entries.clear();
+        s.used.clear();
+    }
 }
 
 /**
@@ -536,49 +599,191 @@ export function makeLibRequire<L extends ShippedLib>(
         builtin ? (spec, from) => (builtinSpec(spec) && !/^https:\/\/unpkg\.com\/(react|react-dom|scheduler|valtio)@/.test(from) ? { module: builtin(spec, from) } : undefined) : undefined,
         { style: opts.style, shared: opts.onSite ? "site" : "page", compile: opts.packageFn ? (url) => opts.packageFn!(pkgLibs.get(url)!) : undefined }
     );
-    const scriptLibs = libs.filter((l) => !l.pkg && l.alias === undefined);
-    const resolve = importResolver(
-        scriptLibs.filter((l) => l.json === undefined).map((l) => l.name),
-        scriptLibs.filter((l) => l.json !== undefined).map((l) => l.name)
-    );
-    const read = dataReader(scriptLibs.filter((l) => l.json !== undefined).map((l) => ({ path: l.name, text: l.json! })));
+    const scriptLibMap = new Map<string, L>();
+    const dataLibMap = new Map<string, string>();
+    for (const l of libs) {
+        if (l.pkg || l.alias !== undefined) continue;
+        if (l.json !== undefined) dataLibMap.set(l.name, l.json);
+        else scriptLibMap.set(l.name, l);
+    }
+    const resolve = importResolver([...scriptLibMap.keys()], [...dataLibMap.keys()]);
+    const read = dataReader([...dataLibMap.entries()].map(([path, text]) => ({ path, text })));
+    const cache = opts.cache ? stateOf(opts.cache) : undefined;
+    const ownKey = (l: L): string => JSON.stringify([l.fk ?? l.src ?? "", l.syntaxError ?? "", l.params ?? null]);
+    const pkgKey = (importer: string, spec: string): string | null => {
+        const bare = bareImport(importer, spec, read);
+        if (!bare || "error" in bare) return null;
+        const root = finalUrl(pkgs, bare.url);
+        if (!root) return `missing:${bare.url}`;
+        const parts = [bare.url, root, JSON.stringify(dependenciesOf(importer, read))];
+        for (const u of [...packageClosure(pkgs, [root])].sort()) {
+            const l = pkgLibs.get(u);
+            const m = pkgs.modules[u];
+            parts.push(u, l?.fk ?? m.js, JSON.stringify(m.requires));
+        }
+        return parts.join("\0");
+    };
+    if (cache) {
+        cache.used = new Set();
+        const invalid = new Set<string>();
+        for (const [name, entry] of cache.entries) {
+            const lib = scriptLibMap.get(name);
+            if (!lib || ownKey(lib) !== entry.key) {
+                invalid.add(name);
+                continue;
+            }
+            let ok = true;
+            for (const [spec, target] of entry.scriptDeps) {
+                const r = resolve(name, spec);
+                if (r?.kind !== "script" || r.name !== target) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                for (const [spec, [path, json]] of entry.dataDeps) {
+                    const r = resolve(name, spec);
+                    if (r?.kind !== "data" || r.path !== path || dataLibMap.get(path) !== json) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ok) {
+                for (const [spec, fp] of entry.pkgDeps) {
+                    if (resolve(name, spec) || pkgKey(name, spec) !== fp) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ok) {
+                for (const spec of entry.builtinDeps) {
+                    if (resolve(name, spec)) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!ok) invalid.add(name);
+        }
+        // Propagate invalidation across importers (fixed point handles cycles and non-cached deps).
+        let grew = true;
+        while (grew) {
+            grew = false;
+            for (const [name, entry] of cache.entries) {
+                if (invalid.has(name)) continue;
+                for (const target of entry.scriptDeps.values()) {
+                    if (invalid.has(target) || !cache.entries.has(target)) {
+                        invalid.add(name);
+                        grew = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for (const name of invalid) cache.entries.delete(name);
+    }
+    const markUsed = (name: string) => {
+        if (!cache || cache.used.has(name)) return;
+        cache.used.add(name);
+        const e = cache.entries.get(name);
+        if (e) for (const dep of e.scriptDeps.values()) markUsed(dep);
+    };
     const modules = new Map<string, any>();
     const requireFrom =
         (importer: string) =>
         (spec: string): any => {
-            const r = resolve(importer, spec);
-            if (!r && builtinSpec(spec)) return builtin ? builtin(spec, importer) : pageBuiltin(spec);
-            if (isUrlSpec(spec)) throw new Error(urlImportMessage(spec));
-            // A bundle's bare import: its package.json dependency's download.
-            const bare = r ? undefined : bareImport(importer, spec, read);
-            if (bare && "error" in bare) throw new Error(bare.error);
-            if (bare) {
-                const deps = dependenciesOf(importer, read);
-                spec = bare.url;
-                if (!opts.onSite) return loadPackage(spec, deps);
-                try {
-                    return loadPackage(spec, deps);
-                } catch (e: any) {
-                    const why = String(e?.message ?? e).replace(/^cannot import "[^"]*": /, "");
-                    return unusable(spec, `it doesn't load there (${why}) — a package that needs React works in onPage or onOverlay code`);
+            const cur = cache?.active[cache.active.length - 1];
+            const recordDep = (kind: "script" | "data" | "pkg" | "builtin", val?: any) => {
+                if (!cur) return;
+                if (cur.name !== importer) {
+                    cur.dynamic = true;
+                    return;
                 }
-            }
-            if (!r) throw new Error(`cannot import "${spec}" — is the ${isDataSpec(spec) ? "data file" : "library script"} saved?`);
-            if (r.kind === "data") return dataFileValue(r.path, scriptLibs.find((l) => l.json !== undefined && l.name === r.path)!.json!);
-            if (modules.has(r.name)) return modules.get(r.name);
-            const lib = scriptLibs.find((l) => l.json === undefined && l.name === r.name)!;
-            const moduleObj = { exports: {} as any };
-            modules.set(r.name, moduleObj.exports); // Early, for cycles.
-            if (!loading.length) loading.push(importer);
-            loading.push(lib.name);
+                if (kind === "script") cur.scriptDeps.set(spec, val);
+                else if (kind === "data") cur.dataDeps.set(spec, val);
+                else if (kind === "pkg") cur.pkgDeps.set(spec, val);
+                else cur.builtinDeps.add(spec);
+            };
             try {
-                run(lib, requireFrom(lib.name), moduleObj);
-            } finally {
-                loading.pop();
-                if (loading.length === 1) loading.pop();
+                const r = resolve(importer, spec);
+                if (!r && builtinSpec(spec)) {
+                    recordDep("builtin");
+                    return builtin ? builtin(spec, importer) : pageBuiltin(spec);
+                }
+                if (isUrlSpec(spec)) throw new Error(urlImportMessage(spec));
+                // A bundle's bare import: its package.json dependency's download.
+                const bare = r ? undefined : bareImport(importer, spec, read);
+                if (bare && "error" in bare) throw new Error(bare.error);
+                if (bare) {
+                    const fp = cache ? pkgKey(importer, spec) : null;
+                    if (fp !== null) recordDep("pkg", fp);
+                    const deps = dependenciesOf(importer, read);
+                    const url = bare.url;
+                    if (!opts.onSite) return loadPackage(url, deps);
+                    try {
+                        return loadPackage(url, deps);
+                    } catch (e: any) {
+                        const why = String(e?.message ?? e).replace(/^cannot import "[^"]*": /, "");
+                        return unusable(url, `it doesn't load there (${why}) — a package that needs React works in onPage or onOverlay code`);
+                    }
+                }
+                if (!r) throw new Error(`cannot import "${spec}" — is the ${isDataSpec(spec) ? "data file" : "library script"} saved?`);
+                if (r.kind === "data") {
+                    const json = dataLibMap.get(r.path)!;
+                    recordDep("data", [r.path, json]);
+                    return dataFileValue(r.path, json);
+                }
+                recordDep("script", r.name);
+                if (modules.has(r.name)) return modules.get(r.name);
+                const cached = cache?.entries.get(r.name);
+                if (cached) {
+                    modules.set(r.name, cached.exports);
+                    markUsed(r.name);
+                    return cached.exports;
+                }
+                const lib = scriptLibMap.get(r.name)!;
+                const moduleObj = { exports: {} as any };
+                modules.set(r.name, moduleObj.exports); // Early, for cycles.
+                if (!loading.length) loading.push(importer);
+                loading.push(lib.name);
+                const frame: ActiveLibFrame | undefined = cache
+                    ? {
+                          name: lib.name,
+                          dynamic: false,
+                          scriptDeps: new Map(),
+                          dataDeps: new Map(),
+                          pkgDeps: new Map(),
+                          builtinDeps: new Set(),
+                      }
+                    : undefined;
+                if (frame) cache!.active.push(frame);
+                try {
+                    run(lib, cache ? (s: string) => cache.resolveRequire!(lib.name)(s) : requireFrom(lib.name), moduleObj);
+                } finally {
+                    if (frame) cache!.active.pop();
+                    loading.pop();
+                    if (loading.length === 1) loading.pop();
+                }
+                modules.set(r.name, moduleObj.exports);
+                if (frame && !frame.dynamic) {
+                    cache!.entries.set(r.name, {
+                        key: ownKey(lib),
+                        exports: moduleObj.exports,
+                        scriptDeps: frame.scriptDeps,
+                        dataDeps: frame.dataDeps,
+                        pkgDeps: frame.pkgDeps,
+                        builtinDeps: frame.builtinDeps,
+                    });
+                    markUsed(r.name);
+                }
+                return moduleObj.exports;
+            } catch (e) {
+                if (cur) cur.dynamic = true;
+                throw e;
             }
-            modules.set(r.name, moduleObj.exports);
-            return moduleObj.exports;
         };
+    if (cache) cache.resolveRequire = requireFrom;
     return requireFrom;
 }
