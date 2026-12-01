@@ -6,6 +6,8 @@ import "../src/shared/transpile";
 import { compileScript, makeModuleResolver, siteProblems, toRunnableJs } from "../src/shared/compile";
 import { makePageShim } from "../src/shared/pageShim";
 import { LibModuleCache, makeLibRequire, type ShippedLib } from "../src/shared/scriptImports";
+import { ScriptModuleRuntime } from "../src/shared/moduleRuntime";
+import type { TweakHost } from "../src/shared/tweakApi";
 import { liveTweakHost } from "../src/shared/tweakApi";
 import { scriptFunction } from "../src/shared/scriptFn";
 import { routeLabel } from "../src/shared/route";
@@ -206,5 +208,84 @@ register(${JSON.stringify(v)} + ":" + p.x);`;
         // Removing the import prunes it once compile succeeds; re-adding it creates a fresh instance
         expect(run.compile([stateMod], droppedEntry).exports).toBe("no-state");
         expect(run.compile([stateMod], okEntry).exports).not.toBe(tok1);
+    });
+
+    it("ScriptModuleRuntime rolls back cache, resolver and liveHost atomically when a second module throws", () => {
+        const rt = new ScriptModuleRuntime();
+        const modA1 = lib("t/a", `import { tweak } from "tangitweak"; export const ver = "a1"; export const getParam = () => tweak.params({ x: { type: "string", default: "d" } }).x;`);
+        const modA2 = lib("t/a", `import { tweak } from "tangitweak"; export const ver = "a2"; export const getParam = () => tweak.params({ x: { type: "string", default: "d" } }).x;`);
+        const modB = lib("t/b", `export const val = "b-ok";`);
+        const modBBad = lib("t/b", `throw new Error("b boom");`);
+        const entry = `import { ver, getParam } from "./a"; import { val } from "./b"; module.exports = { ver, val, getParam };`;
+
+        const runPass = (libs: ShippedLib[], params: Record<string, any>, keepPrevHost = false) => {
+            const shim = makePageShim({ ...base, params, world: "page" });
+            rt.begin(shim.host);
+            try {
+                const requireFrom = makeLibRequire(
+                    libs,
+                    (l, req, m) => scriptFunction(l.src!, l.name)(rt.liveHost, console, req, m, m.exports),
+                    { cache: rt.cache }
+                );
+                const m = { exports: {} as any };
+                shim.top(() => scriptFunction(toRunnableJs(entry), "t/index")(shim.host, console, requireFrom("t/index"), m, m.exports));
+                rt.commit(keepPrevHost);
+                return m.exports;
+            } catch (e) {
+                rt.rollback();
+                throw e;
+            }
+        };
+
+        const r1 = runPass([modA1, modB], { x: "p1" });
+        expect(r1.ver).toBe("a1");
+        expect(r1.getParam()).toBe("p1");
+
+        // Compile 2: modA changes (re-evaluates cleanly!) then modB throws -> rollback must restore modA1 AND p1!
+        expect(() => runPass([modA2, modBBad], { x: "p2" })).toThrow("b boom");
+        expect(r1.getParam()).toBe("p1");
+
+        // Compile 3 with original [modA1, modB] hits the intact committed cache for modA1 (same getParam reference!)
+        const r3 = runPass([modA1, modB], { x: "p3" });
+        expect(r3.getParam).toBe(r1.getParam);
+        expect(r3.getParam()).toBe("p3");
+
+        // keepPrevHost preserves the active host on non-refire compiles
+        const r4 = runPass([modA1, modB], { x: "p4" }, true);
+        expect(r4.getParam()).toBe("p3");
+
+        // dispose clears committed entries
+        rt.dispose();
+        const r5 = runPass([modA1, modB], { x: "p5" });
+        expect(r5.getParam).not.toBe(r1.getParam);
+        expect(r5.getParam()).toBe("p5");
+    });
+
+    it("marks libraries that read tweak.toastPane at top level as dynamic", () => {
+        const rt = new ScriptModuleRuntime();
+        let runs = 0;
+        const paneLib = lib("t/pane", `import { tweak } from "tangitweak"; (globalThis as any).__paneLibRuns++; tweak.toastPane("p", () => null);`);
+        const entry = `import "./pane";`;
+        (globalThis as any).__paneLibRuns = 0;
+        try {
+            const run = () => {
+                rt.begin();
+                const req = makeLibRequire([paneLib], (l, r, m) => scriptFunction(l.src!, l.name)(rt.liveHost, console, r, m, m.exports), { cache: rt.cache });
+                const c = compileScript(entry, { name: "t/index", importModule: req("t/index"), wrapHost: (h) => rt.bindHost(h as TweakHost) });
+                if (c.error) {
+                    rt.rollback();
+                    throw new Error(c.error);
+                }
+                rt.commit();
+                return c;
+            };
+            expect(run().handlers.toastPane).toHaveLength(1);
+            expect(run().handlers.toastPane).toHaveLength(1);
+            expect((globalThis as any).__paneLibRuns).toBe(2);
+            runs = (globalThis as any).__paneLibRuns;
+        } finally {
+            delete (globalThis as any).__paneLibRuns;
+        }
+        expect(runs).toBe(2);
     });
 });

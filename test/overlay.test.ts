@@ -115,6 +115,31 @@ describe("overlay runtime", () => {
         h.bridge.push("overlay.update", { s: "s1", name: "demo", code: code + "\n// v2", codeHash: "h2", routes: [], url: "https://x.com/app/page", params: {}, stores: {}, page: "p1", libs: [], react: false, phase: "document_start" } as OverlayInit);
         await settle();
         expect(document.body.dataset.idle).toBe("1");
+    });
+
+    it("caches unchanged libraries across overlay.update and rolls back atomically when a save throws", async () => {
+        const libV1 = { name: "state", src: `let n = 0; exports.ver = "v1"; exports.inits = 1; exports.bump = () => ++n;` };
+        const libV2 = { name: "state", src: `let n = 100; exports.ver = "v2"; exports.inits = 1; exports.bump = () => ++n;` };
+        const mkEntry = (tag: string, boom = false) =>
+            `import { tweak } from "tangitweak"; import { ver, bump } from "./state"; ${boom ? 'throw new Error("bad save");' : ""} tweak.onOverlay("*", () => ({ read: () => "${tag}:" + ver + ":" + bump() }));`;
+        const h = await start(mkEntry("e1"), { libs: [libV1] });
+        expect((await callOverlay(h, { h: "onOverlay:0", fn: "read", args: [] })).value).toBe("e1:v1:1");
+
+        // Edit entry only: state lib stays cached, counter continues
+        const baseUpdate = { s: "s1", name: "demo", routes: [], url: "https://x.com/app/page", params: {}, stores: {}, page: "p1", react: false, phase: "document_end" };
+        h.bridge.push("overlay.update", { ...baseUpdate, code: mkEntry("e2"), codeHash: "h2", libs: [libV1] } as OverlayInit);
+        await settle();
+        expect((await callOverlay(h, { h: "onOverlay:0", fn: "read", args: [] })).value).toBe("e2:v1:2");
+
+        // Failed update where state lib changed AND entry throws: rolls back atomically so previous e2 + libV1 remain intact
+        h.bridge.push("overlay.update", { ...baseUpdate, code: mkEntry("e3", true), codeHash: "h3", libs: [libV2] } as OverlayInit);
+        await settle();
+        expect((await callOverlay(h, { h: "onOverlay:0", fn: "read", args: [] })).value).toBe("e2:v1:3");
+
+        // Next clean update with libV1 still hits the untouched committed cache (counter continues at 4)
+        h.bridge.push("overlay.update", { ...baseUpdate, code: mkEntry("e4"), codeHash: "h4", libs: [libV1] } as OverlayInit);
+        await settle();
+        expect((await callOverlay(h, { h: "onOverlay:0", fn: "read", args: [] })).value).toBe("e4:v1:4");
         h.bridge.push("when", { phase: "document_idle" });
         await settle();
         expect(document.body.dataset.idle).toBe("1");

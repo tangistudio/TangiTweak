@@ -25,6 +25,8 @@ import { tabScopeOfPage } from "../shared/storeOps";
 import { SiteMirrors } from "../shared/siteStoreMirror";
 import { ensureBuiltins, scriptBuiltin } from "../shared/builtins";
 import { makeLibRequire } from "../shared/scriptImports";
+import { ScriptModuleRuntime } from "../shared/moduleRuntime";
+import type { TweakHost } from "../shared/tweakApi";
 import type { PackageModules } from "../shared/packageImports";
 import { Exposer, RpcClient, isRpcCall } from "../shared/rpc";
 import { inertRemote } from "../shared/remote";
@@ -284,6 +286,7 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
         throw new Error("no React");
     };
     const life = new ScriptLife({ doc, shadow: false, iframes: false, react: () => reactDom(), onError: (e) => log("error", errorLine(e, "teardown")) });
+    const runtime = new ScriptModuleRuntime();
     let gen: Generation | null = null;
     let handlers: PageDocumentHandler[] = [];
     /** CSS imported by the script's libraries, added once */
@@ -307,6 +310,7 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
             exposer.reset();
         }
         const g = life.begin();
+        runtime.begin();
         const codeOf = (importer: string) => (importer === init.name ? next.code : (next.libs.find((l) => l.name === importer)?.src ?? ""));
         const requireFrom = makeLibRequire(
             next.libs,
@@ -330,6 +334,7 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
             },
             {
                 builtin: scriptBuiltin(codeOf, hotRegistry(env.hotKey ?? init.name).begin()),
+                cache: runtime.cache,
                 style: (css) => {
                     if (libCss.has(css)) return;
                     libCss.add(css);
@@ -345,6 +350,7 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
             name: init.name,
             paramValues: next.params,
             importModule: requireFrom(init.name),
+            wrapHost: (h) => runtime.bindHost(h as TweakHost),
             remote: (r) => {
                 if (r.kind === "onDocument") return client.remote(r.key!, sig);
                 exposer.register(r.key!);
@@ -352,6 +358,7 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
             },
         });
         if (compiled.error) {
+            runtime.rollback();
             log("error", `[${init.name}] overlay compile: ${compiled.error}`);
             if (fullPage) ep.push("site.error", { message: compiled.error });
             // the previous code keeps running
@@ -360,6 +367,7 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
             life.discard(g);
             return;
         }
+        runtime.commit();
         reactDom = () => reactOf(requireFrom(init.name));
         if (paneMode) {
             exposer.done();
@@ -544,6 +552,7 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
     if (!paneMode) measure();
     const stop = () => {
         life.stop();
+        runtime.dispose();
         stopRects();
         stopKeys();
         win.removeEventListener("error", onError);
@@ -551,7 +560,10 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
         win.removeEventListener("pointerdown", onPointer, true);
         ep.close("stopped");
     };
-    ep.onClose(() => life.stop("the overlay closed"));
+    ep.onClose(() => {
+        life.stop("the overlay closed");
+        runtime.dispose();
+    });
     ep.onClose(() => paneRoot?.unmount());
     ep.onClose(stopRects);
     ep.onClose(stopKeys);

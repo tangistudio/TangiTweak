@@ -33,6 +33,13 @@ export function tweakHost(make: (file: string) => object): TweakHost {
 }
 
 const COMPILE_BOUND_TWEAK = new Set<PropertyKey>([
+    "every",
+    "onToastAction",
+    "toastPane",
+    "toastStyle",
+    "onRequest",
+    "onResponseHeaders",
+    "onResponseBody",
     "onSite",
     "onPage",
     "onOverlay",

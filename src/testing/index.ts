@@ -67,6 +67,7 @@ import { reactOf, ScriptLife, type Generation, type ReactDomClient } from "../sh
 import { formatScriptError } from "../shared/scriptError";
 import { resolveParamValues, type ParamTree } from "../shared/scriptDef";
 import { bytesToImageDataUrl, isDataSpec, isImageDataPath, makeLibRequire, type ShippedLib } from "../shared/scriptImports";
+import { ScriptModuleRuntime } from "../shared/moduleRuntime";
 import { formatLogArgs, makeScriptConsole, scriptLogLine, type ScriptLogLevel } from "../shared/scriptLog";
 import { scriptFunction } from "../shared/scriptFn";
 import { runEvery, runToastAction } from "../shared/everyRun";
@@ -1810,6 +1811,8 @@ export async function loadTweak(source: TweakSource, options: LoadTweakOptions =
             script: { id: string; name: string; code: string };
             siteLife: ScriptLife;
             isoLife: ScriptLife;
+            siteRuntime: ScriptModuleRuntime;
+            isoRuntime: ScriptModuleRuntime;
             setIsoReact: (fn: () => ReactDomClient) => void;
             siteExposer: Exposer;
             isoExposer: Exposer;
@@ -1854,6 +1857,8 @@ export async function loadTweak(source: TweakSource, options: LoadTweakOptions =
                     react: () => isoReact(),
                     onError: (e) => logSink(s.name, "error", "onPage teardown", formatScriptError(s.name, e, "teardown")),
                 }),
+                siteRuntime: new ScriptModuleRuntime(),
+                isoRuntime: new ScriptModuleRuntime(),
                 setIsoReact: (fn) => {
                     isoReact = fn;
                 },
@@ -1959,11 +1964,22 @@ export async function loadTweak(source: TweakSource, options: LoadTweakOptions =
                             },
                         });
                     const shim = makeSiteShim(undefined, undefined, true);
-                    inScope(siteScope, () => {
-                        const requireFrom = makeLibRequire(libs, (lib, req, mod) => scriptFunction(lib.src!, lib.name)(shim.host, consoleSite, wrapReq(req), mod, mod.exports), { builtin: siteBuiltin, onSite: true });
-                        const mod = { exports: {} as any };
-                        shim.top(() => scriptFunction(src, s.name)(shim.host, consoleSite, wrapReq(requireFrom(s.name)), mod, mod.exports));
-                    });
+                    st.siteRuntime.begin(shim.host);
+                    try {
+                        inScope(siteScope, () => {
+                            const requireFrom = makeLibRequire(
+                                libs,
+                                (lib, req, mod) => scriptFunction(lib.src!, lib.name)(st.siteRuntime.liveHost, consoleSite, wrapReq(req), mod, mod.exports),
+                                { builtin: siteBuiltin, onSite: true, cache: st.siteRuntime.cache }
+                            );
+                            const mod = { exports: {} as any };
+                            shim.top(() => scriptFunction(src, s.name)(shim.host, consoleSite, wrapReq(requireFrom(s.name)), mod, mod.exports));
+                        });
+                        st.siteRuntime.commit();
+                    } catch (e) {
+                        st.siteRuntime.rollback();
+                        throw e;
+                    }
                     st.sitePending = domHandlersFor(shim.dom, currentUrl, st.siteExposer).filter((d) => !followsNav(d.route));
                     st.siteExposer.done();
                     st.siteGen = g;
@@ -2141,16 +2157,24 @@ export async function loadTweak(source: TweakSource, options: LoadTweakOptions =
 
                     const codeOf = (importer: string) => (importer === s.name ? src : (libs.find((l) => l.name === importer)?.src ?? ""));
                     const shim = makeIsoShim(s.id, s.name, resolvedParams, true);
-                    const requireFrom = inScope(isoScope, () => {
-                        const req = makeLibRequire(
-                            libs,
-                            (lib, r, mod) => scriptFunction(lib.src!, lib.name)(shim.host, consoleIso, wrapReq(r), mod, mod.exports),
-                            { builtin: scriptBuiltin(codeOf, hotRegistry(`${s.name}\u0000${pageId}`).begin()) }
-                        );
-                        const mod = { exports: {} as any };
-                        shim.top(() => scriptFunction(src, s.name)(shim.host, consoleIso, wrapReq(req(s.name)), mod, mod.exports));
-                        return req;
-                    });
+                    st.isoRuntime.begin(shim.host);
+                    let requireFrom: (importer: string) => (spec: string) => any;
+                    try {
+                        requireFrom = inScope(isoScope, () => {
+                            const req = makeLibRequire(
+                                libs,
+                                (lib, r, mod) => scriptFunction(lib.src!, lib.name)(st.isoRuntime.liveHost, consoleIso, wrapReq(r), mod, mod.exports),
+                                { builtin: scriptBuiltin(codeOf, hotRegistry(`${s.name}\u0000${pageId}`).begin()), cache: st.isoRuntime.cache }
+                            );
+                            const mod = { exports: {} as any };
+                            shim.top(() => scriptFunction(src, s.name)(shim.host, consoleIso, wrapReq(req(s.name)), mod, mod.exports));
+                            return req;
+                        });
+                        st.isoRuntime.commit();
+                    } catch (e) {
+                        st.isoRuntime.rollback();
+                        throw e;
+                    }
                     st.setIsoReact(() => {
                         try {
                             return reactOf(wrapReq(requireFrom(s.name)));
@@ -2274,6 +2298,8 @@ export async function loadTweak(source: TweakSource, options: LoadTweakOptions =
                 for (const st of states.values()) {
                     st.siteLife.stop();
                     st.isoLife.stop();
+                    st.siteRuntime.dispose();
+                    st.isoRuntime.dispose();
                     if (st.overlay) {
                         mirrorListeners.delete(st.overlay.onSiteDown);
                         st.overlay.rt.stop();

@@ -201,6 +201,11 @@ export interface ResApiOverrides {
      * modules' exports: its `require`. Default: every import throws.
      */
     importModule?: (spec: string) => any;
+    /**
+     * Optional hook that wraps the compile's internal host for imported libraries
+     * executed via {@link runInTweak}, so cached modules target the active compile.
+     */
+    wrapHost?: (host: unknown) => unknown;
     /** `tweak.globalStore`: the script's replicated store. Default: a plain valtio proxy local to this instance. */
     store?: (name: string, initial: object, persist: StorePersist) => object;
     /** `tweak.tabStore`: the script's per-tab store. Default: per-tab copies local to this instance. */
@@ -379,12 +384,13 @@ export function compileScript(code: string, overrides?: ResApiOverrides): Compil
         const fn = scriptFunction(js, overrides?.name ?? "");
         parsed = true;
         const shim = makeShim(owner, overrides, overrides?.name ?? "");
+        const libHost = overrides?.wrapHost ? (overrides.wrapHost(shim.host) as TweakHost) : shim.host;
         const requireShim = overrides?.importModule
             ? overrides.importModule
             : (spec: string) => {
                   throw new Error(`cannot import "${spec}" here — imports resolve in the background/hook contexts`);
               };
-        withCollector(store, { name: overrides?.name ?? "", remote: overrides?.remote, run: shim.run, host: shim.host }, () => fn(shim.host, makeForwardingConsole(overrides?.logSink), requireShim, moduleObj, moduleObj.exports));
+        withCollector(store, { name: overrides?.name ?? "", remote: overrides?.remote, run: shim.run, host: libHost }, () => fn(shim.host, makeForwardingConsole(overrides?.logSink), requireShim, moduleObj, moduleObj.exports));
         meta.routes = routesOf(store);
         const every = everyMetaOf(store);
         if (every.length) meta.every = every;

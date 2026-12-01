@@ -393,6 +393,73 @@ describe("tangitweak/test harness", () => {
         await t.dispose();
     });
 
+    it("preserves unchanged library state and React component state across hot reloads in onSite, onPage and onOverlay", async () => {
+        const t = await loadTweak({
+            name: "hot-cache",
+            files: {
+                "counter.ts": `
+                export let inits = 0;
+                inits++;
+                let n = 0;
+                export const bump = () => ++n;
+                `,
+                "Panel.tsx": `
+                import { useState } from "react";
+                export let panelInits = 0;
+                panelInits++;
+                export function Panel({ label }: { label: string }) {
+                    const [clicks, setClicks] = useState(0);
+                    return <button data-testid={label} onClick={() => setClicks((c) => c + 1)}>{label}:{panelInits}:{clicks}</button>;
+                }
+                `,
+            },
+            code: `
+            import { tweak } from "tangitweak";
+            import { inits, bump } from "./counter";
+            import { Panel } from "./Panel";
+            tweak.onSite("*://example.com/*", () => {
+                (window as any).__siteState = inits + ":" + bump();
+            });
+            tweak.onPage("*://example.com/*", (ctx) => {
+                document.body.dataset.pageState = inits + ":" + bump();
+                ctx.mount(<Panel label="page-panel" />);
+            });
+            tweak.onOverlay("*://example.com/*", (ctx) => {
+                ctx.mount(<div data-testid="ov-state">{inits}:{bump()}<Panel label="ov-panel" /></div>);
+            });
+            `,
+        });
+
+        const page = await t.openPage("https://example.com/");
+        await page.flush();
+
+        expect((page.window as any).__siteState).toBe("1:1");
+        expect(page.document.body.dataset.pageState).toBe("1:1");
+        expect(page.overlay?.querySelector('[data-testid="ov-state"]')?.textContent).toContain("1:1");
+
+        // Bump React local state inside both onPage and onOverlay cached Panel components
+        const pageBtn = page.mounts[0].container.querySelector('[data-testid="page-panel"]')!;
+        const ovBtn = page.overlay!.querySelector('[data-testid="ov-panel"]')!;
+        fireEvent.click(pageBtn);
+        fireEvent.click(ovBtn);
+        fireEvent.click(ovBtn);
+        await page.flush();
+        expect(pageBtn.textContent).toBe("page-panel:1:1");
+        expect(ovBtn.textContent).toBe("ov-panel:1:2");
+
+        // Hot reload: unchanged counter.ts and Panel.tsx are reused (inits stay 1, counters advance to 2, React clicks preserved)
+        await page.reload();
+        await page.flush();
+        expect((page.window as any).__siteState).toBe("1:2");
+        expect(page.document.body.dataset.pageState).toBe("1:2");
+        expect(page.overlay?.querySelector('[data-testid="ov-state"]')?.textContent).toContain("1:2");
+        expect(page.mounts[0].container.querySelector('[data-testid="page-panel"]')!.textContent).toBe("page-panel:1:1");
+        expect(page.overlay!.querySelector('[data-testid="ov-panel"]')!.textContent).toBe("ov-panel:1:2");
+
+        await page.close();
+        await t.dispose();
+    });
+
     it("catches invalid dynamic reads inside strategy: 'rules' handlers", async () => {
         await expect(
             loadTweak({

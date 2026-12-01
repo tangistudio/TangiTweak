@@ -25,6 +25,7 @@ import { formatScriptError, reportUncaught } from "../shared/scriptError";
 import { makeScriptConsole, formatLogArgs, scriptLogLine, type ScriptLogLevel } from "../shared/scriptLog";
 import { scriptFunction } from "../shared/scriptFn";
 import { makeLibRequire } from "../shared/scriptImports";
+import { ScriptModuleRuntime } from "../shared/moduleRuntime";
 import { builtinsReady, scriptBuiltin, ensureBuiltins, setBuiltinLoader, shippedSources, sourceLoader } from "../shared/builtins";
 import { makePageShim, domHandlersFor, scheduleDocument, fireRun, pageCtxBase, type PageDocumentHandler } from "../shared/pageShim";
 import { reactOf, ScriptLife, type Generation, type ReactDomClient } from "../shared/runLifecycle";
@@ -57,6 +58,7 @@ import { FrameKeyOffers } from "../shared/frameKeys";
     /** the port under the link */
     let linkPort: chrome.runtime.Port | null = null;
     /** the owner refused this frame: nothing more to do */
+    const runtime = new ScriptModuleRuntime();
     let stopped = false;
     /** keep the link up (top frame with an overlay: its calls must find us) */
     let eager = false;
@@ -142,6 +144,7 @@ import { FrameKeyOffers } from "../shared/frameKeys";
         current?.close("the script stopped");
         exposer.close();
         life.stop();
+        runtime.dispose();
         keys.stop();
         site?.dispose();
         for (const c of [client, local, pageClient]) c.abort("the script stopped");
@@ -339,23 +342,28 @@ import { FrameKeyOffers } from "../shared/frameKeys";
         const consoleProxy = makeScriptConsole((level, source, text) => log(level, scriptLogLine(init.name, source, text)));
         let dom: PageDocumentHandler[];
         const ran = new Set([init.name]);
+        runtime.begin();
         try {
             const codeOf = (importer: string) => (importer === init.name ? init.src : (init.libs.find((l) => l.name === importer)?.src ?? ""));
             const shim = makeShim();
+            runtime.bindHost(shim.host);
             // the tweak's modules run with its `tweak`: their handlers, params and stores are its own
             const requireFrom = makeLibRequire(
                 init.libs,
-                (lib, require, moduleObj) => (ran.add(lib.name), scriptFunction(lib.src!, lib.name)(shim.host, consoleProxy, require, moduleObj, moduleObj.exports)),
-                { builtin: scriptBuiltin(codeOf, hotRegistry(init.name).begin()) }
+                (lib, require, moduleObj) => (ran.add(lib.name), scriptFunction(lib.src!, lib.name)(runtime.liveHost, consoleProxy, require, moduleObj, moduleObj.exports)),
+                { builtin: scriptBuiltin(codeOf, hotRegistry(init.name).begin()), cache: runtime.cache }
             );
             const moduleObj = { exports: {} as any };
             shim.top(() => scriptFunction(init.src, init.name)(shim.host, consoleProxy, requireFrom(init.name), moduleObj, moduleObj.exports));
+            for (const name of runtime.cache.usedNames()) ran.add(name);
+            runtime.commit();
             dom = allowShadowOverlay ? [...shim.dom, ...shim.shadowOverlays] : shim.dom;
             overlayKeys = new Set(allowShadowOverlay ? shim.shadowOverlays.map((d) => d.h) : []);
             reactDom = () => reactOf(requireFrom(init.name));
             files = ran;
         } catch (e: any) {
             // the previous code keeps running
+            runtime.rollback();
             exposer.revert();
             exposer.done();
             life.discard(gen);

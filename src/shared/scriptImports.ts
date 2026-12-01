@@ -519,18 +519,25 @@ type ActiveLibFrame = {
     builtinDeps: Set<string>;
 };
 
+type CacheTx = {
+    working: Map<string, CachedMod>;
+    used: Set<string>;
+    prevResolve: ((importer: string) => (spec: string) => any) | undefined;
+};
+
 type CacheState = {
     entries: Map<string, CachedMod>;
     active: ActiveLibFrame[];
     resolveRequire: ((importer: string) => (spec: string) => any) | undefined;
     used: Set<string>;
+    tx: CacheTx | null;
 };
 
 const cacheStates = new WeakMap<LibModuleCache, CacheState>();
 
 function stateOf(cache: LibModuleCache): CacheState {
     let s = cacheStates.get(cache);
-    if (!s) cacheStates.set(cache, (s = { entries: new Map(), active: [], resolveRequire: undefined, used: new Set() }));
+    if (!s) cacheStates.set(cache, (s = { entries: new Map(), active: [], resolveRequire: undefined, used: new Set(), tx: null }));
     return s;
 }
 
@@ -539,6 +546,9 @@ function stateOf(cache: LibModuleCache): CacheState {
  * Unchanged modules (whose source, params and transitive imports didn't
  * change, and whose top level didn't touch compile-bound `tweak` APIs) keep
  * their exports and module-level state; stale ones re-run.
+ *
+ * Supports transactional staging (`begin` -> `commit` / `rollback`) so a
+ * failed compile never mutates the committed cache of the running generation.
  */
 export class LibModuleCache {
     /** Marks the library currently running its top level as non-cacheable. */
@@ -548,17 +558,64 @@ export class LibModuleCache {
         if (top) top.dynamic = true;
     }
 
-    /** Drops cached modules not reached by the latest compile. Call after a compile succeeds. */
+    /** Starts a staged compile transaction without touching the committed cache. */
+    begin(): void {
+        const s = stateOf(this);
+        s.tx = {
+            working: new Map(s.entries),
+            used: new Set(),
+            prevResolve: s.resolveRequire,
+        };
+    }
+
+    /**
+     * Promotes staged entries to the committed cache and drops unreachable
+     * entries. Returns the names of modules that were reached on the previous
+     * committed compile and are no longer reached.
+     */
+    commit(): string[] {
+        const s = stateOf(this);
+        if (!s.tx) {
+            this.prune();
+            return [];
+        }
+        const { working, used } = s.tx;
+        const pruned: string[] = [];
+        for (const name of s.used) if (!used.has(name)) pruned.push(name);
+        for (const name of [...working.keys()]) if (!used.has(name)) working.delete(name);
+        s.entries = working;
+        s.used = used;
+        s.tx = null;
+        return pruned;
+    }
+
+    /** Discards staged mutations and restores the previous compile's resolver. */
+    rollback(): void {
+        const s = stateOf(this);
+        if (!s.tx) return;
+        s.resolveRequire = s.tx.prevResolve;
+        s.tx = null;
+    }
+
+    /** Names of library modules reached in the active transaction or last committed compile. */
+    usedNames(): Set<string> {
+        const s = stateOf(this);
+        return new Set(s.tx ? s.tx.used : s.used);
+    }
+
+    /** Drops cached modules not reached by the latest compile. Call after a non-transactional compile succeeds. */
     prune(): void {
         const s = stateOf(this);
         for (const name of [...s.entries.keys()]) if (!s.used.has(name)) s.entries.delete(name);
     }
 
-    /** Empties the cache. */
+    /** Empties the cache and discards any staged transaction. */
     clear(): void {
         const s = stateOf(this);
         s.entries.clear();
         s.used.clear();
+        s.tx = null;
+        s.resolveRequire = undefined;
     }
 }
 
@@ -617,6 +674,8 @@ export function makeLibRequire<L extends ShippedLib>(
     const resolve = importResolver([...scriptLibMap.keys()], [...dataLibMap.keys()]);
     const read = dataReader([...dataLibMap.entries()].map(([path, text]) => ({ path, text })));
     const cache = opts.cache ? stateOf(opts.cache) : undefined;
+    const cacheEntries = (): Map<string, CachedMod> | undefined => (cache ? (cache.tx ? cache.tx.working : cache.entries) : undefined);
+    const cacheUsed = (): Set<string> | undefined => (cache ? (cache.tx ? cache.tx.used : cache.used) : undefined);
     const ownKey = (l: L): string => JSON.stringify([l.fk ?? l.src ?? "", l.syntaxError ?? "", l.params ?? null]);
     const pkgKey = (importer: string, spec: string): string | null => {
         const bare = bareImport(importer, spec, read);
@@ -632,9 +691,10 @@ export function makeLibRequire<L extends ShippedLib>(
         return parts.join("\0");
     };
     if (cache) {
-        cache.used = new Set();
+        const entries = cacheEntries()!;
+        if (!cache.tx) cache.used = new Set();
         const invalid = new Set<string>();
-        for (const [name, entry] of cache.entries) {
+        for (const [name, entry] of entries) {
             const lib = scriptLibMap.get(name);
             if (!lib || ownKey(lib) !== entry.key) {
                 invalid.add(name);
@@ -679,10 +739,10 @@ export function makeLibRequire<L extends ShippedLib>(
         let grew = true;
         while (grew) {
             grew = false;
-            for (const [name, entry] of cache.entries) {
+            for (const [name, entry] of entries) {
                 if (invalid.has(name)) continue;
                 for (const target of entry.scriptDeps.values()) {
-                    if (invalid.has(target) || !cache.entries.has(target)) {
+                    if (invalid.has(target) || !entries.has(target)) {
                         invalid.add(name);
                         grew = true;
                         break;
@@ -690,12 +750,13 @@ export function makeLibRequire<L extends ShippedLib>(
                 }
             }
         }
-        for (const name of invalid) cache.entries.delete(name);
+        for (const name of invalid) entries.delete(name);
     }
     const markUsed = (name: string) => {
-        if (!cache || cache.used.has(name)) return;
-        cache.used.add(name);
-        const e = cache.entries.get(name);
+        const used = cacheUsed();
+        if (!used || used.has(name)) return;
+        used.add(name);
+        const e = cacheEntries()?.get(name);
         if (e) for (const dep of e.scriptDeps.values()) markUsed(dep);
     };
     const modules = new Map<string, any>();
@@ -745,7 +806,7 @@ export function makeLibRequire<L extends ShippedLib>(
                 }
                 recordDep("script", r.name);
                 if (modules.has(r.name)) return modules.get(r.name);
-                const cached = cache?.entries.get(r.name);
+                const cached = cacheEntries()?.get(r.name);
                 if (cached) {
                     modules.set(r.name, cached.exports);
                     markUsed(r.name);
@@ -775,15 +836,17 @@ export function makeLibRequire<L extends ShippedLib>(
                     if (loading.length === 1) loading.pop();
                 }
                 modules.set(r.name, moduleObj.exports);
-                if (frame && !frame.dynamic) {
-                    cache!.entries.set(r.name, {
-                        key: ownKey(lib),
-                        exports: moduleObj.exports,
-                        scriptDeps: frame.scriptDeps,
-                        dataDeps: frame.dataDeps,
-                        pkgDeps: frame.pkgDeps,
-                        builtinDeps: frame.builtinDeps,
-                    });
+                if (frame) {
+                    if (!frame.dynamic) {
+                        cacheEntries()!.set(r.name, {
+                            key: ownKey(lib),
+                            exports: moduleObj.exports,
+                            scriptDeps: frame.scriptDeps,
+                            dataDeps: frame.dataDeps,
+                            pkgDeps: frame.pkgDeps,
+                            builtinDeps: frame.builtinDeps,
+                        });
+                    }
                     markUsed(r.name);
                 }
                 return moduleObj.exports;
