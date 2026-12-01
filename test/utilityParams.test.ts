@@ -74,6 +74,16 @@ describe("tweaks whose params gate their handlers", () => {
         expect((await analyzeScripts(scripts, { g: { on: true } })).get("g")!.meta.active).toBe(true);
     });
 
+    it("frames asking at once (after an extension reload) share one sandbox analyze", async () => {
+        const { getDebugBuffer, clearDebugBuffer } = await import("../src/shared/debugLog");
+        await saveScript({ id: "g", name: "gate/index", code: GATE });
+        const scripts = [{ id: "g", name: "gate/index", code: GATE, updatedAt: 2 }];
+        clearDebugBuffer();
+        const all = await Promise.all(Array.from({ length: 20 }, () => analyzeScripts(scripts, { g: { on: true } })));
+        expect(getDebugBuffer().filter((e) => /sandbox analyzed/.test(e.msg)).length).toBe(1);
+        expect(all.every((m) => m.get("g")!.meta.active)).toBe(true);
+    });
+
     it("its data folder settings.json applies the params that turn it into a script", async () => {
         await saveScript({ id: "g", name: "gate/index", code: GATE });
         expect((await get("g")).meta.active).toBe(false);

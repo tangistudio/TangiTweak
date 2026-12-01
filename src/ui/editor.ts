@@ -1672,6 +1672,8 @@ async function folderButtonClicked(): Promise<void> {
         }
         return;
     }
+    // a busy editor runs queued clicks late: one picker at a time
+    if (fsBridge.isPicking()) return;
     try {
         // the first sync can take a while: flag Folder path now, not when it ends
         await fsBridge.openFolder(async (path) => {
@@ -1682,6 +1684,12 @@ async function folderButtonClicked(): Promise<void> {
         if (e?.name === "AbortError") {
             managerLog(settings.folder.syncing ? "folder sync cancelled" : "folder pick cancelled", "warn");
             if (settings.folder.syncing) status("folder sync cancelled");
+            await checkFolderPath();
+            return;
+        }
+        if (e?.name === "NotAllowedError") {
+            // the click was handled too late (the editor was busy): Chrome only opens a picker right after one
+            managerLog("the folder picker didn't open because the editor was busy. Try again", "warn");
             await checkFolderPath();
             return;
         }

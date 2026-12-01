@@ -65,14 +65,25 @@ function cancelled(): DOMException {
  * folder as the sync reports it, right after the pick.
  */
 export async function openFolder(onPicked?: (path: string) => unknown): Promise<void> {
-    const dirHandle = await (window as any).showDirectoryPicker({ mode: "readwrite" } as any);
-    const me = (pick = { token: crypto.randomUUID(), cancelled: false });
+    picking = true;
     try {
-        await onPicked?.(await describeHandle(dirHandle));
-        await startPicked(dirHandle, me);
+        const dirHandle = await (window as any).showDirectoryPicker({ mode: "readwrite" } as any);
+        const me = (pick = { token: crypto.randomUUID(), cancelled: false });
+        try {
+            await onPicked?.(await describeHandle(dirHandle));
+            await startPicked(dirHandle, me);
+        } finally {
+            if (pick === me) pick = null;
+        }
     } finally {
-        if (pick === me) pick = null;
+        picking = false;
     }
+}
+
+let picking = false;
+/** a folder picker is open, or the folder it picked is still starting */
+export function isPicking(): boolean {
+    return picking;
 }
 
 async function startPicked(dirHandle: any, me: { token: string; cancelled: boolean }): Promise<void> {

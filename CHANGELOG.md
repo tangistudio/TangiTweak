@@ -26,6 +26,8 @@ its section below.
 
 ### Fixed
 
+- **The browser no longer slows down for seconds after an extension reload.** Each open tab and frame used to check all of your tweaks on its own, at the same time, so the editor lagged and could freeze the browser. They now share one check.
+- **The folder picker doesn't fail when the editor is busy.** Clicking the sync button again while a picker was open showed "File picker already active". A second click is now ignored, and a click that came too late to open the picker says to try again.
 - **No "listener LEAK" error in the Log for a folder of over 200 files.** The editor keeps one model per file and Monaco warns once more than 200 listen to the same thing. Nothing leaks, so the warning now only shows with verbose Monaco logging.
 - **Folder sync shows its progress in Settings and Cancel stops it.** The progress showed only in the editor toolbar, behind the Settings dialog. It now shows under the folder buttons: checking the files, reading them and compiling. Cancel used to wait until every script had compiled and then import them all. A large folder synced much slower too, since every file was checked against every other one for imports. Now it's one pass, Cancel stops within a moment and a cancelled sync imports nothing.
 - **Disabling the last `onSite` tweak on a page now runs its cleanup and lets you re-enable it live.** Turning off the last active `onSite` tweak previously skipped teardown and left the page's hook dormant until reload.

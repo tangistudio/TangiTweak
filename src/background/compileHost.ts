@@ -226,14 +226,30 @@ export async function analyzeScripts(scripts: { id: string; name: string; code: 
     return out;
 }
 
+// Same scripts, same params: callers share one sandbox pass. After an
+// extension reload every open frame asks for its bundle at once (100+ in a
+// busy profile), and each ran a full analyze before the first one cached it.
+const analyzing = new Map<string, Promise<Map<string, Analyzed>>>();
+
 /** analyzeScripts, every script as it compiles on its own (before bundle roles) */
 async function analyzeUngated(scripts: { id: string; name: string; code: string; updatedAt: number }[], paramValues?: ParamValues): Promise<Map<string, Analyzed>> {
-    const out = new Map<string, Analyzed>();
-    if (!scripts.length) return out;
+    if (!scripts.length) return new Map();
     // imports resolve by name (relative paths) and into the data files
     await ensureDataFiles();
     await ensurePackages(scripts);
     const sig = paramSig(paramValues) + "." + dataFilesSig() + "." + packagesSig();
+    const key = sig + "|" + scripts.map((s) => `${s.id}:${s.updatedAt}:${s.name}`).join(",");
+    let run = analyzing.get(key);
+    if (!run) {
+        run = analyzeNow(scripts, paramValues, sig).finally(() => analyzing.delete(key));
+        analyzing.set(key, run);
+    }
+    // each caller gets its own copy: analyzeScripts gates the entries in place
+    return new Map(await run);
+}
+
+async function analyzeNow(scripts: { id: string; name: string; code: string; updatedAt: number }[], paramValues: ParamValues | undefined, sig: string): Promise<Map<string, Analyzed>> {
+    const out = new Map<string, Analyzed>();
     // FAST PATH: chrome.storage.session-cached analyses, valid while no
     // script's updatedAt changed. A freshly-woken SW serves a page's
     // getHookBundle from here (one storage read) instead of booting the

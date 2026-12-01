@@ -31,6 +31,22 @@ afterEach(() => {
 });
 
 describe("fsBridge.openFolder", () => {
+    it("a pick is in progress from the picker opening until its folder starts syncing", async () => {
+        const fsBridge = await import("../src/ui/fsBridge");
+        let choose!: (h: any) => void;
+        g.showDirectoryPicker = vi.fn(() => new Promise((r) => (choose = r)));
+        const done = fsBridge.openFolder();
+        expect(fsBridge.isPicking()).toBe(true);
+        choose({ name: "new" });
+        await done;
+        expect(fsBridge.isPicking()).toBe(false);
+        g.showDirectoryPicker = vi.fn(async () => {
+            throw new DOMException("User activation required.", "NotAllowedError");
+        });
+        await expect(fsBridge.openFolder()).rejects.toMatchObject({ name: "NotAllowedError" });
+        expect(fsBridge.isPicking()).toBe(false);
+    });
+
     it("a cancelled pick keeps the folder synced so far", async () => {
         const fsBridge = await import("../src/ui/fsBridge");
         fsBridge.setCachedActive(true);
