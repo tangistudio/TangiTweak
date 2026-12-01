@@ -708,10 +708,11 @@ body.dock-dragging iframe, body.dock-dragging #monaco-host { pointer-events: non
 #editor-status.dirty { color: var(--warn); }
 #editor-status.error { color: var(--err); }
 /* a folder sync pass or an Import at work (in the status's place) */
-#editor-progress { flex: 1; display: flex; align-items: center; justify-content: flex-end; gap: 8px; color: var(--fg-dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
-#editor-progress .progress-track { width: 80px; height: 4px; background: var(--border); border-radius: 999px; overflow: hidden; flex-shrink: 0; }
-#editor-progress .progress-bar { display: block; height: 100%; background: var(--accent); border-radius: 999px; transition: width 0.15s ease-out; }
-#editor-progress .indeterminate .progress-bar { width: 38%; animation: tt-progress-slide 1.1s ease-in-out infinite; }
+.progress-status { display: inline-flex; align-items: center; gap: 8px; color: var(--fg-dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
+#editor-progress { flex: 1; justify-content: flex-end; }
+.progress-status .progress-track { width: 80px; height: 4px; background: var(--border); border-radius: 999px; overflow: hidden; flex-shrink: 0; }
+.progress-status .progress-bar { display: block; height: 100%; background: var(--accent); border-radius: 999px; transition: width 0.15s ease-out; }
+.progress-status .indeterminate .progress-bar { width: 38%; animation: tt-progress-slide 1.1s ease-in-out infinite; }
 @keyframes tt-progress-slide {
     0% { transform: translateX(-110%); }
     100% { transform: translateX(270%); }

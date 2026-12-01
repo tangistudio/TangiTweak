@@ -130,27 +130,31 @@ async function writingAs<T>(kind: Exclude<SyncActivity, "idle">, fn: () => Promi
 }
 
 // ---- Settings → Cancel: stop a just-picked folder's first sync ----
-/** the pick being synced (its preview or fresh start) and the last pick cancelled */
-let runningPick = "";
+/** the pick being synced (its preview or fresh start), aborted by Cancel; and the last pick cancelled */
+let running: { token: string; ctl: AbortController } | null = null;
 let cancelledPick = "";
 
-/** The manager cancelled pick `token`: its preview or first sync stops at the next step. */
+const cancelError = () => new DOMException("folder sync cancelled", "AbortError");
+
+/** The manager cancelled pick `token`: its preview or first sync stops right away (a compile is abandoned). */
 export function cancelPick(token: string): void {
     cancelledPick = token;
+    if (running?.token === token) running.ctl.abort(cancelError());
 }
 
 /** Throw AbortError when the running pick was cancelled. Called between steps. */
 function checkCancel(): void {
-    if (runningPick && runningPick === cancelledPick) throw new DOMException("folder sync cancelled", "AbortError");
+    running?.ctl.signal.throwIfAborted();
 }
 
 async function asPick<T>(token: string | undefined, fn: () => Promise<T>): Promise<T> {
-    runningPick = token ?? "";
+    running = token ? { token, ctl: new AbortController() } : null;
+    if (token && token === cancelledPick) running!.ctl.abort(cancelError());
     try {
         checkCancel();
         return await fn();
     } finally {
-        runningPick = "";
+        running = null;
     }
 }
 
@@ -425,9 +429,11 @@ async function syncPass<T>(progress: ProgressReporter, work: () => Promise<T>): 
         } finally {
             const batch = [...staged.values()];
             staged = null;
-            if (batch.length) {
+            // a cancelled pick imports nothing
+            const signal = running?.ctl.signal;
+            if (batch.length && !signal?.aborted) {
                 progress.step("compiling", 0, batch.length);
-                await saveScriptsBatch(batch);
+                await saveScriptsBatch(batch, signal);
             }
         }
     });
@@ -896,7 +902,7 @@ export interface FolderPreview {
  * is kept in the backup folder. `dry`: only report what would happen.
  */
 async function initialSync(opts: { dry?: boolean; handle?: any; base?: Map<string, Owned> } = {}): Promise<FolderPreview> {
-    const progress = progressReporter("sync");
+    const progress = progressReporter(opts.dry ? "check" : "sync");
     try {
         if (opts.dry) return await reconcile(opts, progress);
         const out = await syncPass(progress, () => reconcile(opts, progress));

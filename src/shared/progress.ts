@@ -5,8 +5,8 @@
  * then compile every script once.
  */
 
-/** which long change: a folder sync pass, or the Editor's Import… */
-export type ProgressTask = "sync" | "import";
+/** which long change: a folder sync pass, the dry run before a picked folder's first one (check), or the Editor's Import… */
+export type ProgressTask = "sync" | "check" | "import";
 
 /**
  * - `listing`: finding the files (`done` counts them; no `total` yet)
@@ -37,7 +37,7 @@ export function progressText(p: Exclude<ProgressMessage, { phase: null }>): stri
         case "listing":
             return `Listing files (${p.done} so far)`;
         case "reading":
-            return `Reading ${p.done} of ${files(p.total)}`;
+            return `${p.task === "check" ? "Checking" : "Reading"} ${p.done} of ${files(p.total)}`;
         case "saving":
             return `${p.task === "import" ? "Importing" : "Saving"} ${p.done} of ${p.total}`;
         case "compiling":

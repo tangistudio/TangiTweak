@@ -1,6 +1,8 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useSnapshot } from "valtio";
 import { actions } from "../shell/actions";
+import { ProgressStatus } from "../shell/EditorToolbar";
+import { toolbar } from "../state/toolbar";
 import { dialogs, openHelp } from "../state/dialogs";
 import { aboutInfo, folderStateText, grantHelperPermission, helperView, queryHelperStatus, refreshAbout, settings, type HelperReport } from "../state/settings";
 import { logState } from "../state/log";
@@ -118,6 +120,7 @@ const pathHelp = copyPathHint(hostOs(navigator.platform));
 function SyncedFolder() {
     const snap = useSnapshot(settings);
     const { folder } = snap;
+    const bar = useSnapshot(toolbar);
     const row = useRef<HTMLDivElement>(null);
     const path = useControl<HTMLInputElement>(snap.vscodePath, (el) => {
         el.value = cleanFolderPath(el.value);
@@ -183,7 +186,11 @@ function SyncedFolder() {
                             </>
                         )}
                         {" "}
-                        <span id="folder-state" className="muted">{folderStateText(folder)}</span>
+                        {folder.syncing ? (
+                            <ProgressStatus id="folder-sync-progress" progress={bar.progress ?? { text: folder.syncing === "cancelling" ? "Cancelling…" : "Starting…", value: null }} />
+                        ) : (
+                            <span id="folder-state" className="muted">{folderStateText(folder)}</span>
+                        )}
                     </div>
                     <p className="setting-help">Scripts are written there as .ts files; every edit, from either side, syncs instantly.</p>
                 </div>

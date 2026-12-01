@@ -110,12 +110,24 @@ export function saveScript(partial: Pick<Script, "id" | "code"> & Partial<Script
     return whileBusy(() => saveScriptNow(partial));
 }
 
-export function saveScriptsBatch(partials: (Pick<Script, "id" | "code"> & Partial<Script> & { name?: string })[]): Promise<Script[]> {
+/** `signal`: abort before anything is stored (a running compile is left to finish unused) */
+export function saveScriptsBatch(partials: (Pick<Script, "id" | "code"> & Partial<Script> & { name?: string })[], signal?: AbortSignal): Promise<Script[]> {
     if (!partials.length) return Promise.resolve([]);
-    return whileBusy(() => saveScriptsBatchNow(partials));
+    return whileBusy(() => saveScriptsBatchNow(partials, signal));
 }
 
-async function saveScriptsBatchNow(partials: (Pick<Script, "id" | "code"> & Partial<Script> & { name?: string })[]): Promise<Script[]> {
+/** `p`, or `signal`'s reason as soon as it aborts (the work itself runs on) */
+function untilAborted<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return p;
+    return new Promise<T>((resolve, reject) => {
+        const stop = () => reject(signal.reason);
+        if (signal.aborted) return stop();
+        signal.addEventListener("abort", stop, { once: true });
+        p.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+    });
+}
+
+async function saveScriptsBatchNow(partials: (Pick<Script, "id" | "code"> & Partial<Script> & { name?: string })[], signal?: AbortSignal): Promise<Script[]> {
     const obj = await storageGet([STORE_KEY, ORDER_KEY]);
     const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
     const order: string[] = obj[ORDER_KEY] || Object.keys(byId);
@@ -142,21 +154,20 @@ async function saveScriptsBatchNow(partials: (Pick<Script, "id" | "code"> & Part
         targetIds.push(partial.id);
     }
 
-    await ensurePackages(partials.map((p) => ({ name: byId[p.id].meta.name, code: p.code })), { retry: true });
-    const toCompile = new Set<string>(targetIds);
+    await untilAborted(ensurePackages(partials.map((p) => ({ name: byId[p.id].meta.name, code: p.code })), { retry: true }), signal);
     const allPlain = plain(byId);
+    const changedNames: string[] = [];
     for (const partial of partials) {
         const prev = prevById.get(partial.id);
         const cur = byId[partial.id];
         if (!prev || prev.code !== cur.code || prev.meta.name !== cur.meta.name) {
-            for (const id of dependantsOf(cur.meta.name, allPlain)) toCompile.add(id);
-            if (prev && prev.meta.name !== cur.meta.name) {
-                for (const id of dependantsOf(prev.meta.name, allPlain)) toCompile.add(id);
-            }
+            changedNames.push(cur.meta.name);
+            if (prev && prev.meta.name !== cur.meta.name) changedNames.push(prev.meta.name);
         }
     }
+    const toCompile = new Set<string>([...targetIds, ...dependantsOf(changedNames, allPlain)]);
 
-    const compiled = await compileManyForStorage(allPlain, [...toCompile], allValues);
+    const compiled = await untilAborted(compileManyForStorage(allPlain, [...toCompile], allValues), signal);
     for (const id of toCompile) {
         const s = byId[id];
         const c = compiled.get(id);
@@ -179,8 +190,10 @@ async function saveScriptsBatchNow(partials: (Pick<Script, "id" | "code"> & Part
         const folders = await keptFolders(movedPaths);
         if (folders) items[FOLDERS_KEY] = folders;
     }
+    signal?.throwIfAborted();
     await storageSet(items);
     void prunePackages(plain(byId));
+    const editedNames: string[] = [];
     for (const [id, prev] of prevById) {
         const cur = byId[id];
         if (prev && prev.meta.name !== cur.meta.name) {
@@ -188,9 +201,10 @@ async function saveScriptsBatchNow(partials: (Pick<Script, "id" | "code"> & Part
         }
         if (prev && prev.code !== cur.code) {
             void clearScriptErrors(id);
-            for (const depId of dependantsOf(cur.meta.name, allPlain)) if (depId !== id) void clearScriptErrors(depId);
+            editedNames.push(cur.meta.name);
         }
     }
+    if (editedNames.length) for (const depId of dependantsOf(editedNames, allPlain)) void clearScriptErrors(depId);
     notify();
     return targetIds.map((id) => byId[id]);
 }
