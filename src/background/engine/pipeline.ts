@@ -196,6 +196,7 @@ export function bundleSiteUnits(bundle: { domHandlers: { name: string; src: stri
 
 export interface Pipeline {
     reload(): Promise<void>;
+    ready: Promise<void>;
     pageStrategy: PageStrategy;
     cdp: DebuggerStrategy;
     dispose(): void;
@@ -746,7 +747,7 @@ export function createPipeline(
         // onSite scripts (hook.ts; the bridge when CSP blocks eval)
         // `v`: the onSite code's version — onPage code tags its calls with it, and the hook waits for that version (hook.ts answerCall)
         // `layers`: the script's explicit layers, for the order of its ctx.patch chains (runLifecycle.ts)
-        const domHandlers: { scriptId: string; name: string; src: string; params: Record<string, any>; v: string; fk?: string; depFks?: string[]; layers?: ScriptLayers }[] = [];
+        const domHandlers: { scriptId: string; name: string; src: string; params: Record<string, any>; v: string; fk?: string; depFks?: string[]; codeHash?: string; layers?: ScriptLayers }[] = [];
         // onPage scripts (and opt-in debuggerSafe onOverlay scripts): never shipped to the page's own world.
         // They run in chrome.userScripts worlds that load the code from the owner (`isoRuns`)
         const isoHandlers: { scriptId: string; name: string; shadowOverlay?: boolean | "all" }[] = [];
@@ -857,18 +858,7 @@ export function createPipeline(
         const libs = libsOf(mainDeps).map(withUnitKey);
         const libFk = new Map<string, string>();
         for (const l of libs) if (l.fk) libFk.set(l.name, l.fk);
-        for (const h of domHandlers) {
-            h.fk = siteKey(h.name, h.src);
-            const depNames = mainScriptDeps.get(h.scriptId);
-            if (depNames) {
-                const fks: string[] = [];
-                for (const l of libsOf(depNames)) {
-                    const fk = libFk.get(l.name);
-                    if (fk) fks.push(fk);
-                }
-                h.depFks = fks;
-            }
-        }
+        const libRev = (l: ShippedLib) => [l.name, siteKey(l.name, l.src ?? l.pkg?.js ?? l.json ?? l.alias ?? ""), l.params, l.syntaxError ?? ""];
         if (domHandlers.length) {
             await ensureDataFiles();
             const layers = await scriptLayersOf(pageScripts);
@@ -876,6 +866,21 @@ export function createPipeline(
                 const l = layers.get(h.scriptId);
                 if (l?.user || l?.pkg) h.layers = l;
             }
+        }
+        for (const h of domHandlers) {
+            h.fk = siteKey(h.name, h.src);
+            const depNames = mainScriptDeps.get(h.scriptId);
+            const depLibs = depNames ? libsOf(depNames) : [];
+            if (depNames) {
+                const fks: string[] = [];
+                for (const l of depLibs) {
+                    const fk = libFk.get(l.name);
+                    if (fk) fks.push(fk);
+                }
+                h.depFks = fks;
+            }
+            // skip re-running untouched onSite scripts on unrelated saves (compare code, params, layers and imported libs)
+            h.codeHash = contentHash(JSON.stringify([h.name, h.src, h.params, h.layers ?? null, depLibs.map(libRev)]));
         }
         // an overlay reloads when its code, params or imports change
         for (const o of overlays) {
@@ -895,6 +900,8 @@ export function createPipeline(
         const isoOff = isoRuns.size && (await userScriptsStatus()) !== "ok" ? USER_SCRIPTS_OFF : undefined;
         // without user scripts: no onSite code either (the hook answers calls into it with why)
         const siteOff = domHandlers.length && (await userScriptsStatus()) !== "ok" ? USER_SCRIPTS_OFF : undefined;
+        // without userScripts.execute (Chrome < 135): missing units can't be pushed into an open page
+        const siteNoExecute = domHandlers.length && !siteOff && !canRunPanes() ? true : undefined;
         const siteOverlay = activeSite && overlays.find((o) => o.scriptId === activeSite.scriptId && o.fullPage);
         const siteInfo = siteOverlay && activeSite
             ? {
@@ -906,10 +913,9 @@ export function createPipeline(
               }
             : undefined;
         // what a frame runs from this bundle (its overlays apart: they carry their own code hash): a page back from the back/forward cache compares it
-        const libRev = (l: ShippedLib) => [l.name, siteKey(l.name, l.src ?? l.pkg?.js ?? l.json ?? l.alias ?? ""), l.params];
         const rev = contentHash(JSON.stringify([routes, getTextTypes(), domHandlers.map((h) => [h.scriptId, h.v]), libs.map(libRev), isoHandlers.map((h) => [h.scriptId, h.shadowOverlay ?? false]), isoOff, siteOff, siteInfo?.scriptId ?? null, !!siteInfo?.debuggerSafe, shadowPanes]));
         dlogLevel("compile", "debug", `timing: page bundle for ${url.slice(0, 80)} — ${Math.round(performance.now() - t0)} ms`);
-        return { bundle: { count: routes.length, routes, textTypes: getTextTypes(), domHandlers, isoHandlers, overlays, libs, rev, ...(isoOff ? { isoOff } : {}), ...(siteOff ? { siteOff } : {}), ...(siteInfo ? { site: siteInfo } : {}), ...(shadowPanes ? { shadowPanes } : {}) }, overlayRuns, isoRuns, previewWhy };
+        return { bundle: { count: routes.length, routes, textTypes: getTextTypes(), domHandlers, isoHandlers, overlays, libs, rev, ...(isoOff ? { isoOff } : {}), ...(siteOff ? { siteOff } : {}), ...(siteNoExecute ? { siteNoExecute } : {}), ...(siteInfo ? { site: siteInfo } : {}), ...(shadowPanes ? { shadowPanes } : {}) }, overlayRuns, isoRuns, previewWhy };
     }
     installPages();
     // tweak.every and tweak.toast (alarms listen from here on: an alarm can be what woke the service worker)
@@ -1169,6 +1175,24 @@ export function createPipeline(
                 const url = msg.url || "";
                 const tabId = sender.tab?.id;
                 const { bundle } = await hookBundle(url, sender.frameId === 0 || sender.frameId === undefined, undefined, undefined, tabId);
+                // proactively push missing onSite units on hot updates, bfcache restores, bootstrapped tabs
+                // and non-HTTP(S) frames (about:blank / srcdoc) that userScripts.register(*://*/*) doesn't match
+                const needPush = msg.pushUnits === true || !/^https?:/i.test(url);
+                if (needPush && typeof tabId === "number" && tabId >= 0 && bundle.domHandlers.length > 0 && !bundle.siteOff && canRunPanes()) {
+                    const have = new Set<string>(Array.isArray(msg.have) ? msg.have.filter((k: unknown): k is string => typeof k === "string") : []);
+                    const missing = new Set<string>();
+                    for (const d of bundle.domHandlers) if (d.fk && !have.has(d.fk)) missing.add(d.fk);
+                    for (const l of bundle.libs) if (l.fk && !have.has(l.fk)) missing.add(l.fk);
+                    const units = bundleSiteUnits(bundle, missing);
+                    if (units.length) {
+                        const exec = runSiteUnits(
+                            { tabId, frameId: sender.frameId ?? 0, documentId: (sender as any).documentId },
+                            units
+                        ).catch((e: any) => dlogLevel("userScripts", "debug", `proactive onSite push failed for tab ${tabId}: ${e?.message || e}`));
+                        // wait briefly so units land before status; a paused/dialog tab falls back to `units?`
+                        await Promise.race([exec, new Promise<void>((r) => setTimeout(r, 250))]);
+                    }
+                }
                 dlogLevel("pipeline", "debug", "getHookBundle responding", { routes: bundle.count, dom: bundle.domHandlers.length, iso: bundle.isoHandlers.length, overlays: bundle.overlays.length, url });
                 sendResponse(bundle);
             })();
@@ -1484,10 +1508,11 @@ export function createPipeline(
         }
     }
     chrome.storage.onChanged.addListener(onStorage);
-    void reload();
+    const ready = reload();
 
     return {
         reload,
+        ready,
         pageStrategy,
         cdp,
         dispose() {

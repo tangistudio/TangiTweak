@@ -47,12 +47,16 @@ import type { PaneToast } from "../shared/wire";
 import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
 
 (() => {
+    // a reloaded extension gets a fresh isolated world; guard only against duplicate injection in the same one
+    if ((globalThis as any).__ttBridgeLoaded) return;
+    (globalThis as any).__ttBridgeLoaded = true;
     // ctx.elements/mount/iframes { shadow }: closed shadow roots too (Chrome: chrome.dom; Firefox: the element's own method)
     const dom = (globalThis as any).chrome?.dom;
     setShadowResolver((el) => (typeof dom?.openOrClosedShadowRoot === "function" ? dom.openOrClosedShadowRoot(el) : ((el as any).openOrClosedShadowRoot?.() ?? null)) ?? null);
     // window messages target "/" (this window's own origin), not location.origin: that's "null" in about:blank, srcdoc, data: and sandboxed frames, where posting to it throws
     const MAIN_SOURCE = "res-override-bridge";
     const HOOK_SOURCE = "res-override-hook";
+    const bridgeId = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
     /** bridge diagnostics → extension debug log (never the page console) */
     function dlog(level: ScriptLogLevel, ...args: any[]): void {
@@ -101,14 +105,29 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
      */
     let dead = false;
     const CONTEXT_DEAD = /context invalidated/i;
-    function markDead(): void {
+    function markDead(silent = false): void {
         if (dead) return;
         dead = true;
+        if (!silent) {
+            try {
+                window.postMessage({ source: MAIN_SOURCE, kind: "extensionDead", bridgeId }, "/");
+            } catch {}
+        }
         try {
-            window.postMessage({ source: MAIN_SOURCE, kind: "extensionDead" }, "/");
+            l2Port?.disconnect();
+        } catch {}
+        try {
+            l2?.close("the extension reloaded");
         } catch {}
         try {
             for (const s of [...overlays.keys()]) removeOverlay(s, "the extension reloaded");
+        } catch {}
+        try {
+            onTop?.stop();
+            layer?.remove();
+            layer = null;
+            host = null;
+            shadow = null;
         } catch {}
     }
     function safeSend(msg: any, onResp?: (resp: any) => void): void {
@@ -147,11 +166,18 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
     /** the rev and URL of the last status posted to the hook (used by `units?` so SPA pushState never drifts the lookup) */
     let statusRev: string | undefined;
     let statusUrl: string | undefined;
+    /** onSite unit keys shipped in status messages (bounds what `unitsHave` can record) */
+    const knownBundleKeys = new Set<string>();
+    /** onSite unit keys the hook confirmed it already holds (skipped on proactive pushes) */
+    const haveSiteKeys = new Set<string>();
 
-    function askBundle(): Promise<{ resp: any; url: string; seq: number }> {
+    function askBundle(pushUnits = false): Promise<{ resp: any; url: string; seq: number }> {
         const seq = ++bundleSeq;
         const url = location.href;
-        return new Promise((resolve) => safeSend({ type: "getHookBundle", url }, (resp) => resolve({ resp, url, seq })));
+        const have = pushUnits && haveSiteKeys.size ? [...haveSiteKeys] : undefined;
+        return new Promise((resolve) =>
+            safeSend({ type: "getHookBundle", url, ...(pushUnits ? { pushUnits: true } : {}), ...(have ? { have } : {}) }, (resp) => resolve({ resp, url, seq }))
+        );
     }
     /**
      * asked for as the bridge starts — the hook's first `status?` is answered
@@ -165,7 +191,17 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
     window.addEventListener("message", (event: MessageEvent) => {
         if (event.source !== window) return;
         const data = event.data;
-        if (!data || data.source !== HOOK_SOURCE) return;
+        if (!data) return;
+        if (data.source === MAIN_SOURCE && data.kind === "bridgeHello" && typeof data.bridgeId === "string" && data.bridgeId !== bridgeId) {
+            // only an invalidated predecessor shuts down (a page-forged message can't kill a live bridge)
+            try {
+                if (!chrome.runtime?.id) markDead(true);
+            } catch {
+                markDead(true);
+            }
+            return;
+        }
+        if (data.source !== HOOK_SOURCE) return;
         void guard(() => {
 
         if (data.kind === "status?") {
@@ -177,6 +213,10 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
                 noteBundle(resp, false);
                 postStatus(resp, false, url);
             }));
+            return;
+        }
+        if (data.kind === "unitsHave" && Array.isArray(data.keys)) {
+            for (const k of data.keys) if (typeof k === "string" && knownBundleKeys.has(k) && haveSiteKeys.size < 5000) haveSiteKeys.add(k);
             return;
         }
         if (data.kind === "alive?") {
@@ -313,17 +353,24 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
         statusRev = resp?.rev;
         statusUrl = url;
         unitAsks = Math.min(unitAsks + 4, 8);
+        const domHandlers = (resp && resp.domHandlers) || [];
+        const libs = (resp && resp.libs) || [];
+        if (knownBundleKeys.size > 5000) knownBundleKeys.clear();
+        for (const h of domHandlers) if (typeof h?.fk === "string") knownBundleKeys.add(h.fk);
+        for (const l of libs) if (typeof l?.fk === "string") knownBundleKeys.add(l.fk);
         // main-world handlers and libraries only: isolated code never reaches the page
         window.postMessage(
             {
                 source: MAIN_SOURCE,
                 kind: "status",
+                bridgeId,
                 active,
                 routes: (resp && resp.routes) || [],
                 textTypes: resp?.textTypes,
-                domHandlers: (resp && resp.domHandlers) || [],
-                libs: (resp && resp.libs) || [],
+                domHandlers,
+                libs,
                 ...(typeof resp?.siteOff === "string" ? { siteOff: resp.siteOff } : {}),
+                ...(resp?.siteNoExecute ? { siteNoExecute: true } : {}),
                 ...(hot ? { hot: true } : {}),
             },
             "/"
@@ -577,15 +624,15 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
 
     /** scripts changed: refresh hook status (onSite refires in the MAIN world, onPage in its user-script world) */
     function onBundleUpdate(): void {
-        const seq = ++bundleSeq;
-        const url = location.href;
-        safeSend({ type: "getHookBundle", url }, (resp: any) => {
-            if (!resp || seq < appliedSeq) return;
-            appliedSeq = seq;
-            noteBundle(resp, true);
-            postStatus(resp, true, url);
-            wakeIso();
-        });
+        void askBundle(true).then(({ resp, url, seq }) =>
+            guard(() => {
+                if (!resp || seq < appliedSeq) return;
+                appliedSeq = seq;
+                noteBundle(resp, true);
+                postStatus(resp, true, url);
+                wakeIso();
+            })
+        );
     }
 
     // a page in the back/forward cache gets no updates: back from it, it takes what changed meanwhile
@@ -598,15 +645,15 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
         } catch {}
         l2?.close("the page was in the back/forward cache");
         const had = bundleRev;
-        const seq = ++bundleSeq;
-        const url = location.href;
-        safeSend({ type: "getHookBundle", url }, (resp: any) => {
-            if (!resp || seq < appliedSeq) return;
-            appliedSeq = seq;
-            const changed = resp.rev !== had;
-            noteBundle(resp, changed);
-            if (changed) postStatus(resp, true, url);
-        });
+        void askBundle(true).then(({ resp, url, seq }) =>
+            guard(() => {
+                if (!resp || seq < appliedSeq) return;
+                appliedSeq = seq;
+                const changed = resp.rev !== had;
+                noteBundle(resp, changed);
+                if (changed) postStatus(resp, true, url);
+            })
+        );
     });
 
     // background tabs throttle timers/execute: when the tab returns to focus, let the hook retry any still-missing units
@@ -1406,7 +1453,12 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
 
     async function init(): Promise<void> {
         dlog("debug", "bridge ready", { href: location.href, readyState: document.readyState });
-        const early = (earlyBundle = askBundle());
+        // tell any invalidated bridge/isolated runtime from before an extension reload to stand down cleanly
+        try {
+            window.postMessage({ source: MAIN_SOURCE, kind: "bridgeHello", bridgeId }, "/");
+        } catch {}
+        // already-loaded tabs (bootstrapped after install/reload) missed document_start user scripts: push units up front
+        const early = (earlyBundle = askBundle(document.readyState !== "loading"));
         injectHook();
         // a hook that started before this world listened asked for its status into the void
         // (Firefox, the first page after the extension starts): it gets the first one anyway
