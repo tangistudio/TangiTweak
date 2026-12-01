@@ -2301,6 +2301,9 @@ function installMonacoTrace(): void {
     window.addEventListener("error", (e) => {
         // benign: a resize callback changed layout, notifications deferred a frame
         if (/^ResizeObserver loop/.test(e.message)) return;
+        // Monaco's leak heuristic: every model listens to its language service,
+        // so a folder of 200+ files trips it without leaking anything
+        if (/potential listener LEAK detected/.test(e.message)) return navLog(`Monaco: ${e.message}`);
         navLog(`window error: ${e.message}`, "error");
     });
     window.addEventListener("unhandledrejection", (e) => {
