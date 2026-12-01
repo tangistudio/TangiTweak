@@ -210,36 +210,6 @@ export async function runSiteUnits(target: { tabId: number; frameId: number; doc
         if (key) running.delete(key);
     }
 }
-/**
- * Runs registered isolated onPage runtimes (`wanted.iso`) in a tab that was
- * already open when TangiTweak started or reloaded. Needs `userScripts.execute`
- * (Chrome 135+); each runtime checks its own routes before connecting.
- */
-export async function runIsoScriptsInTab(tabId: number): Promise<void> {
-    await syncing;
-    if (!wanted.iso.length) return;
-    if ((await userScriptsStatus()) !== "ok") return;
-    const us = api();
-    if (typeof us?.execute !== "function") return;
-    const perWorld = typeof us.getWorldConfigurations === "function";
-    const source = await runtimeSource();
-    for (const s of wanted.iso) {
-        try {
-            if (perWorld) await us.configureWorld({ worldId: s.id, csp: ISO_WORLD_CSP, messaging: true });
-            else await us.configureWorld({ csp: ISO_WORLD_CSP, messaging: true });
-            await us.execute({
-                target: { tabId, allFrames: true },
-                world: "USER_SCRIPT",
-                ...(perWorld ? { worldId: s.id } : {}),
-                injectImmediately: true,
-                js: [{ code: `${preludeFor(s)}\n${source}` }],
-            });
-        } catch (e: any) {
-            dlogLevel("userScripts", "debug", `isolated bootstrap for ${s.id} in tab ${tabId} failed: ${e?.message || e}`);
-        }
-    }
-}
-
 /** user-script worlds can draw toast panes in the page (Chrome 135+: `execute`) */
 export function canRunPanes(): boolean {
     return typeof api()?.execute === "function";

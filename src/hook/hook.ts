@@ -85,14 +85,10 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
     }
     /** the bridge reported the extension context dead (extension reload) */
     let dead = false;
-    /** id of the live bridge that sent our current status (a reloaded extension injects a new one and revives us) */
-    let activeBridgeId: string | null = null;
-    let domHandlers: { scriptId: string; name: string; src: string; params?: Record<string, any>; v?: string; fk?: string; depFks?: string[]; codeHash?: string; layers?: ScriptLayers }[] = [];
+    let domHandlers: { scriptId: string; name: string; src: string; params?: Record<string, any>; v?: string; fk?: string; depFks?: string[]; layers?: ScriptLayers }[] = [];
     let libSources: ShippedLib[] = [];
     /** why onSite code doesn't run (user scripts are off), if it doesn't */
     let siteOff: string | null = null;
-    /** browser lacks userScripts.execute (Chrome < 135): missing units can't be pushed into an open page */
-    let siteNoExecute = false;
     /**
      * the onSite code that arrived as user scripts (shared/siteCode.ts).
      * A status naming units that aren't here (a hot update, a page back from
@@ -102,21 +98,7 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
      */
     const UNITS_WAIT_MS = 5000;
     const UNITS_RETRY_MS = 1500;
-    const reportedHave = new Set<string>();
-    function reportHaveUnits(): void {
-        const fresh: string[] = [];
-        for (const d of domHandlers) if (d.fk && units.get(d.fk) && !reportedHave.has(d.fk)) fresh.push(d.fk);
-        for (const l of libSources) if (l.fk && units.get(l.fk) && !reportedHave.has(l.fk)) fresh.push(l.fk);
-        if (!fresh.length) return;
-        for (const k of fresh) reportedHave.add(k);
-        try {
-            window.postMessage({ source: HOOK_SOURCE, kind: "unitsHave", keys: fresh }, "/");
-        } catch {}
-    }
-    const units = siteUnits(() => {
-        reportHaveUnits();
-        gate.unit();
-    });
+    const units = siteUnits(() => gate.unit());
     /** the bundle's units that aren't here: their keys, or the names of what they hold */
     function missingUnits(names = false): string[] {
         if (siteOff !== null) return [];
@@ -146,7 +128,6 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
     const gate = unitsGate({
         missing: () => missingUnits(),
         ask: (keys) => {
-            if (siteNoExecute) return;
             try {
                 window.postMessage({ source: HOOK_SOURCE, kind: "units?", keys }, "/");
             } catch {}
@@ -175,8 +156,6 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
     const exposers = new Map<string, Exposer>();
     /** per script: its onSite runs here (shared/runLifecycle.ts; no ctx.mount: React isn't in the page) */
     const lives = new Map<string, ScriptLife>();
-    /** per script: the last compiled codeHash, so unrelated saves don't tear down and re-run untouched scripts */
-    const ranHash = new Map<string, string>();
     /** per script: its onSite handlers with `navigation`, and ctx.onNavigate */
     const navs = new Map<string, NavRoutes<PageDocumentHandler>>();
     const navsOf = (id: string): NavRoutes<PageDocumentHandler> => {
@@ -290,8 +269,6 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
         const data = event.data;
         if (!data || data.source !== BRIDGE_SOURCE) return;
         if (data.kind === "extensionDead") {
-            // ignore stale extensionDead from a replaced bridge after revival
-            if (typeof data.bridgeId === "string" && activeBridgeId && data.bridgeId !== activeBridgeId) return;
             // the extension was reloaded — restore the page's own fetch/XHR
             // and stop intercepting (the stale content script can't relay)
             goDormant();
@@ -341,14 +318,6 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
         if (data.kind === "status") {
             const wasActive = active;
             const first = !known;
-            const revived = dead || (typeof data.bridgeId === "string" && !!activeBridgeId && data.bridgeId !== activeBridgeId);
-            if (typeof data.bridgeId === "string") activeBridgeId = data.bridgeId;
-            if (revived) {
-                dead = false;
-                reportedReload = "";
-                reportedHave.clear();
-                ranHash.clear();
-            }
             markKnown();
             active = !!data.active;
             routes = data.routes || [];
@@ -356,15 +325,12 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
             domHandlers = data.domHandlers || [];
             libSources = data.libs || [];
             siteOff = typeof data.siteOff === "string" ? data.siteOff : null;
-            siteNoExecute = !!data.siteNoExecute;
-            const hot = !!data.hot || (revived && domFired);
-            logUp(`status: ${active ? "active" : "inactive"}, dom=${domHandlers.length}${hot ? " (hot)" : ""}${revived ? " (revived)" : ""}`, "debug");
+            logUp(`status: ${active ? "active" : "inactive"}, dom=${domHandlers.length}${data.hot ? " (hot)" : ""}`, "debug");
             if (active) install();
-            else if (wasActive) deactivate();
+            else if (wasActive) goDormant();
             // nothing here for the hook: the page keeps its own fetch/XHR
             else if (first) unpatch();
-            gate.status(hot);
-            if (siteNoExecute) gate.giveUp();
+            gate.status(!!data.hot);
         }
     });
 
@@ -373,14 +339,7 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
         flushEarlyCalls();
     }
 
-    /** No scripts currently match this page: restore native fetch/XHR without marking the bridge dead. */
-    function deactivate(): void {
-        active = false;
-        routes = [];
-        unpatch();
-    }
-
-    /** Stop intercepting: restore the page's own fetch/XHR, drop state (can revive when a fresh bridge attaches). */
+    /** Stop intercepting: restore the page's own fetch/XHR, drop state. */
     function goDormant(): void {
         dead = true;
         // in-flight relays resolve immediately — no watchdog stalls
@@ -393,7 +352,7 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
         domHandlers = [];
         libSources = [];
         unpatch();
-        logUp("extension reloaded — hook dormant until a new bridge attaches or the next page load");
+        logUp("extension reloaded — hook dormant until the next page load");
     }
 
     /**
@@ -405,27 +364,11 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
      */
     function compileAndScheduleDocument(hot: boolean): void {
         compiled = true;
-        // a repeated status after the handlers fired recompiles but fires nothing: the exposers stay
-        const refire = hot || !domFired;
-        const activeIds = siteOff !== null ? new Set<string>() : new Set(domHandlers.map((d) => d.scriptId));
-        if (refire) {
-            for (const id of new Set([...exposers.keys(), ...lives.keys(), ...navs.keys(), ...ranHash.keys()])) {
-                if (activeIds.has(id)) continue;
-                exposers.get(id)?.close();
-                exposers.delete(id);
-                lives.get(id)?.stop();
-                lives.delete(id);
-                navs.get(id)?.set({ dom: [], url: location.href, fire: () => {}, stop: () => {}, schedule: scheduleDocument });
-                navs.delete(id);
-                ranHash.delete(id);
-            }
-        }
         // user scripts off: none of it is here (calls say why, answerCall)
         if (domHandlers.length === 0 || siteOff !== null) {
             reportSiteReload([]);
             return;
         }
-        reportHaveUnits();
         // module registry over the shipped module sources and data files:
         // the page-side `require` backing ES imports ("./utils" → the script
         // named utils, "./a.json" → the data file)
@@ -442,14 +385,19 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
         const navSets: { scriptId: string; name: string; dom: PageDocumentHandler[]; exposer: Exposer; life: ScriptLife; gen: Generation }[] = [];
         const gens: [ScriptLife, Generation][] = [];
         const commit = () => gens.forEach(([life, gen]) => life.commit(gen));
+        // a repeated status after the handlers fired recompiles but fires nothing: the exposers stay
+        const refire = hot || !domFired;
+        if (refire)
+            for (const [id, ex] of [...exposers])
+                if (!domHandlers.some((d) => d.scriptId === id)) {
+                    ex.close();
+                    exposers.delete(id);
+                    lives.get(id)?.stop();
+                    lives.delete(id);
+                    navs.delete(id);
+                }
         const needReload: string[] = [];
         for (const [order, d] of domHandlers.entries()) {
-            const place = { tweak: d.name, order, layers: d.layers };
-            // unchanged onSite scripts keep their live state, handles and DOM on unrelated saves
-            if (refire && d.codeHash && ranHash.get(d.scriptId) === d.codeHash) {
-                lives.get(d.scriptId)?.setPlace(place);
-                continue;
-            }
             // a unit this script needs didn't arrive on this page: keep its previous generation
             // running and ask for a reload once (instead of crashing into a repeated runtime error)
             if (scriptHasMissingUnits(d)) {
@@ -462,6 +410,7 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
             else if (refire) exposer.reset();
             const ex = refire ? exposer : undefined;
             let life = lives.get(d.scriptId);
+            const place = { tweak: d.name, order, layers: d.layers };
             if (!life) {
                 const { scriptId, name } = d;
                 lives.set(
@@ -490,7 +439,6 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
                 } finally {
                     entry = undefined;
                 }
-                if (refire && d.codeHash) ranHash.set(d.scriptId, d.codeHash);
                 if (gen) {
                     for (const h of domHandlersFor(shim.dom, location.href, ex))
                         if (!followsNav(h.route)) compiledDocument.push({ scriptId: d.scriptId, name: d.name, when: h.when, d: h, exposer, life, gen });

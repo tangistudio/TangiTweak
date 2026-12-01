@@ -128,37 +128,9 @@ import { FrameKeyOffers } from "../shared/frameKeys";
         warn: (_s, msg) => log("warn", msg),
         offers,
     });
-    const CONTEXT_DEAD = /context invalidated/i;
-    function stopAll(): void {
-        if (stopped) return;
-        stopped = true;
-        if (timer) {
-            clearTimeout(timer);
-            timer = null;
-        }
-        try {
-            linkPort?.disconnect();
-        } catch {}
-        current?.close("the script stopped");
-        exposer.close();
-        life.stop();
-        keys.stop();
-        site?.dispose();
-        for (const c of [client, local, pageClient]) c.abort("the script stopped");
-    }
-
     window.addEventListener("message", (e: MessageEvent) => {
         const d = e.data;
         if (e.source !== window || !d) return;
-        // a fresh bridge attached after an extension reload: if our extension context died, tear down cleanly
-        if (d.source === "res-override-bridge" && d.kind === "bridgeHello") {
-            try {
-                if (!chrome.runtime?.id) stopAll();
-            } catch {
-                stopAll();
-            }
-            return;
-        }
         // the bridge, after a save: it reaches this world over its link, so without one (the service worker
         // restarted) it loads again. The page can post this too: that only loads the script's own code again
         if (d.source === "res-override-bridge" && d.kind === "iso.wake") {
@@ -186,13 +158,7 @@ import { FrameKeyOffers } from "../shared/frameKeys";
         if (stopped) return Promise.reject(new Error("stopped"));
         if (link) return link;
         const p = (async () => {
-            let port: chrome.runtime.Port;
-            try {
-                port = chrome.runtime.connect({ name: "tt-user-script" });
-            } catch (e: any) {
-                if (CONTEXT_DEAD.test(e?.message || "")) stopAll();
-                throw e;
-            }
+            const port = chrome.runtime.connect({ name: "tt-user-script" });
             linkPort = port;
             const ep = portEndpoint(port);
             ep.on("rpc.call", (c) => isRpcCall(c) && exposer.answer(c, (r: RpcResult) => ep.push("rpc.result", r, s)));
@@ -204,15 +170,6 @@ import { FrameKeyOffers } from "../shared/frameKeys";
                 if (current === ep) current = null;
                 if (link === p) link = null;
                 client.disconnect("the link to the extension closed");
-                try {
-                    if (!chrome.runtime?.id) {
-                        stopAll();
-                        return;
-                    }
-                } catch {
-                    stopAll();
-                    return;
-                }
                 // reconnect while the first load is pending, while an overlay may call, and while stores are in use
                 if ((eager || hub || keyHold || (codeHash === null && ++tries < 10)) && !stopped && !timer)
                     timer = setTimeout(() => {
@@ -247,7 +204,12 @@ import { FrameKeyOffers } from "../shared/frameKeys";
         } catch (e: any) {
             if (e?.name !== "DisconnectedError" && e?.name !== "TimeoutError") {
                 // disabled, deleted or no longer isolated here
-                stopAll();
+                stopped = true;
+                exposer.close();
+                life.stop();
+                keys.stop();
+                site?.dispose();
+                for (const c of [client, local, pageClient]) c.abort("the script stopped");
                 ep.close("refused");
             }
             throw e;

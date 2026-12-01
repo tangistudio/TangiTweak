@@ -30,7 +30,7 @@ import { checkRulesStrategy, rulesServerRoute } from "./rulesE2e";
 import { checkFoldersAndDataFiles, foldersServerRoute } from "./foldersE2e";
 import { deleteTweak, saveTweak } from "./e2eTweak";
 import { bundlePkg } from "./bundleHelper";
-import { checkPlaces, checkOverlayPreview, checkOverlays, checkEarlyRequests, checkHotReload, checkSiteHotReload, checkPageCodeAfterWorkerStop, checkExtensionReloadBootstrap, checkOverlayShortcuts, checkPageShortcuts, checkCrossOriginShortcuts, checkPageStores, checkIsoStores, checkSiteHandles, checkSiteStores, overlayServerRoute } from "./overlayE2e";
+import { checkPlaces, checkOverlayPreview, checkOverlays, checkEarlyRequests, checkHotReload, checkSiteHotReload, checkPageCodeAfterWorkerStop, checkOverlayShortcuts, checkPageShortcuts, checkCrossOriginShortcuts, checkPageStores, checkIsoStores, checkSiteHandles, checkSiteStores, overlayServerRoute } from "./overlayE2e";
 import { checkPackages, packagesServerRoute } from "./packagesE2e";
 import { readExportZip } from "../src/shared/exportZip";
 
@@ -1516,9 +1516,6 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
     check("Editor loading many interdependent scripts: a genuinely missing import stays flagged", badMissing === 0 && [...settleSeen].some((x) => /bad/.test(x)), `${badMissing} samples without it; seen: ${[...settleSeen].join(" | ")}`);
     await deleteTweak(sSend, "settle");
     await sPage.close();
-
-    // ---- extension reload: already-open tabs bootstrap without reloading the page ----
-    await checkExtensionReloadBootstrap(ctx, extId, ORIGIN, check);
 } catch (e) {
     failed++;
     console.log("FAIL  exception —", e);
