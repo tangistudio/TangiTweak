@@ -186,7 +186,10 @@ async function saveScriptsBatchNow(partials: (Pick<Script, "id" | "code"> & Part
         if (prev && prev.meta.name !== cur.meta.name) {
             for (const fn of renameListeners) await fn(prev.meta.name, cur.meta.name);
         }
-        if (prev && prev.code !== cur.code) void clearScriptErrors(id);
+        if (prev && prev.code !== cur.code) {
+            void clearScriptErrors(id);
+            for (const depId of dependantsOf(cur.meta.name, allPlain)) if (depId !== id) void clearScriptErrors(depId);
+        }
     }
     notify();
     return targetIds.map((id) => byId[id]);

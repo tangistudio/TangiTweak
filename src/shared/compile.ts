@@ -145,6 +145,8 @@ export interface CompiledScript {
      * routes, handlers or exports.
      */
     error: string | null;
+    /** Set when `code` failed to transpile or parse (never set for runtime throws). */
+    syntaxError?: string;
     /** The original source, as given. */
     code: string;
     /**
@@ -327,6 +329,18 @@ function runnableOf(code: string): { js: string; syntax: unknown } {
     return out;
 }
 
+function formatTranspileError(syntax: any): string | null {
+    const at = syntax?.loc?.line;
+    return at ? `SyntaxError: ${String(syntax.message).replace(/\s*\(\d+:\d+\)$/, "")} (line ${at})` : null;
+}
+
+/** The transpiler's syntax error for `code`, if it failed to transpile (cached). */
+export function syntaxErrorOf(code: string): string | null {
+    const s = runnableOf(code).syntax;
+    if (!s) return null;
+    return formatTranspileError(s) ?? `SyntaxError: ${(s as any)?.message ?? String(s)}`;
+}
+
 /**
  * Returns a script's source as JavaScript: transpiled where a transpiler is
  * registered ({@link setTranspiler}), with the formatting preserved;
@@ -355,6 +369,7 @@ export function compileScript(code: string, overrides?: ResApiOverrides): Compil
     const owner = createOwner(overrides?.paramValues);
     const store = createCollector();
     let syntax: any = null;
+    let parsed = false;
     try {
         const r = runnableOf(code);
         syntax = r.syntax;
@@ -362,6 +377,7 @@ export function compileScript(code: string, overrides?: ResApiOverrides): Compil
         const moduleObj = { exports: {} as any };
         // eslint-disable-next-line no-new-func
         const fn = scriptFunction(js, overrides?.name ?? "");
+        parsed = true;
         const shim = makeShim(owner, overrides, overrides?.name ?? "");
         const requireShim = overrides?.importModule
             ? overrides.importModule
@@ -381,9 +397,10 @@ export function compileScript(code: string, overrides?: ResApiOverrides): Compil
         finishMeta(meta);
         // The raw TS that the failed transpile left is rejected wherever its
         // first type is, without a position: the transpiler's error has the real one.
-        const at = e?.name === "SyntaxError" && syntax?.loc?.line;
-        const error = at ? `SyntaxError: ${String(syntax.message).replace(/\s*\(\d+:\d+\)$/, "")} (line ${at})` : e && e.stack ? e.stack : String(e);
-        return { meta, handlers: emptyHandlers(), error, code, paramDefs: owner.defs };
+        const transpileErr = e?.name === "SyntaxError" ? formatTranspileError(syntax) : null;
+        const error = transpileErr ?? (e && e.stack ? e.stack : String(e));
+        const syntaxError = !parsed ? (transpileErr ?? (e?.message ? `SyntaxError: ${e.message}` : String(e))) : undefined;
+        return { meta, handlers: emptyHandlers(), error, ...(syntaxError ? { syntaxError } : {}), code, paramDefs: owner.defs };
     }
 }
 
@@ -782,11 +799,10 @@ export function makeModuleResolver(
         } catch (e) {
             loading.splice(loading.indexOf(own), 1);
             compiling.delete(key);
-            if (isFatalImportError(e)) {
+            if (isFatalImportError(e) || !opts?.stubUnresolved) {
                 cache.delete(key);
                 throw e;
             }
-            if (!opts?.stubUnresolved) throw e;
             // Meta-only: a broken library is inert, not the importer's compile error.
             const stub = makeStubModule();
             cache.set(key, stub);

@@ -358,6 +358,25 @@ try {
                 });
                 return true;
             },
+            async withoutExecute(fn) {
+                const w = ctx.serviceWorkers().find((x: any) => x.url().includes(extId));
+                if (!w) return false;
+                await w.evaluate(() => {
+                    const us: any = (chrome as any).userScripts;
+                    (globalThis as any).__savedUsExecute = us.execute;
+                    us.execute = undefined;
+                });
+                try {
+                    await fn();
+                } finally {
+                    await w.evaluate(() => {
+                        const us: any = (chrome as any).userScripts;
+                        if ((globalThis as any).__savedUsExecute) us.execute = (globalThis as any).__savedUsExecute;
+                        delete (globalThis as any).__savedUsExecute;
+                    });
+                }
+                return true;
+            },
         });
         await checkPageStores(ctx, mgr, ORIGIN, check, { label: " (MV3)" });
         await checkIsoStores(ctx, mgr, ORIGIN, check, { label: " (MV3)" });

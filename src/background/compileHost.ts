@@ -40,6 +40,7 @@ export interface Analyzed {
     meta: ResMeta;
     paramDefs: ParamTree;
     error: string | null;
+    syntaxError?: string;
     deps: string[];
 }
 

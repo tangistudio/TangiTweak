@@ -411,6 +411,8 @@ export interface ShippedLib {
     alias?: string;
     /** MV3 onSite: the key of a library's or package module's user-script unit (`siteCode.ts`). */
     fk?: string;
+    /** Parse/transpile error when this library's source is not valid JavaScript (keeps its user-script unit parseable). */
+    syntaxError?: string;
 }
 
 /**

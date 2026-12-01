@@ -85,7 +85,7 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
     }
     /** the bridge reported the extension context dead (extension reload) */
     let dead = false;
-    let domHandlers: { scriptId: string; name: string; src: string; params?: Record<string, any>; v?: string; fk?: string; layers?: ScriptLayers }[] = [];
+    let domHandlers: { scriptId: string; name: string; src: string; params?: Record<string, any>; v?: string; fk?: string; depFks?: string[]; layers?: ScriptLayers }[] = [];
     let libSources: ShippedLib[] = [];
     /** why onSite code doesn't run (user scripts are off), if it doesn't */
     let siteOff: string | null = null;
@@ -106,6 +106,23 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
         for (const d of domHandlers) if (d.fk && !units.get(d.fk)) out.push(names ? d.name : d.fk);
         for (const l of libSources) if (l.fk && !units.get(l.fk)) out.push(names ? l.name : l.fk);
         return out;
+    }
+    /** whether this script's own unit or any of its dependencies' units haven't arrived yet */
+    function scriptHasMissingUnits(d: (typeof domHandlers)[number]): boolean {
+        if (d.fk && !units.get(d.fk)) return true;
+        if (d.depFks) return d.depFks.some((fk) => !units.get(fk));
+        return libSources.some((l) => l.fk && !units.get(l.fk));
+    }
+    /** last `siteReload` script-id signature posted to the bridge (dedupes reload notices) */
+    let reportedReload = "";
+    function reportSiteReload(scriptIds: string[]): void {
+        const sorted = [...new Set(scriptIds)].sort();
+        const sig = sorted.join("\0");
+        if (sig === reportedReload) return;
+        reportedReload = sig;
+        try {
+            window.postMessage({ source: HOOK_SOURCE, kind: "siteReload", scriptIds: sorted }, "/");
+        } catch {}
     }
     /** compiles the onSite code once its units are here */
     const gate = unitsGate({
@@ -290,6 +307,14 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
             watches.get(data.reqId)?.alive();
             return;
         }
+        if (data.kind === "units!" && data.reason === "reload") {
+            gate.giveUp();
+            return;
+        }
+        if (data.kind === "visible") {
+            gate.retry();
+            return;
+        }
         if (data.kind === "status") {
             const wasActive = active;
             const first = !known;
@@ -310,7 +335,6 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
     });
 
     function compileNow(hot: boolean): void {
-        for (const d of domHandlers) if (d.v) versions.add(d.scriptId + "\0" + d.v);
         compileAndScheduleDocument(hot);
         flushEarlyCalls();
     }
@@ -341,7 +365,10 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
     function compileAndScheduleDocument(hot: boolean): void {
         compiled = true;
         // user scripts off: none of it is here (calls say why, answerCall)
-        if (domHandlers.length === 0 || siteOff !== null) return;
+        if (domHandlers.length === 0 || siteOff !== null) {
+            reportSiteReload([]);
+            return;
+        }
         // module registry over the shipped module sources and data files:
         // the page-side `require` backing ES imports ("./utils" → the script
         // named utils, "./a.json" → the data file)
@@ -369,7 +396,15 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
                     lives.delete(id);
                     navs.delete(id);
                 }
+        const needReload: string[] = [];
         for (const [order, d] of domHandlers.entries()) {
+            // a unit this script needs didn't arrive on this page: keep its previous generation
+            // running and ask for a reload once (instead of crashing into a repeated runtime error)
+            if (scriptHasMissingUnits(d)) {
+                needReload.push(d.scriptId);
+                continue;
+            }
+            if (d.v) versions.add(d.scriptId + "\0" + d.v);
             let exposer = exposers.get(d.scriptId);
             if (!exposer) exposers.set(d.scriptId, (exposer = new Exposer()));
             else if (refire) exposer.reset();
@@ -420,6 +455,7 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
             }
             ex?.done();
         }
+        reportSiteReload(needReload);
         if (compiledDocument.length === 0 && !navSets.some((n) => n.dom.some((h) => followsNav(h.route)))) {
             for (const n of navSets) navsOf(n.scriptId).set({ dom: [], url: location.href, fire: () => {}, stop: () => {}, schedule: scheduleDocument });
             return commit();

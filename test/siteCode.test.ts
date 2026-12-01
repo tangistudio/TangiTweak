@@ -172,4 +172,56 @@ describe("onSite units an open page lacks", () => {
         expect(bundleSiteUnits(bundle, keys)).toEqual([scriptUnit("two/index", "2"), scriptUnit("one/lib", "L"), packageUnit("https://unpkg.com/p@1/index.js", "P")]);
         expect(bundleSiteUnits(bundle, new Set())).toEqual([]);
     });
+
+    it("a script unit with a syntax error still registers under its siteKey and throws SyntaxError when run", () => {
+        const broken = "export function f( {";
+        const u = scriptUnit("bonsai/shared/ui/top-layer", broken, "SyntaxError: Unexpected token (line 1)");
+        const g: any = {};
+        run(u, g);
+        const [[key, fn]] = g[Symbol.for(SITE_QUEUE)];
+        expect(key).toBe(siteKey("bonsai/shared/ui/top-layer", broken));
+        expect(() => fn.call(undefined, console, null, { exports: {} }, {})).toThrow(SyntaxError);
+        expect(() => fn.call(undefined, console, null, { exports: {} }, {})).toThrow(/Unexpected token \(line 1\)/);
+        // bundleSiteUnits forwards syntaxError so on-demand delivery registers the throwing unit too
+        const [delivered] = bundleSiteUnits(
+            { domHandlers: [], libs: [{ name: "bonsai/shared/ui/top-layer", src: broken, fk: key, syntaxError: "SyntaxError: Unexpected token (line 1)" }] },
+            new Set([key])
+        );
+        expect(delivered).toBe(u);
+    });
+
+    it("giveUp ends the wait at once; retry asks again after a wait timed out", () => {
+        vi.useFakeTimers();
+        const want = new Set(["a", "b"]);
+        const have = new Set(["a"]);
+        const seen: string[] = [];
+        const gate = unitsGate({
+            missing: () => [...want].filter((k) => !have.has(k)),
+            ask: (keys) => seen.push(`ask ${keys.join()}`),
+            compile: (hot) => seen.push(`compile${hot ? " hot" : ""} ${[...want].filter((k) => have.has(k)).join()}`),
+            timedOut: () => seen.push("timed out"),
+            waitMs: 5000,
+            retryMs: 1500,
+        });
+        gate.status(true);
+        expect(seen).toEqual(["ask b"]);
+        // background says reload is unavoidable (e.g. no userScripts.execute): stops waiting without a 5 s timeout
+        gate.giveUp();
+        expect(seen).toEqual(["ask b", "compile hot a"]);
+        vi.advanceTimersByTime(10000);
+        // retry is a no-op after giveUp (execute is permanently unavailable)
+        gate.retry();
+        expect(seen).toHaveLength(2);
+        // after an actual timeout (e.g. throttled background tab), retry asks again when the tab becomes visible
+        gate.status(true);
+        vi.advanceTimersByTime(5000);
+        expect(seen[seen.length - 2]).toBe("timed out");
+        expect(seen[seen.length - 1]).toBe("compile hot a");
+        const beforeRetry = seen.length;
+        gate.retry();
+        expect(seen.slice(beforeRetry)).toEqual(["ask b"]);
+        have.add("b");
+        gate.unit();
+        expect(seen.slice(beforeRetry)).toEqual(["ask b", "compile hot a,b"]);
+    });
 });

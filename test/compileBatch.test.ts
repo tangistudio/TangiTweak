@@ -77,4 +77,16 @@ describe("transpile cache", () => {
         expect(e1).toMatch(/SyntaxError: .*\(line 2\)/);
         expect(e2).toBe(e1);
     });
+
+    it("compileScript records syntaxError for transpiler and V8 static-semantics parse errors, not runtime throws", () => {
+        const transpileBroken = compileScript(`export function f( {`);
+        expect(transpileBroken.syntaxError).toMatch(/SyntaxError:/);
+
+        const v8Broken = compileScript(`const dup = 1;\nconst dup = 2;\n`);
+        expect(v8Broken.syntaxError).toMatch(/SyntaxError:|already been declared/);
+
+        const runtimeThrow = compileScript(`throw new Error("boom");`);
+        expect(runtimeThrow.error).toMatch(/boom/);
+        expect(runtimeThrow.syntaxError).toBeUndefined();
+    });
 });

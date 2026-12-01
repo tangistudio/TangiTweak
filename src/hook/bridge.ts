@@ -141,15 +141,24 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
         }
     }
 
-    function askBundle(): Promise<any> {
-        return new Promise((resolve) => safeSend({ type: "getHookBundle", url: location.href }, resolve));
+    /** monotonic sequence for getHookBundle calls: older responses never overwrite a newer bundle */
+    let bundleSeq = 0;
+    let appliedSeq = 0;
+    /** the rev and URL of the last status posted to the hook (used by `units?` so SPA pushState never drifts the lookup) */
+    let statusRev: string | undefined;
+    let statusUrl: string | undefined;
+
+    function askBundle(): Promise<{ resp: any; url: string; seq: number }> {
+        const seq = ++bundleSeq;
+        const url = location.href;
+        return new Promise((resolve) => safeSend({ type: "getHookBundle", url }, (resp) => resolve({ resp, url, seq })));
     }
     /**
      * asked for as the bridge starts — the hook's first `status?` is answered
      * from it, so the hook (which holds the page's requests until then)
      * waits as little as possible
      */
-    let earlyBundle: Promise<any> | null = null;
+    let earlyBundle: Promise<{ resp: any; url: string; seq: number }> | null = null;
     /** the hook's calls still waiting on the extension (by the hook's reqId) */
     const hookCalls = new Set<number>();
 
@@ -162,9 +171,11 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
         if (data.kind === "status?") {
             const bundle = earlyBundle ?? askBundle();
             earlyBundle = null;
-            void bundle.then((resp) => guard(() => {
+            void bundle.then(({ resp, url, seq }) => guard(() => {
+                if (!resp || seq < appliedSeq) return;
+                appliedSeq = seq;
                 noteBundle(resp, false);
-                postStatus(resp, false);
+                postStatus(resp, false, url);
             }));
             return;
         }
@@ -183,7 +194,26 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
             // a few asks per status, and the background only runs this frame's own bundle
             if (unitAsks < 1 || !Array.isArray(data.keys)) return;
             unitAsks--;
-            safeSend({ type: "siteUnits", url: location.href, keys: data.keys.filter((k: unknown) => typeof k === "string" && k.length < 1000).slice(0, 2000) });
+            const reqSeq = bundleSeq;
+            const reqUrl = statusUrl || location.href;
+            safeSend(
+                { type: "siteUnits", url: reqUrl, rev: statusRev, keys: data.keys.filter((k: unknown) => typeof k === "string" && k.length < 1000).slice(0, 2000) },
+                (resp: any) => {
+                    if (resp?.status === "refresh" && resp.bundle && reqSeq === bundleSeq && resp.bundle.rev !== statusRev) {
+                        appliedSeq = ++bundleSeq;
+                        noteBundle(resp.bundle, true);
+                        postStatus(resp.bundle, true, reqUrl);
+                    } else if (resp?.status === "reload" && reqSeq === bundleSeq) {
+                        window.postMessage({ source: MAIN_SOURCE, kind: "units!", reason: "reload" }, "/");
+                    }
+                }
+            );
+            return;
+        }
+        if (data.kind === "siteReload") {
+            if (!Array.isArray(data.scriptIds)) return;
+            const scriptIds = data.scriptIds.filter((id: unknown): id is string => typeof id === "string" && pageScriptIds.has(id));
+            safeSend({ type: "siteReload", scriptIds });
             return;
         }
         if (data.kind === "call" && (data.op === "storageGet" || data.op === "storageSet")) {
@@ -278,8 +308,10 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
     /** the last bundle's code and routes (`rev`): a page back from the back/forward cache compares it */
     let bundleRev: string | undefined;
 
-    function postStatus(resp: any, hot: boolean): void {
+    function postStatus(resp: any, hot: boolean, url: string = location.href): void {
         const active = !!(resp && (resp.count > 0 || (resp.domHandlers || []).length));
+        statusRev = resp?.rev;
+        statusUrl = url;
         unitAsks = Math.min(unitAsks + 4, 8);
         // main-world handlers and libraries only: isolated code never reaches the page
         window.postMessage(
@@ -545,9 +577,13 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
 
     /** scripts changed: refresh hook status (onSite refires in the MAIN world, onPage in its user-script world) */
     function onBundleUpdate(): void {
-        safeSend({ type: "getHookBundle", url: location.href }, (resp: any) => {
+        const seq = ++bundleSeq;
+        const url = location.href;
+        safeSend({ type: "getHookBundle", url }, (resp: any) => {
+            if (!resp || seq < appliedSeq) return;
+            appliedSeq = seq;
             noteBundle(resp, true);
-            postStatus(resp, true);
+            postStatus(resp, true, url);
             wakeIso();
         });
     }
@@ -562,12 +598,24 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
         } catch {}
         l2?.close("the page was in the back/forward cache");
         const had = bundleRev;
-        safeSend({ type: "getHookBundle", url: location.href }, (resp: any) => {
-            if (!resp) return;
+        const seq = ++bundleSeq;
+        const url = location.href;
+        safeSend({ type: "getHookBundle", url }, (resp: any) => {
+            if (!resp || seq < appliedSeq) return;
+            appliedSeq = seq;
             const changed = resp.rev !== had;
             noteBundle(resp, changed);
-            if (changed) postStatus(resp, true);
+            if (changed) postStatus(resp, true, url);
         });
+    });
+
+    // background tabs throttle timers/execute: when the tab returns to focus, let the hook retry any still-missing units
+    document.addEventListener("visibilitychange", () => {
+        if (document.hidden || dead) return;
+        if (unitAsks < 4) unitAsks = 4;
+        try {
+            window.postMessage({ source: MAIN_SOURCE, kind: "visible" }, "/");
+        } catch {}
     });
 
     // ---- the overlay host (top frame) ----
@@ -1362,18 +1410,26 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
         injectHook();
         // a hook that started before this world listened asked for its status into the void
         // (Firefox, the first page after the extension starts): it gets the first one anyway
-        void early.then((resp) =>
+        void early.then(({ resp, url, seq }) =>
             guard(() => {
                 // the hook asked: answered there
                 if (earlyBundle !== early || dead) return;
                 earlyBundle = null;
+                if (!resp || seq < appliedSeq) return;
+                appliedSeq = seq;
                 noteBundle(resp, false);
-                postStatus(resp, false);
+                postStatus(resp, false, url);
             })
         );
         // isolated handlers must not depend on the page hook asking for its status
         setTimeout(() => {
-            if (!dead) safeSend({ type: "getHookBundle", url: location.href }, (resp: any) => noteBundle(resp, false));
+            if (dead || bundleRev !== undefined) return;
+            const seq = ++bundleSeq;
+            safeSend({ type: "getHookBundle", url: location.href }, (resp: any) => {
+                if (!resp || seq < appliedSeq) return;
+                appliedSeq = seq;
+                noteBundle(resp, false);
+            });
         }, 1500);
     }
 

@@ -1464,7 +1464,13 @@ tweak.onPage({ url: "${origin}/ov-site-hot*", when: "document_end" }, () => {
  * onPage code too). `failNextRun` makes the next
  * `userScripts.execute` fail; false when it couldn't.
  */
-export async function checkSiteHotReload(ctx: any, mgr: any, origin: string, check: Check, opts: { label?: string; failNextRun?: () => Promise<boolean> }): Promise<void> {
+export async function checkSiteHotReload(
+    ctx: any,
+    mgr: any,
+    origin: string,
+    check: Check,
+    opts: { label?: string; failNextRun?: () => Promise<boolean>; withoutExecute?: (fn: () => Promise<void>) => Promise<boolean> }
+): Promise<void> {
     const t = (s: string) => `onSite hot apply${opts.label ?? ""}: ${s}`;
     const send = (msg: any): Promise<any> => mgr.evaluate((m: any) => new Promise((r) => chrome.runtime.sendMessage(m, (x: any) => r(x ?? null))), msg);
     let n = 1;
@@ -1540,6 +1546,103 @@ export async function checkSiteHotReload(ctx: any, mgr: any, origin: string, che
     check(t("…and later saves still reach it"), both(b3, v), JSON.stringify(b3));
     await page.close();
     await deleteTweak(send, "sitehot");
+
+    // ---- multi-file onSite hot reload: imported module edits, syntax errors, rapid saves, SPA URL drift and unavailable execute ----
+    const mfLeaf = (val: string) => `export const leafV = ${JSON.stringify(val)};`;
+    const mfMid = `import { leafV } from "./leaf";\nexport const getV = () => leafV;`;
+    const mfEntry = `import { tweak } from "tangitweak";\nimport { getV } from "./mid";\nif (typeof document !== "undefined") document.documentElement.dataset.mfTop = getV();\ntweak.onSite({ url: "${origin}/ov-site-hot", when: "document_end" }, () => { document.documentElement.dataset.mfV = getV(); });`;
+    await saveTweak(send, "s_mf_leaf", "mfhot", mfLeaf("v1"), { file: "leaf" });
+    await saveTweak(send, "s_mf_mid", "mfhot", mfMid, { file: "mid" });
+    await saveTweak(send, "s_mf_entry", "mfhot", mfEntry);
+    await mgr.waitForTimeout(800);
+    const mfShows = (p: any, val: string, ms = 8000, key: "mfV" | "mfTop" = "mfV") =>
+        waitFor(
+            (): Promise<string> => p.evaluate((k: string) => document.documentElement.dataset[k] || "", key).catch(() => ""),
+            (cur) => cur === val,
+            ms
+        );
+    const entryMeta = async () => ((await send({ type: "listScripts" })) as any[])?.find((s) => s.id === "s_mf_entry");
+
+    const mfPage = await ctx.newPage();
+    await mfPage.goto(`${origin}/ov-site-hot`, { waitUntil: "load", timeout: 15000 });
+    check(t("multi-file onSite runs its imported module"), (await mfShows(mfPage, "v1")) === "v1");
+
+    // syntax-broken imported module surfaces the real SyntaxError promptly (never "isn't on this page: reload the page to run it")
+    const tSyn = Date.now();
+    await saveTweak(send, "s_mf_leaf", "mfhot", "const dup = 1; const dup = 2; export const leafV = 'bad';", { file: "leaf" });
+    const synEntry = await waitFor(entryMeta, (s) => !!s?.runtimeError?.message, 5000);
+    const synMs = Date.now() - tSyn;
+    const synMsg: string = synEntry?.runtimeError?.message || "";
+    check(
+        t("syntax error in an imported onSite module reports SyntaxError promptly instead of missing-unit reload error"),
+        /SyntaxError/i.test(synMsg) && !/isn't on this page/.test(synMsg) && synMs < 4000,
+        JSON.stringify({ synMsg, synMs })
+    );
+
+    // fixing the imported module hot-applies and clears the dependant's runtime error
+    await saveTweak(send, "s_mf_leaf", "mfhot", mfLeaf("v2"), { file: "leaf" });
+    const fixedV = await mfShows(mfPage, "v2");
+    const afterFix = await entryMeta();
+    check(t("fixing the imported module hot-applies and clears the entry's runtime error"), fixedV === "v2" && !afterFix?.runtimeError, JSON.stringify({ fixedV, runtimeError: afterFix?.runtimeError }));
+
+    // burst of consecutive saves on the imported module settles on the latest version with no runtime error
+    await Promise.all([
+        saveTweak(send, "s_mf_leaf", "mfhot", mfLeaf("v3"), { file: "leaf" }),
+        saveTweak(send, "s_mf_leaf", "mfhot", mfLeaf("v4"), { file: "leaf" }),
+        saveTweak(send, "s_mf_leaf", "mfhot", mfLeaf("v5"), { file: "leaf" }),
+    ]);
+    const burstV = await mfShows(mfPage, "v5");
+    const afterBurst = await entryMeta();
+    check(t("rapid consecutive saves of an imported module settle on the latest version without runtime errors"), burstV === "v5" && !afterBurst?.runtimeError, JSON.stringify({ burstV, runtimeError: afterBurst?.runtimeError }));
+
+    // SPA history.pushState before a retry still delivers the missing imported unit using the status's URL
+    if (opts.failNextRun) {
+        await opts.failNextRun();
+        await saveTweak(send, "s_mf_leaf", "mfhot", mfLeaf("v6"), { file: "leaf" });
+        // let the new status (at /ov-site-hot) land and fail its first delivery before the SPA changes the URL
+        await mfPage.waitForTimeout(300);
+        await mfPage.evaluate(() => history.pushState({}, "", "/ov-site-hot-spa"));
+        const spaTop = await mfShows(mfPage, "v6", 6000, "mfTop");
+        const afterSpa = await entryMeta();
+        check(
+            t("SPA URL change before a unit retry still delivers the imported module"),
+            spaTop === "v6" && !afterSpa?.runtimeError && !(afterSpa?.routeWarnings?.length),
+            JSON.stringify({ spaTop, runtimeError: afterSpa?.runtimeError, routeWarnings: afterSpa?.routeWarnings })
+        );
+        await mfPage.goto(`${origin}/ov-site-hot`, { waitUntil: "load", timeout: 15000 });
+        await mfShows(mfPage, "v6");
+    }
+
+    // when userScripts.execute is unavailable, report one reload warning cleanly (no 5 s wait, no runtimeError) and clear it on reload
+    if (opts.withoutExecute) {
+        let warnMs = 0;
+        let warnEntry: any = null;
+        const ran = await opts.withoutExecute(async () => {
+            const tWarn = Date.now();
+            await saveTweak(send, "s_mf_leaf", "mfhot", mfLeaf("v7"), { file: "leaf" });
+            warnEntry = await waitFor(entryMeta, (s) => Array.isArray(s?.routeWarnings) && s.routeWarnings.some((w: string) => /reload the page/i.test(w)), 4000);
+            warnMs = Date.now() - tWarn;
+        });
+        if (ran) {
+            const keptV = await mfPage.evaluate(() => document.documentElement.dataset.mfV || "");
+            check(
+                t("unavailable execute reports a reload warning cleanly without a runtime error"),
+                Array.isArray(warnEntry?.routeWarnings) && warnEntry.routeWarnings.some((w: string) => /reload the page/i.test(w)) && !warnEntry?.runtimeError && keptV === "v6" && warnMs < 4000,
+                JSON.stringify({ routeWarnings: warnEntry?.routeWarnings, runtimeError: warnEntry?.runtimeError, keptV, warnMs })
+            );
+            await mfPage.reload({ waitUntil: "load", timeout: 15000 });
+            const reloadedV = await mfShows(mfPage, "v7");
+            const cleared = await waitFor(entryMeta, (s) => !s?.routeWarnings?.some((w: string) => /reload the page/i.test(w)), 5000);
+            check(
+                t("reloading the page runs the updated code and clears the reload warning"),
+                reloadedV === "v7" && !cleared?.routeWarnings?.some((w: string) => /reload the page/i.test(w)),
+                JSON.stringify({ reloadedV, routeWarnings: cleared?.routeWarnings })
+            );
+        }
+    }
+
+    await mfPage.close();
+    await deleteTweak(send, "mfhot");
 }
 
 /**

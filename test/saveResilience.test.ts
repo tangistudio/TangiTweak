@@ -26,10 +26,12 @@ const store: Record<string, any> = {};
 const compileResult: any = { meta: { active: true, name: "x", match: ["*://*/*"], routes: [{ kind: "onRequest", index: 0, url: ["*://*/*"], exclude: [] }] }, paramDefs: { p: { type: "number", default: 1 } }, error: null };
 vi.mock("../src/background/compileHost", () => ({
     compileForStorage: () => Promise.resolve(structuredClone(compileResult)),
+    compileManyForStorage: (items: any[]) => Promise.resolve(new Map(items.map((x) => [x.id, structuredClone(compileResult)]))),
     SANDBOX_COMPILE_FAILED: "sandbox compile failed",
 }));
 
-import { saveScript, newId } from "../src/background/engine/scriptStore";
+import { saveScript, saveScriptsBatch, newId } from "../src/background/engine/scriptStore";
+import { recordScriptError, getScriptProblems, clearScriptErrors } from "../src/background/engine/logs";
 import { defaultMeta } from "../src/shared/metaParser";
 
 describe("saveScript sandbox-failure resilience", () => {
@@ -66,5 +68,20 @@ describe("saveScript sandbox-failure resilience", () => {
         expect(s.meta.active).toBe(false);
         expect(s.meta.name).toBe("Fresh"); // name still applies
         void s;
+    });
+
+    it("saveScriptsBatch clears runtime errors on dependants when an imported module changes", async () => {
+        await clearScriptErrors();
+        const lib = await saveScript({ id: newId(), name: "bonsai/shared/ui/top-layer", code: "export const v = 1;" });
+        const mid = await saveScript({ id: newId(), name: "bonsai/features/cs", code: `import { v } from "../shared/ui/top-layer"; export const x = v;` });
+        const entry = await saveScript({ id: newId(), name: "bonsai/index", code: `import { x } from "./features/cs"; console.log(x);` });
+        recordScriptError(entry.id, "[bonsai/index] boom");
+        await new Promise((r) => setTimeout(r, 350));
+        expect((await getScriptProblems()).get(entry.id)).toBe("error");
+
+        await saveScriptsBatch([{ id: lib.id, code: "export const v = 2;" }]);
+        await new Promise((r) => setTimeout(r, 50));
+        expect((await getScriptProblems()).has(entry.id)).toBe(false);
+        void mid;
     });
 });

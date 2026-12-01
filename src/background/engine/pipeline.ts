@@ -25,7 +25,7 @@ import { loadPackages, packagesSnapshot, requestPackages } from "./packageImport
 import { isUrlSpec, packageClosure, type PackageModules } from "../../shared/packageImports";
 import { packageUnit, scriptUnit, siteKey } from "../../shared/siteCode";
 import { dlog, dlogLevel } from "../../shared/debugLog";
-import { isThenable, rulesProblems, siteProblems, toastEveryProblems, toRunnableJs } from "../../shared/compile";
+import { isThenable, rulesProblems, siteProblems, syntaxErrorOf, toastEveryProblems, toRunnableJs } from "../../shared/compile";
 import "../../shared/transpile";
 import { log, noteRan, getScriptErrors, getScriptTypeErrors, getScriptRuleErrors, getScriptRouteWarnings, setScriptRouteWarnings, bodyObservedSince, bodySkipSince, noteBodySkip } from "./logs";
 import { bypassed } from "./bypass";
@@ -148,7 +148,8 @@ function shippedLibs(pageScripts: Script[], analyzed: Map<string, Analyzed>, dat
             if (!lib || libs.has(lib.meta.name)) continue;
             const defs = analyzed.get(lib.id)?.paramDefs || {};
             const src = toRunnableJs(lib.code);
-            libs.set(lib.meta.name, { id: lib.id, name: lib.meta.name, src, params: resolveParamValues(defs, paramValues[lib.id]) });
+            const syntaxError = analyzed.get(lib.id)?.syntaxError ?? syntaxErrorOf(lib.code) ?? undefined;
+            libs.set(lib.meta.name, { id: lib.id, name: lib.meta.name, src, ...(syntaxError ? { syntaxError } : {}), params: resolveParamValues(defs, paramValues[lib.id]) });
         }
         return [...libs.values()];
     };
@@ -168,9 +169,9 @@ export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, 
         const a = analyzed.get(s.id);
         if (!s.enabled || !a || a.error || !a.meta.active) continue;
         if (!a.meta.routes.some((r) => r.kind === "onDocument" && pageWorld(r) !== "isolated")) continue;
-        const units = [scriptUnit(s.meta.name, toRunnableJs(s.code))];
+        const units = [scriptUnit(s.meta.name, toRunnableJs(s.code), a.syntaxError)];
         for (const l of libsOf(new Set(a.deps))) {
-            if (l.src !== undefined) units.push(scriptUnit(l.name, l.src));
+            if (l.src !== undefined) units.push(scriptUnit(l.name, l.src, l.syntaxError));
             else if (l.pkg) units.push(packageUnit(l.name, l.pkg.js));
         }
         out.push({ id: s.id, units });
@@ -182,12 +183,12 @@ export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, 
  * the units (shared/siteCode.ts) of a page bundle's onSite code that
  * have one of `keys`: what a hook lacking them asked for.
  */
-export function bundleSiteUnits(bundle: { domHandlers: { name: string; src: string; fk?: string }[]; libs: ShippedLib[] }, keys: Set<string>): string[] {
+export function bundleSiteUnits(bundle: { domHandlers: { name: string; src: string; fk?: string; syntaxError?: string }[]; libs: ShippedLib[] }, keys: Set<string>): string[] {
     const units: string[] = [];
-    for (const h of bundle.domHandlers) if (h.fk && keys.has(h.fk)) units.push(scriptUnit(h.name, h.src));
+    for (const h of bundle.domHandlers) if (h.fk && keys.has(h.fk)) units.push(scriptUnit(h.name, h.src, h.syntaxError));
     for (const l of bundle.libs) {
         if (!l.fk || !keys.has(l.fk)) continue;
-        if (l.src !== undefined) units.push(scriptUnit(l.name, l.src));
+        if (l.src !== undefined) units.push(scriptUnit(l.name, l.src, l.syntaxError));
         else if (l.pkg) units.push(packageUnit(l.name, l.pkg.js));
     }
     return units;
@@ -346,15 +347,64 @@ export function createPipeline(
     let routeNow = new Map<string, string[]>();
     /** helper-down warnings, once their grace period has passed: scriptId → one per handler */
     let helperNow = new Map<string, string[]>();
+    /** open frames whose onSite update needs a page reload to run: scriptId → set of "tabId:frameId" */
+    const siteReload = new Map<string, Set<string>>();
+    /** each active onSite script's display name and first onSite route label */
+    let siteRouteInfo = new Map<string, { name: string; label: string }>();
     function publishRouteWarnings(): void {
         const all = new Map<string, string[]>();
         for (const [id, w] of routeNow) all.set(id, [...w]);
         for (const [id, w] of helperNow) all.set(id, [...(all.get(id) || []), ...w]);
+        for (const [id, frames] of siteReload) {
+            if (!frames.size) continue;
+            const label = siteRouteInfo.get(id)?.label ?? "onSite";
+            all.set(id, [...(all.get(id) || []), `${label}: reload the page to run the updated code`]);
+        }
         void setScriptRouteWarnings(all);
+    }
+    function clearSiteReloadTab(tabId: number): void {
+        const prefix = `${tabId}:`;
+        let changed = false;
+        for (const [id, frames] of siteReload) {
+            for (const f of frames) {
+                if (f.startsWith(prefix)) {
+                    frames.delete(f);
+                    changed = true;
+                }
+            }
+            if (!frames.size) siteReload.delete(id);
+        }
+        if (changed) publishRouteWarnings();
+    }
+    function setFrameSiteReload(tabId: number, frameId: number, scriptIds: string[]): void {
+        const frame = `${tabId}:${frameId}`;
+        const want = new Set(scriptIds);
+        let changed = false;
+        for (const [id, frames] of siteReload) {
+            if (!want.has(id) && frames.delete(frame)) {
+                if (!frames.size) siteReload.delete(id);
+                changed = true;
+            }
+        }
+        for (const id of want) {
+            let frames = siteReload.get(id);
+            const first = !frames || frames.size === 0;
+            if (!frames) siteReload.set(id, (frames = new Set()));
+            if (!frames.has(frame)) {
+                frames.add(frame);
+                changed = true;
+                if (first) {
+                    const name = siteRouteInfo.get(id)?.name ?? toastScripts.get(id)?.meta.name ?? id;
+                    log(tabId, `[${name}] onSite update needs a page reload to run the new code`, "warn", id);
+                }
+            }
+        }
+        if (changed) publishRouteWarnings();
     }
     function warnRoutes(scripts: Script[], userScripts: UserScriptsStatus = "ok"): void {
         const problems: { id: string; msg: string }[] = [];
         const helperDown: { id: string; name: string; labels: string[] }[] = [];
+        const nextSiteInfo = new Map<string, { name: string; label: string }>();
         for (const s of scripts) {
             if (!s.enabled) continue;
             if (!s.meta.active) continue;
@@ -369,6 +419,7 @@ export function createPipeline(
                 problems.push({ id: s.id, msg: line + debuggerPanesProblem(userScripts, chrome.runtime.id) });
             }
             for (const r of s.meta.routes || []) {
+                if (r.kind === "onDocument" && pageWorld(r) !== "isolated" && !nextSiteInfo.has(s.id)) nextSiteInfo.set(s.id, { name: s.meta.name, label: routeLabel(r) });
                 // onPage, onSite and debuggerSafe onOverlay code need chrome.userScripts (an error, see problems.ts)
                 if (userScripts !== "ok" && (r.kind === "onDocument" || isDebuggerSafeOverlay(r))) problems.push({ id: s.id, msg: userScriptsProblem(routeLabel(r), userScripts, chrome.runtime.id) });
                 // the "Debugger-friendly overlays" setting can't move it into the page: it stays in its iframe (a warning, it still runs)
@@ -388,6 +439,8 @@ export function createPipeline(
         if (helperTimer) clearTimeout(helperTimer);
         const stillDown = new Set(helperDown.map((h) => h.id));
         helperNow = new Map([...helperNow].filter(([id]) => stillDown.has(id)));
+        siteRouteInfo = nextSiteInfo;
+        for (const id of [...siteReload.keys()]) if (!siteRouteInfo.has(id)) siteReload.delete(id);
         publishRouteWarnings();
         if (!helperDown.length) return;
         // the helper may only now be (re)starting: give every reload a grace
@@ -448,6 +501,7 @@ export function createPipeline(
         );
     }
     chrome.tabs.onUpdated.addListener((tabId, info) => {
+        if (info.status === "loading") clearSiteReloadTab(tabId);
         if (info.url) {
             tabUrls.set(tabId, info.url);
             void cdp.syncTab(tabId, info.url);
@@ -455,6 +509,7 @@ export function createPipeline(
     });
     chrome.tabs.onRemoved.addListener((tabId) => {
         tabUrls.delete(tabId);
+        clearSiteReloadTab(tabId);
         pageStrategy.forgetTab(tabId);
         cdp.forgetTab(tabId);
         helperStrategy.forgetTab(tabId);
@@ -691,7 +746,7 @@ export function createPipeline(
         // onSite scripts (hook.ts; the bridge when CSP blocks eval)
         // `v`: the onSite code's version — onPage code tags its calls with it, and the hook waits for that version (hook.ts answerCall)
         // `layers`: the script's explicit layers, for the order of its ctx.patch chains (runLifecycle.ts)
-        const domHandlers: { scriptId: string; name: string; src: string; params: Record<string, any>; v: string; fk?: string; layers?: ScriptLayers }[] = [];
+        const domHandlers: { scriptId: string; name: string; src: string; params: Record<string, any>; v: string; fk?: string; depFks?: string[]; layers?: ScriptLayers }[] = [];
         // onPage scripts (and opt-in debuggerSafe onOverlay scripts): never shipped to the page's own world.
         // They run in chrome.userScripts worlds that load the code from the owner (`isoRuns`)
         const isoHandlers: { scriptId: string; name: string; shadowOverlay?: boolean | "all" }[] = [];
@@ -713,6 +768,7 @@ export function createPipeline(
         // analyzed in the sandbox page (the background can't eval), cached
         const analyzed = await analyzeScripts(pageScripts.map((s) => ({ id: s.id, name: s.meta.name, code: s.code, updatedAt: s.updatedAt })), paramValues);
         const mainDeps = new Set<string>();
+        const mainScriptDeps = new Map<string, Set<string>>();
         const isoScriptDeps = new Map<string, Set<string>>();
         let previewWhy = "no such script";
         for (const s of pageScripts) {
@@ -788,7 +844,10 @@ export function createPipeline(
                 isoRuns.set(s.id, { name: s.meta.name, src: h.src, siteV: h.v, params: h.params, libs: [], codeHash: "", overlay: !!combinedOver.length, ...(shadowOverlay ? { shadowOverlay } : {}) });
                 isoScriptDeps.set(s.id, new Set(a.deps));
             }
-            if (main) for (const d of a.deps) mainDeps.add(d);
+            if (main) {
+                mainScriptDeps.set(s.id, new Set(a.deps));
+                for (const d of a.deps) mainDeps.add(d);
+            }
         }
         // ship the transitively imported library sources (and data files, package modules) once per world
         const dataFiles = mainDeps.size || overlayDeps.size || isoScriptDeps.size ? await listDataFiles() : [];
@@ -796,7 +855,20 @@ export function createPipeline(
         const libsOf = shippedLibs(pageScripts, analyzed, dataFiles, pkgs, paramValues);
         // the onSite code itself comes as user scripts — the hook finds each unit by its key
         const libs = libsOf(mainDeps).map(withUnitKey);
-        for (const h of domHandlers) h.fk = siteKey(h.name, h.src);
+        const libFk = new Map<string, string>();
+        for (const l of libs) if (l.fk) libFk.set(l.name, l.fk);
+        for (const h of domHandlers) {
+            h.fk = siteKey(h.name, h.src);
+            const depNames = mainScriptDeps.get(h.scriptId);
+            if (depNames) {
+                const fks: string[] = [];
+                for (const l of libsOf(depNames)) {
+                    const fk = libFk.get(l.name);
+                    if (fk) fks.push(fk);
+                }
+                h.depFks = fks;
+            }
+        }
         if (domHandlers.length) {
             await ensureDataFiles();
             const layers = await scriptLayersOf(pageScripts);
@@ -1106,12 +1178,41 @@ export function createPipeline(
         // back/forward cache): run those units in that document. Only code of the frame's own bundle goes, whatever keys it names
         if (msg && msg.type === "siteUnits") {
             const tabId = sender.tab?.id;
-            if (typeof tabId === "number" && tabId >= 0 && Array.isArray(msg.keys)) {
-                const keys = new Set<string>(msg.keys.filter((k: unknown) => typeof k === "string"));
-                const top = sender.frameId === 0 || sender.frameId === undefined;
-                void hookBundle(msg.url || "", top)
-                    .then(({ bundle }) => runSiteUnits({ tabId, frameId: sender.frameId ?? 0, documentId: (sender as any).documentId }, bundleSiteUnits(bundle, keys)))
-                    .catch((e: any) => dlogLevel("userScripts", "debug", `onSite code didn't reach tab ${tabId}: ${e?.message || e}`));
+            if (typeof tabId !== "number" || tabId < 0 || !Array.isArray(msg.keys)) {
+                sendResponse({ status: "failed" });
+                return false;
+            }
+            const keys = new Set<string>(msg.keys.filter((k: unknown) => typeof k === "string"));
+            const top = sender.frameId === 0 || sender.frameId === undefined;
+            void (async () => {
+                try {
+                    const { bundle } = await hookBundle(msg.url || "", top, undefined, undefined, tabId);
+                    if (typeof msg.rev === "string" && bundle.rev !== msg.rev) {
+                        sendResponse({ status: "refresh", bundle });
+                        return;
+                    }
+                    if (!canRunPanes()) {
+                        sendResponse({ status: "reload" });
+                        return;
+                    }
+                    const units = bundleSiteUnits(bundle, keys);
+                    if (!units.length) {
+                        sendResponse({ status: "ok" });
+                        return;
+                    }
+                    await runSiteUnits({ tabId, frameId: sender.frameId ?? 0, documentId: (sender as any).documentId }, units);
+                    sendResponse({ status: "ok" });
+                } catch (e: any) {
+                    dlogLevel("userScripts", "debug", `onSite code didn't reach tab ${tabId}: ${e?.message || e}`);
+                    sendResponse({ status: "failed" });
+                }
+            })();
+            return true;
+        }
+        if (msg && msg.type === "siteReload") {
+            const tabId = sender.tab?.id;
+            if (typeof tabId === "number" && tabId >= 0 && Array.isArray(msg.scriptIds)) {
+                setFrameSiteReload(tabId, sender.frameId ?? 0, msg.scriptIds.filter((id: unknown): id is string => typeof id === "string"));
             }
             return false;
         }

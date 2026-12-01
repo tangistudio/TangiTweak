@@ -55,6 +55,7 @@ interface AnalyzeResult {
     meta: any;
     paramDefs: Record<string, any>;
     error: string | null;
+    syntaxError?: string;
     deps: string[];
 }
 
@@ -221,6 +222,7 @@ function ensureCompiled(scripts: PlainScript[], paramValues: Record<string, any>
                 meta: compiledScript.meta,
                 paramDefs: compiledScript.paramDefs || {},
                 error: compiledScript.error,
+                ...(compiledScript.syntaxError ? { syntaxError: compiledScript.syntaxError } : {}),
                 deps: [...deps],
             },
         });

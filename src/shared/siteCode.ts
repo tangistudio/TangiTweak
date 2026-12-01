@@ -76,10 +76,15 @@ const push = (key: string, params: string) => `(globalThis[Symbol.for(${JSON.str
  * is line 4, as in `scriptFunction` (`EVAL_WRAPPER_LINES`) and its
  * `sourceURL` is the script's, so error positions map the same way.
  *
+ * When `syntaxError` is given (the source failed to transpile or parse), the
+ * unit still parses and registers under its key so Chrome doesn't silently drop
+ * it, and throws that `SyntaxError` when imported or run.
+ *
  * @param js - The runnable JavaScript (TypeScript already compiled).
  */
-export function scriptUnit(name: string, js: string): string {
-    return `${push(siteKey(name, js), "console, require, module, exports")}\n\n"use strict";\n${js}\n}]);\n//# sourceURL=${scriptUrl(name)}`;
+export function scriptUnit(name: string, js: string, syntaxError?: string): string {
+    const body = syntaxError ? `throw new SyntaxError(${JSON.stringify(syntaxError.replace(/^SyntaxError:\s*/, ""))});` : js;
+    return `${push(siteKey(name, js), "console, require, module, exports")}\n\n"use strict";\n${body}\n}]);\n//# sourceURL=${scriptUrl(name)}`;
 }
 
 /**
@@ -155,6 +160,10 @@ export function unitsGate(o: {
     status(hot: boolean): void;
     /** A unit arrived. */
     unit(): void;
+    /** Background reported on-demand delivery is unavailable: stop waiting and compile what is here. */
+    giveUp(): void;
+    /** Re-ask for still-missing units after a wait timed out (e.g. a background tab became visible). */
+    retry(): void;
 } {
     let wait: { hot: boolean; timer: ReturnType<typeof setTimeout>; again: ReturnType<typeof setInterval> } | null = null;
     /** the last compile ran without some of its units */
@@ -169,33 +178,51 @@ export function unitsGate(o: {
         wait = null;
         return hot;
     };
+    const startWait = (hot: boolean, keys: string[]): void => {
+        const w = (wait = {
+            hot,
+            timer: setTimeout(() => {
+                if (wait !== w) return;
+                end();
+                late = true;
+                o.timedOut();
+                o.compile(hot);
+            }, o.waitMs),
+            again: setInterval(() => {
+                const still = o.missing();
+                if (wait === w && still.length) o.ask(still);
+            }, o.retryMs),
+        });
+        o.ask(keys);
+    };
     return {
         status(hot) {
             hot = end() || hot;
             late = false;
             const keys = o.missing();
             if (!keys.length) return o.compile(hot);
-            const w = (wait = {
-                hot,
-                timer: setTimeout(() => {
-                    if (wait !== w) return;
-                    end();
-                    late = true;
-                    o.timedOut();
-                    o.compile(hot);
-                }, o.waitMs),
-                again: setInterval(() => {
-                    const still = o.missing();
-                    if (wait === w && still.length) o.ask(still);
-                }, o.retryMs),
-            });
-            o.ask(keys);
+            startWait(hot, keys);
         },
         unit() {
             if ((!wait && !late) || o.missing().length) return;
             const hot = wait ? end() : true;
             late = false;
             o.compile(hot);
+        },
+        giveUp() {
+            if (!wait) return;
+            const hot = end();
+            o.compile(hot);
+        },
+        retry() {
+            if (wait || !late) return;
+            const keys = o.missing();
+            if (!keys.length) {
+                late = false;
+                return o.compile(true);
+            }
+            late = false;
+            startWait(true, keys);
         },
     };
 }
