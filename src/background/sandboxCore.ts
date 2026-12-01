@@ -38,6 +38,7 @@ import { Endpoint } from "../shared/wire";
 import { ReplicaHub } from "../shared/storeReplica";
 import { ensureBuiltins } from "../shared/builtins";
 import { readInterval, runEvery, runToastAction } from "../shared/everyRun";
+import { scriptGraph } from "../shared/moduleGraph";
 
 
 interface PlainScript {
@@ -125,32 +126,42 @@ async function primeStores(scripts: PlainScript[]): Promise<void> {
     }
 }
 
-// ---- compile cache: metadata + live handlers, invalidated on any change ----
+// ---- compile cache: per-script closure-keyed metadata + live handlers ----
 
-const cache = new Map<string, { s: PlainScript; compiled: CompiledScript; result: AnalyzeResult }>();
-let cacheSig = "";
+const cache = new Map<string, { s: PlainScript; sig: string; compiled: CompiledScript; result: AnalyzeResult }>();
 
 /** the data files and package modules scripts import, as last sent by the SW (only when their signature changes) */
 let dataFiles: DataFileSource[] = [];
 let packages: PackageModules = { aliases: {}, modules: {} };
 let dataSig = "";
 
-/** signature over the script set (incl. name, code hash) + param values + data files */
-function compileSignature(scripts: PlainScript[], paramValues: Record<string, any>): string {
-    const hash = (s: string): string => {
-        let h = 5381;
-        for (let i = 0; i < s.length; i++) h = (((h << 5) + h + s.charCodeAt(i)) | 0) >>> 0;
-        return h.toString(36);
-    };
-    return JSON.stringify([scripts.map((s) => [s.id, s.name, s.updatedAt, s.enabled, hash(s.code)]), paramValues ?? {}, dataSig]);
+function cachedDepsMap(): Map<string, string[]> {
+    const out = new Map<string, string[]>();
+    for (const [id, entry] of cache) out.set(id, entry.result.deps);
+    return out;
+}
+
+function closureSigs(scripts: PlainScript[], paramValues: Record<string, any>, deps = cachedDepsMap()): Map<string, string> {
+    return scriptGraph(scripts, paramValues ?? {}, dataFiles, packages, deps).sigs;
+}
+
+function dirtyTargets(scripts: PlainScript[], paramValues: Record<string, any>, onlyIds?: readonly string[]): { sigs: Map<string, string>; dirty: PlainScript[] } {
+    const sigs = closureSigs(scripts, paramValues);
+    const want = onlyIds ? new Set(onlyIds) : null;
+    const dirty: PlainScript[] = [];
+    for (const s of scripts) {
+        if (want && !want.has(s.id)) continue;
+        if (cache.get(s.id)?.sig !== sigs.get(s.id)) dirty.push(s);
+    }
+    return { sigs, dirty };
 }
 
 /**
  * Compile every script with the overrides MV2 compiles with: REAL stored
  * param values (the tweak shim resolves tweak.params over them —
  * handlers that decide via params get the user's values, not defaults) and
- * a reverse-channel storage/log. Recompiles only when the script set or
- * the param values change (runs are per-request — reuse the handlers).
+ * a reverse-channel storage/log. Recompiles only scripts whose dependency
+ * closure signature changed (runs are per-request — reuse the handlers).
  */
 /** a script's tweak.globalStore / tweak.pageStore (hub replicas) and tweak.fetch (run by the SW) */
 function liveApis(sid: string): Pick<ResApiOverrides, "store" | "tabStore" | "pageStore" | "fetch" | "setParam" | "toast"> {
@@ -164,11 +175,16 @@ function liveApis(sid: string): Pick<ResApiOverrides, "store" | "tabStore" | "pa
     };
 }
 
-function ensureCompiled(scripts: PlainScript[], paramValues: Record<string, any>): void {
-    const sig = compileSignature(scripts, paramValues);
-    if (sig === cacheSig && cache.size) return; // unchanged: keep the compiled handlers
-    cacheSig = sig;
-    cache.clear();
+function ensureCompiled(scripts: PlainScript[], paramValues: Record<string, any>, onlyIds?: readonly string[]): void {
+    const liveIds = new Set(scripts.map((s) => s.id));
+    for (const id of [...cache.keys()]) if (!liveIds.has(id)) cache.delete(id);
+    const { sigs, dirty } = dirtyTargets(scripts, paramValues, onlyIds);
+    // keep cached script metadata (enabled, updatedAt, layers) fresh on cache hits
+    for (const s of scripts) {
+        const hit = cache.get(s.id);
+        if (hit && hit.sig === sigs.get(s.id)) hit.s = s;
+    }
+    if (!dirty.length) return;
     const t0 = performance.now();
     // per-script overrides: storage is script-scoped (get(key)), routed
     // through the reverse channel to the SW
@@ -200,7 +216,8 @@ function ensureCompiled(scripts: PlainScript[], paramValues: Record<string, any>
             return makeStubModule();
         }
     };
-    for (const s of scripts) {
+    const nextDeps = cachedDepsMap();
+    for (const s of dirty) {
         // the resolver adds a cached library's deps for each importer
         resolver.deps.clear();
         const compiledScript = compileScript(s.code, {
@@ -214,28 +231,40 @@ function ensureCompiled(scripts: PlainScript[], paramValues: Record<string, any>
             logSink: (level, source, text) => scriptLog(s.id, level, scriptLogLine(s.name, source, text)),
             ...liveApis(s.id),
         });
-        const deps = new Set(resolver.deps);
+        const deps = [...new Set(resolver.deps)];
+        nextDeps.set(s.id, deps);
         cache.set(s.id, {
             s,
+            sig: sigs.get(s.id)!,
             compiled: compiledScript,
             result: {
                 meta: compiledScript.meta,
                 paramDefs: compiledScript.paramDefs || {},
                 error: compiledScript.error,
                 ...(compiledScript.syntaxError ? { syntaxError: compiledScript.syntaxError } : {}),
-                deps: [...deps],
+                deps,
             },
         });
     }
-    sandboxLog(`timing: ran ${scripts.length} script(s) top level — ${Math.round(performance.now() - t0)} ms`, "debug");
+    // Re-stamp dirty entries with signatures that include any newly discovered runtime deps
+    const finalSigs = closureSigs(scripts, paramValues, nextDeps);
+    for (const s of dirty) {
+        const entry = cache.get(s.id);
+        if (entry) entry.sig = finalSigs.get(s.id)!;
+    }
+    sandboxLog(`timing: ran ${dirty.length}/${scripts.length} script(s) top level — ${Math.round(performance.now() - t0)} ms`, "debug");
 }
 
-function analyze(scripts: PlainScript[], paramValues: Record<string, any>): { results: Record<string, AnalyzeResult> } {
+function analyze(scripts: PlainScript[], paramValues: Record<string, any>, ids?: readonly string[]): { results: Record<string, AnalyzeResult> } {
     // routes may be built from params (tweak.onRequest(cfg.hosts.map(...)))
-    ensureCompiled(scripts, paramValues ?? {});
+    ensureCompiled(scripts, paramValues ?? {}, ids);
+    const want = ids ? new Set(ids) : null;
     const results: Record<string, AnalyzeResult> = {};
-    for (const [, c] of cache) {
-        results[c.s.id] = c.result;
+    for (const s of scripts) {
+        if (want && !want.has(s.id)) continue;
+        const c = cache.get(s.id);
+        if (!c) continue;
+        results[s.id] = c.result;
         const a = c.result;
         // identify by the CALLER's name (meta.name is a default here)
         const summary = `analyze "${c.s.name}" (${c.s.code.length}b) → active=${a.meta.active} routes=${a.meta.routes.length} match=${JSON.stringify(a.meta.match)} params=[${Object.keys(a.paramDefs).join(", ")}] deps=[${a.deps.join(", ")}]`;
@@ -253,13 +282,13 @@ function compileOne(
     const c = compileWithLibs(target, scripts || [], paramValues || {}, withData(dataFiles, extraData), packages);
     const summary = `compileOne "${target.name}" → active=${c.meta.active} params=[${Object.keys(c.paramDefs || {}).join(", ")}] deps=[${c.deps.join(", ")}]`;
     sandboxLog(c.error ? `${summary} ERROR ${c.error.split("\n")[0]}` : summary, c.error ? "error" : "debug");
-    return { result: { meta: c.meta, paramDefs: c.paramDefs || {}, error: c.error, deps: c.deps } };
+    return { result: { meta: c.meta, paramDefs: c.paramDefs || {}, error: c.error, ...(c.syntaxError ? { syntaxError: c.syntaxError } : {}), deps: c.deps } };
 }
 
 function compileMany(ids: string[], scripts: { id: string; name: string; code: string }[], paramValues: Record<string, any>): { results: Record<string, AnalyzeResult> } {
     const results: Record<string, AnalyzeResult> = {};
     for (const [id, c] of compileManyWithLibs(ids, scripts || [], paramValues || {}, dataFiles, packages)) {
-        results[id] = { meta: c.meta, paramDefs: c.paramDefs || {}, error: c.error, deps: c.deps };
+        results[id] = { meta: c.meta, paramDefs: c.paramDefs || {}, error: c.error, ...(c.syntaxError ? { syntaxError: c.syntaxError } : {}), deps: c.deps };
         const summary = `compileMany "${scripts.find((s) => s.id === id)?.name}" → active=${c.meta.active} params=[${Object.keys(c.paramDefs || {}).join(", ")}] deps=[${c.deps.join(", ")}]`;
         sandboxLog(c.error ? `${summary} ERROR ${c.error.split("\n")[0]}` : summary, c.error ? "error" : "debug");
     }
@@ -292,8 +321,9 @@ function run(scripts: PlainScript[], paramValues: Record<string, any>, op: BodyO
 /** One background hook of one script: an `every` run, an interval read or an `onToastAction`. */
 async function hook(scripts: PlainScript[], paramValues: Record<string, any>, a: any): Promise<any> {
     ensureCompiled(scripts, paramValues ?? {});
+    const s = scripts.find((x) => x.id === a?.scriptId);
     const c = cache.get(a?.scriptId);
-    if (!c || !c.s.enabled) return { error: "this tweak is off or gone" };
+    if (!c || !s?.enabled) return { error: "this tweak is off or gone" };
     if (c.compiled.error) return { error: c.compiled.error.split("\n")[0] };
     const h = c.compiled.handlers;
     if (a.hook === "every") return { outcome: await runEvery(h, a.index, { reason: a.reason, lastRun: a.lastRun }) };
@@ -335,8 +365,8 @@ async function builtins(scripts: { code: string }[]): Promise<void> {
 }
 
 /** before scripts compile for real: their stores and built-ins */
-async function prepare(scripts: PlainScript[], paramValues: Record<string, any>): Promise<void> {
-    if (compileSignature(scripts, paramValues ?? {}) === cacheSig && cache.size) return; // compiled already
+async function prepare(scripts: PlainScript[], paramValues: Record<string, any>, onlyIds?: readonly string[]): Promise<void> {
+    if (!dirtyTargets(scripts, paramValues ?? {}, onlyIds).dirty.length) return; // compiled already
     await Promise.all([primeStores(scripts), builtins(scripts)]);
 }
 
@@ -380,8 +410,9 @@ export async function receiveInSandbox(data: any): Promise<void> {
             await prepare(scripts, paramValues);
             result = await hook(scripts, paramValues, args);
         } else if (op === "analyze" || op === "run" || op === "rules") {
-            await prepare(scripts, paramValues);
-            if (op === "analyze") result = analyze(scripts, paramValues);
+            const ids = op === "analyze" && Array.isArray(data.payload.ids) ? data.payload.ids : undefined;
+            await prepare(scripts, paramValues, ids);
+            if (op === "analyze") result = analyze(scripts, paramValues, ids);
             else if (op === "run") result = await run(scripts, paramValues, bodyOp, args);
             else result = await rules(scripts, paramValues, data.payload.tabIds, data.payload.storeSnaps);
         } else if (op === "compileOne") {

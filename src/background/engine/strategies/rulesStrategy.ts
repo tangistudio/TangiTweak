@@ -24,8 +24,9 @@ import { strategyUnsupported } from "../../../shared/strategyInfo";
 import { dlogLevel } from "../../../shared/debugLog";
 import { probeRules } from "../../compileHost";
 import { log, setScriptRuleErrors } from "../logs";
-import { dataFilesSig } from "../dataFiles";
-import { packagesSig } from "../packageImports";
+import { dataFilesSnapshot } from "../dataFiles";
+import { packagesSnapshot } from "../packageImports";
+import { scriptGraph } from "../../../shared/moduleGraph";
 import type { Script } from "../scriptStore";
 import { ownsAny } from "./strategyScripts";
 import { IS_FIREFOX } from "./helperState";
@@ -98,6 +99,8 @@ export class RulesStrategy {
     private last: { scripts: Script[]; paramValues: ParamValues } | null = null;
     /** scripts that own rules: their stores feed the probe */
     private owners = new Set<string>();
+    /** transitive closure of `owners` (owners + their imported libraries): their stores feed the probe */
+    private ownerClosure = new Set<string>();
     private probing = false;
     private quietUntil = 0;
     private reprobeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -113,12 +116,12 @@ export class RulesStrategy {
     }
 
     /**
-     * A global or tab store changed: if any script owns rules, re-probe
-     * (debounced) — a rules handler (or a library it imports) may read it.
+     * A global or tab store changed: if it belongs to a rules-owning script
+     * or a library it imports, re-probe (debounced).
      * Writes made by the probe itself don't trigger another one.
      */
-    storeChanged(_scriptId: string): void {
-        if (!this.owners.size || this.probing || Date.now() < this.quietUntil || this.reprobeTimer) return;
+    storeChanged(scriptId: string): void {
+        if (!this.owners.size || !this.ownerClosure.has(scriptId) || this.probing || Date.now() < this.quietUntil || this.reprobeTimer) return;
         this.reprobeTimer = setTimeout(() => {
             this.reprobeTimer = null;
             if (this.last) void this.reload(this.last.scripts, this.last.paramValues);
@@ -139,6 +142,7 @@ export class RulesStrategy {
         this.owners = new Set(owners.map((s) => s.id));
         const names = new Map(scripts.map((s) => [s.id, s.meta.name]));
         if (!owners.length) {
+            this.ownerClosure.clear();
             this.applied = null;
             await this.replace([]);
             await setScriptRuleErrors(new Map(), names);
@@ -146,9 +150,20 @@ export class RulesStrategy {
             this.setActive([]);
             return;
         }
-        const enabled = scripts.filter((s) => s.enabled);
-        const state = await this.storeState(enabled.map((s) => s.id));
-        const sig = JSON.stringify([enabled.map((s) => [s.id, s.updatedAt, s.meta.name, s.layers ?? {}]), paramValues, dataFilesSig(), packagesSig(), state.revs, state.tabIds]);
+        const graph = scriptGraph(
+            scripts.map((s) => ({ id: s.id, name: s.meta.name, code: s.code })),
+            paramValues,
+            dataFilesSnapshot(),
+            packagesSnapshot()
+        );
+        const closure = new Set<string>();
+        for (const o of owners) {
+            closure.add(o.id);
+            for (const depId of graph.closures.get(o.id) ?? []) closure.add(depId);
+        }
+        this.ownerClosure = closure;
+        const state = await this.storeState([...closure]);
+        const sig = JSON.stringify([owners.map((s) => [s.id, graph.sigs.get(s.id), s.layers ?? {}]), state.revs, state.tabIds]);
         if (await this.restoreCache(sig)) return;
 
         let probed: Map<string, ScriptRules>;

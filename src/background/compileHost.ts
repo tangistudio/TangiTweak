@@ -25,6 +25,7 @@ import { dataReader, gateCompiled } from "../shared/tweakBundle";
 import { ensurePackages, loadPackages, packagesSig, packagesSnapshot } from "./engine/packageImports";
 import { SW_EPOCH } from "./engine/stores";
 import { log } from "./engine/logs";
+import { scriptGraph } from "../shared/moduleGraph";
 
 interface PlainScript {
     id: string;
@@ -46,13 +47,8 @@ export interface Analyzed {
 
 type ParamValues = { [scriptId: string]: Record<string, any> };
 
-/** stable signature of every stored param value (routes may be built from any of them) */
-function paramSig(v: ParamValues | undefined): string {
-    const s = JSON.stringify(Object.keys(v || {}).sort().map((k) => [k, v![k]]));
-    let h = 5381;
-    for (let i = 0; i < s.length; i++) h = (((h << 5) + h + s.charCodeAt(i)) | 0) >>> 0;
-    return h.toString(36);
-}
+/** Scripts referencing a live store at top level need sandbox store priming before caching analysis. */
+const USES_STORE_RE = /\b(?:global|tab|page)Store\b/;
 
 // ---- RPC ----
 
@@ -194,18 +190,44 @@ export async function compileManyForStorage(
     if (!ids.length) return out;
     const t0 = performance.now();
     await ensurePackages(scripts);
-    const read = dataReader(await ensureDataFiles());
+    const dataFiles = await ensureDataFiles();
+    const read = dataReader(dataFiles);
     const names = scripts.map((s) => s.name);
-    const note = (id: string, r: { meta: ResMeta; paramDefs?: ParamTree; error: string | null; deps?: string[] }) => {
-        const name = scripts.find((s) => s.id === id)?.name;
+    const byId = new Map(scripts.map((s) => [s.id, s]));
+    const ungated = new Map<string, Analyzed>();
+    const note = (id: string, r: Analyzed) => {
+        const name = byId.get(id)?.name;
         dlogLevel("compile", "debug", `compiled "${name}" → active=${r.meta.active} match=${JSON.stringify(r.meta.match)} params=[${Object.keys(r.paramDefs || {}).join(", ")}] deps=[${(r.deps || []).join(", ")}]${r.error ? " — compile error (in the Problems view)" : ""}`);
+        ungated.set(id, { meta: r.meta, paramDefs: r.paramDefs || {}, error: r.error, ...(r.syntaxError ? { syntaxError: r.syntaxError } : {}), deps: r.deps || [] });
         out.set(id, gateCompiled(name ?? "", { meta: r.meta, paramDefs: r.paramDefs || {}, error: r.error }, names, read));
     };
     const resp = await sandboxCallWithData({ op: "compileMany", ids, scripts, paramValues });
     for (const id of ids) {
         const r = resp?.results?.[id];
         if (r) note(id, r);
-        else dlogLevel("compile", "warn", `compileManyForStorage: sandbox returned nothing for "${scripts.find((s) => s.id === id)?.name}" — its meta is NOT updated`);
+        else dlogLevel("compile", "warn", `compileManyForStorage: sandbox returned nothing for "${byId.get(id)?.name}" — its meta is NOT updated`);
+    }
+    if (ungated.size) {
+        const depsMap = new Map<string, string[]>();
+        for (const [id, a] of ungated) depsMap.set(id, a.deps);
+        const graph = scriptGraph(scripts, paramValues, dataFiles, packagesSnapshot(), depsMap);
+        const toCache: { id: string; closureSig: string; analyzed: Analyzed }[] = [];
+        for (const [id, a] of ungated) {
+            const s = byId.get(id);
+            if (!s?.name) continue;
+            const closure = graph.closures.get(id);
+            let usesStore = false;
+            if (closure) {
+                for (const cid of closure) {
+                    if (USES_STORE_RE.test(byId.get(cid)?.code ?? "")) {
+                        usesStore = true;
+                        break;
+                    }
+                }
+            }
+            if (!usesStore) toCache.push({ id, closureSig: graph.sigs.get(id)!, analyzed: a });
+        }
+        if (toCache.length) await persistAnalyzeCache(toCache);
     }
     dlogLevel("compile", "debug", `timing: compiled ${ids.length} importer(s) in one pass — ${Math.round(performance.now() - t0)} ms`);
     return out;
@@ -231,34 +253,50 @@ async function analyzeUngated(scripts: { id: string; name: string; code: string;
     const out = new Map<string, Analyzed>();
     if (!scripts.length) return out;
     // imports resolve by name (relative paths) and into the data files
-    await ensureDataFiles();
+    const dataFiles = await ensureDataFiles();
     await ensurePackages(scripts);
-    const sig = paramSig(paramValues) + "." + dataFilesSig() + "." + packagesSig();
-    // FAST PATH: chrome.storage.session-cached analyses, valid while no
-    // script's updatedAt changed. A freshly-woken SW serves a page's
-    // getHookBundle from here (one storage read) instead of booting the
-    // offscreen doc + sandbox — the difference between onDocument running at
-    // document_start and after the page already initialized.
+    const pkgs = packagesSnapshot();
     const cached = await readAnalyzeCache();
-    if (cached && scripts.every((s) => cached[s.id]?.updatedAt === s.updatedAt && cached[s.id]?.paramSig === sig && cached[s.id]?.name === s.name)) {
-        for (const s of scripts) out.set(s.id, cached[s.id].analyzed);
+    const cachedDeps = new Map<string, string[]>();
+    if (cached) {
+        for (const s of scripts) {
+            const deps = cached[s.id]?.analyzed?.deps;
+            if (deps) cachedDeps.set(s.id, deps);
+        }
+    }
+    const sigs = scriptGraph(scripts, paramValues || {}, dataFiles, pkgs, cachedDeps).sigs;
+    // FAST PATH: per-script chrome.storage.session cache keyed by transitive
+    // dependency closure signature. Unchanged scripts hit even when another
+    // script is saved; only cache-miss scripts round-trip to the sandbox.
+    const missing: typeof scripts = [];
+    for (const s of scripts) {
+        const hit = cached?.[s.id];
+        if (hit && hit.closureSig === sigs.get(s.id)) out.set(s.id, hit.analyzed);
+        else missing.push(s);
+    }
+    if (!missing.length) {
         dlogLevel("compile", "debug", `analyze cache hit — ${scripts.length} script(s) served from session storage (no sandbox round-trip)`);
         return out;
     }
     const t0 = performance.now();
-    const resp = await sandboxCallWithData({ op: "analyze", scripts: scripts.map((s) => ({ ...s, enabled: true })), paramValues: paramValues || {} });
+    const missingIds = missing.map((s) => s.id);
+    const resp = await sandboxCallWithData({ op: "analyze", ids: missingIds, scripts: scripts.map((s) => ({ ...s, enabled: true })), paramValues: paramValues || {} });
     if (!resp) {
-        dlogLevel("compile", "error", `sandbox analyze FAILED for ${scripts.length} script(s) — the page bundle serves WITHOUT them (no interception/onDocument until the next successful analyze)`);
+        dlogLevel("compile", "error", `sandbox analyze FAILED for ${missing.length}/${scripts.length} script(s) — the page bundle serves WITHOUT them (no interception/onDocument until the next successful analyze)`);
         return out;
     }
-    for (const s of scripts) {
+    const nextDeps = new Map(cachedDeps);
+    for (const s of missing) {
         const r = resp?.results?.[s.id];
-        if (r) out.set(s.id, r);
-        else dlogLevel("compile", "warn", `sandbox analyze returned no result for "${s.name}" — it will not intercept in this bundle`);
+        if (r) {
+            out.set(s.id, r);
+            nextDeps.set(s.id, r.deps || []);
+        } else dlogLevel("compile", "warn", `sandbox analyze returned no result for "${s.name}" — it will not intercept in this bundle`);
     }
-    dlogLevel("compile", "debug", `timing: sandbox analyzed ${scripts.length} script(s) — ${Math.round(performance.now() - t0)} ms`);
+    dlogLevel("compile", "debug", `timing: sandbox analyzed ${missing.length}/${scripts.length} script(s) (${scripts.length - missing.length} cached) — ${Math.round(performance.now() - t0)} ms`);
+    const finalSigs = scriptGraph(scripts, paramValues || {}, dataFiles, pkgs, nextDeps).sigs;
     await persistAnalyzeCache(
-        scripts.filter((s) => out.has(s.id)).map((s) => ({ id: s.id, name: s.name, updatedAt: s.updatedAt, paramSig: sig, analyzed: out.get(s.id)! }))
+        missing.filter((s) => out.has(s.id)).map((s) => ({ id: s.id, closureSig: finalSigs.get(s.id)!, analyzed: out.get(s.id)! }))
     );
     return out;
 }
@@ -267,7 +305,7 @@ async function analyzeUngated(scripts: { id: string; name: string; code: string;
 
 const ANALYZE_CACHE_KEY = "resAnalyzeCache";
 
-type AnalyzeCache = Record<string, { updatedAt: number; name?: string; paramSig?: string; analyzed: Analyzed }>;
+type AnalyzeCache = Record<string, { closureSig?: string; analyzed: Analyzed }>;
 
 async function readAnalyzeCache(): Promise<AnalyzeCache | null> {
     try {
@@ -278,11 +316,11 @@ async function readAnalyzeCache(): Promise<AnalyzeCache | null> {
     }
 }
 
-async function persistAnalyzeCache(entries: { id: string; name: string; updatedAt: number; paramSig: string; analyzed: Analyzed }[]): Promise<void> {
+async function persistAnalyzeCache(entries: { id: string; closureSig: string; analyzed: Analyzed }[]): Promise<void> {
     try {
         // keyed by script id; each write overwrites that id's older entry
         const cached = (await readAnalyzeCache()) ?? {};
-        for (const e of entries) cached[e.id] = { updatedAt: e.updatedAt, name: e.name, paramSig: e.paramSig, analyzed: e.analyzed };
+        for (const e of entries) cached[e.id] = { closureSig: e.closureSig, analyzed: e.analyzed };
         // bound growth: drop ids not seen in a while (keep ≤ 200)
         const ids = Object.keys(cached);
         if (ids.length > 200) for (const id of ids.slice(0, ids.length - 200)) delete cached[id];

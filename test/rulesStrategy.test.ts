@@ -66,4 +66,37 @@ describe("RulesStrategy", () => {
         expect(update).toHaveBeenCalledTimes(2);
         expect(live).toHaveLength(0);
     });
+
+    it("ignores unrelated script edits and unrelated storeChanged notifications", async () => {
+        const { probeRules } = await import("../src/background/compileHost");
+        const { storeOwner } = await import("../src/background/engine/stores");
+        const fixedRev = rev;
+        vi.spyOn(storeOwner, "init").mockImplementation(async (ids) => Object.fromEntries(ids.map((id) => [id, { docks: { rev: fixedRev, data: {} } }])));
+        vi.mocked(probeRules).mockClear();
+
+        const unrelated = {
+            id: "s2",
+            enabled: true,
+            code: `export const v = 1;`,
+            createdAt: 1,
+            updatedAt: 1,
+            error: null,
+            meta: { name: "other.ts", match: [], active: true, routes: [] },
+        } as any;
+
+        const r = new RulesStrategy();
+        await r.reload([script, unrelated]);
+        expect(probeRules).toHaveBeenCalledTimes(1);
+
+        // editing an unrelated script does not invalidate rulesStrategy cache
+        await r.reload([script, { ...unrelated, code: `export const v = 2;`, updatedAt: 2 }]);
+        expect(probeRules).toHaveBeenCalledTimes(1);
+
+        // storeChanged for an unrelated script does not schedule a re-probe
+        vi.useFakeTimers();
+        r.storeChanged("s2");
+        await vi.advanceTimersByTimeAsync(1000);
+        vi.useRealTimers();
+        expect(probeRules).toHaveBeenCalledTimes(1);
+    });
 });

@@ -3,9 +3,9 @@
  */
 import { whileBusy } from "./busy";
 import { dependantsOf, folderOf } from "../../shared/scriptImports";
-import type { ResMeta } from "../../shared/metaParser";
+import { defaultMeta, type ResMeta } from "../../shared/metaParser";
 import { isLayer, type Layer, type ScriptLayers } from "../../shared/route";
-import { compileForStorage, compileManyForStorage, SANDBOX_COMPILE_FAILED } from "../compileHost";
+import { compileManyForStorage, SANDBOX_COMPILE_FAILED } from "../compileHost";
 import { ensurePackages, packageUrlsIn, prunePackages } from "./packageImports";
 import { dlogLevel } from "../../shared/debugLog";
 import { clearScriptErrors, clearScriptTypeErrors, log } from "./logs";
@@ -229,15 +229,41 @@ async function saveScriptNow(partial: Pick<Script, "id" | "code"> & Partial<Scri
     const allValues = await loadAllParamValues();
     // download the package URLs it imports (a save retries failed ones)
     const downloaded = await ensurePackages([{ name: name ?? "", code: partial.code }], { retry: true });
-    const compiled = await compileForStorage(partial.code, name, allValues[partial.id], { id: partial.id, scripts: plain(byId), paramValues: allValues });
+    // Build the post-save script snapshot so the saved script and its importers
+    // compile in one sandbox pass (sharing transpiled libraries and priming the analyze cache).
+    const nextPlain = [...plain(byId).filter((s) => s.id !== partial.id), { id: partial.id, name: name ?? "", code: partial.code }];
+    const importers: string[] = [];
+    const changedNames: string[] = [];
+    if (!prev || prev.code !== partial.code || prev.meta.name !== (name ?? prev.meta.name)) {
+        if (name) changedNames.push(name);
+        if (prev && prev.meta.name && prev.meta.name !== name) changedNames.push(prev.meta.name);
+    }
+    if (changedNames.length) {
+        for (const id of dependantsOf(changedNames, nextPlain)) if (id !== partial.id && !importers.includes(id)) importers.push(id);
+    }
+    // a package download (or failure) changes what the other scripts importing it compile to
+    if (downloaded) {
+        const urls = packageUrlsIn([{ name: name ?? "", code: partial.code }]);
+        const pkgTargets: string[] = [];
+        for (const x of Object.values(byId)) {
+            if (x.id === partial.id || ![...packageUrlsIn([{ name: x.meta.name, code: x.code }])].some((u) => urls.has(u))) continue;
+            if (!importers.includes(x.id)) importers.push(x.id);
+            pkgTargets.push(x.meta.name);
+        }
+        if (pkgTargets.length) {
+            for (const id of dependantsOf(pkgTargets, nextPlain)) if (id !== partial.id && !importers.includes(id)) importers.push(id);
+        }
+    }
+    const compiledMap = await compileManyForStorage(nextPlain, [partial.id, ...importers], allValues);
+    const compiled = compiledMap.get(partial.id);
     // MV3 sandbox RPC failure (host unavailable): keep the previous
     // meta/paramDefs rather than corrupting an active script into one
     // with no handlers — the next save recomputes. (The sentinel error string comes
     // from compileHost — matched exactly: user compile errors carry stacks
     // that mention sandbox.js.)
-    const rpcFailed = compiled.error === SANDBOX_COMPILE_FAILED;
+    const rpcFailed = !compiled || compiled.error === SANDBOX_COMPILE_FAILED;
     if (rpcFailed) dlogLevel("compile", "warn", `saveScript "${name ?? prev?.meta.name}": sandbox compile failed — keeping previous meta/paramDefs`);
-    const meta = rpcFailed ? prev?.meta ?? compiled.meta : compiled.meta;
+    const meta = rpcFailed ? prev?.meta ?? defaultMeta() : compiled.meta;
     if (name) meta.name = name;
     const script: Script = {
         id: partial.id,
@@ -247,29 +273,27 @@ async function saveScriptNow(partial: Pick<Script, "id" | "code"> & Partial<Scri
         updatedAt: Date.now(),
         error: rpcFailed ? prev?.error ?? null : compiled.error,
         meta,
-        paramDefs: rpcFailed ? prev?.paramDefs ?? compiled.paramDefs : compiled.paramDefs ?? prev?.paramDefs,
+        paramDefs: rpcFailed ? prev?.paramDefs ?? {} : compiled.paramDefs ?? prev?.paramDefs,
     };
     byId[partial.id] = script;
     if (!order.includes(partial.id)) {
         order.push(partial.id);
     }
-    // new code/name → the scripts importing it see different exports (or,
-    // for a library saved after its importers, see it at all)
-    const importers: string[] = [];
-    if (!prev || prev.code !== script.code || prev.meta.name !== script.meta.name) {
-        importers.push(...dependantsOf(script.meta.name, plain(byId)).filter((id) => id !== script.id));
-        if (prev && prev.meta.name !== script.meta.name) importers.push(...dependantsOf(prev.meta.name, plain(byId)).filter((id) => id !== script.id && !importers.includes(id)));
-    }
-    // a package download (or failure) changes what the other scripts importing it compile to
-    if (downloaded) {
-        const urls = packageUrlsIn([{ name: script.meta.name, code: script.code }]);
-        for (const x of Object.values(byId)) {
-            if (x.id === script.id || ![...packageUrlsIn([{ name: x.meta.name, code: x.code }])].some((u) => urls.has(u))) continue;
-            for (const id of [x.id, ...dependantsOf(x.meta.name, plain(byId))]) if (id !== script.id && !importers.includes(id)) importers.push(id);
-        }
+    for (const id of importers) {
+        const s = byId[id];
+        const c = compiledMap.get(id);
+        if (!s || !c || c.error === SANDBOX_COMPILE_FAILED) continue;
+        byId[id] = { ...s, meta: { ...c.meta, name: s.meta.name }, paramDefs: c.paramDefs ?? s.paramDefs, error: c.error };
     }
     const t1 = performance.now();
-    if (importers.length) await recompileMeta(byId, importers, allValues);
+    // Brand-new script whose name came from // @name: recompile any existing scripts importing it
+    if (!name && script.meta.name) {
+        const extra = dependantsOf(script.meta.name, plain(byId)).filter((id) => id !== script.id && !importers.includes(id));
+        if (extra.length) {
+            await recompileMeta(byId, extra, allValues);
+            importers.push(...extra);
+        }
+    }
     const t2 = performance.now();
     const items: Record<string, any> = { [STORE_KEY]: byId, [ORDER_KEY]: order };
     // moved out of a folder: the folder stays (as on disk)

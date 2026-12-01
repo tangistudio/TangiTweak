@@ -39,6 +39,8 @@ import { autoLayerLabel, isLayer, type ScriptLayers } from "../../shared/route";
 import { effectiveStrategy, hookCanSee, indexRoutes, isDebuggerSafeOverlay, isNetKind, isShadowOverlay, isSiteRoute, pageWorld, routeLabel, routeMatches, routeMayMatch, takesBinary, type RouteMeta, type Strategy } from "../../shared/route";
 import { SiteRulesManager } from "./siteRules";
 import { analyzeScripts, type Analyzed } from "../compileHost";
+import { scriptGraph } from "../../shared/moduleGraph";
+import { ownsAny } from "./strategies/strategyScripts";
 import { recordNetBody } from "../network";
 import { netRouteRefs, reportSkipped, setSkipRoutes, stackFor } from "./skipped";
 import { correlator } from "./requestCorrelator";
@@ -1353,6 +1355,14 @@ export function createPipeline(
     let settledSeq = 0;
     /** enabled scripts with onPage or onSite code, which needs user scripts (the Editor's "user scripts are off" banner) */
     let userScriptCount = 0;
+    /** last applied subsystem signatures for change-set-scoped reloads */
+    let prevReload: {
+        rulesSig: string;
+        siteRulesSig: string;
+        userScriptsSig: string;
+        isoSigs: Map<string, string>;
+        pageFacingSig: string;
+    } | null = null;
     /** reload and wait until the current scripts are fully applied, rules included */
     async function settle(): Promise<void> {
         for (let i = 0; i < 5; i++) {
@@ -1403,13 +1413,70 @@ export function createPipeline(
         const site = analyzed ? siteScripts(stored, analyzed, packagesSnapshot()) : [];
         const usStatus = isoScripts.length || site.length ? await userScriptsStatus(true) : "ok";
         if (seq !== reloadSeq) return; // superseded by a newer reload
+        const analyzedDeps = new Map<string, string[]>();
+        if (analyzed) for (const [id, a] of analyzed) analyzedDeps.set(id, a.deps);
+        const graph = scriptGraph(
+            stored.map((s) => ({ id: s.id, name: s.meta.name, code: s.code })),
+            paramValues,
+            dataFilesSnapshot(),
+            packagesSnapshot(),
+            analyzedDeps
+        );
+        const rulesSig = JSON.stringify(
+            scripts
+                .filter((s) => s.enabled && s.meta.active && ownsAny(s, "rules"))
+                .map((s) => [s.id, s.meta.name, graph.sigs.get(s.id), s.layers ?? null])
+        );
+        const siteRulesSig = JSON.stringify(
+            scripts
+                .filter((s) => s.enabled && s.meta.active)
+                .map((s) => [s.id, s.meta.name, (s.meta.routes || []).filter(isSiteRoute)])
+                .filter(([, , rs]) => (rs as RouteMeta[]).length > 0)
+        );
+        const userScriptsSig = JSON.stringify([usStatus, debuggerOverlays, isoScripts, analyzed ? site : null]);
+        const isoSigs = new Map<string, string>();
+        for (const iso of isoScripts) isoSigs.set(iso.id, JSON.stringify([iso.routes, graph.sigs.get(iso.id), debuggerOverlays]));
+        const changedIsoIds = new Set<string>();
+        for (const [id, sig] of isoSigs) if (!prevReload || prevReload.isoSigs.get(id) !== sig) changedIsoIds.add(id);
+        if (prevReload) for (const id of prevReload.isoSigs.keys()) if (!isoSigs.has(id)) changedIsoIds.add(id);
+        const pageFacingSig = JSON.stringify([
+            getTextTypes(),
+            debuggerOverlays,
+            usStatus,
+            scripts
+                .filter((s) => s.enabled && s.meta.active)
+                .flatMap((s) => {
+                    const rs = s.meta.routes || [];
+                    const hasMain = rs.some((r) => r.kind === "onDocument" && pageWorld(r) !== "isolated");
+                    const hasOverlay = rs.some((r) => (r.kind === "onOverlay" && !isShadowOverlay(r, debuggerOverlays)) || isSiteRoute(r));
+                    const hasPageNet = rs.some((r) => isNetKind(r.kind) && effectiveStrategy(r) === "page");
+                    const hasPane = !!(s.meta.toast?.panes?.length);
+                    const isoRoutes = rs.filter((r) => (r.kind === "onDocument" && pageWorld(r) === "isolated") || isShadowOverlay(r, debuggerOverlays));
+                    if (!hasMain && !hasOverlay && !hasPageNet && !hasPane && !isoRoutes.length) return [];
+                    if (hasMain || hasOverlay || hasPageNet || hasPane) {
+                        return [[s.id, s.meta.name, graph.sigs.get(s.id), s.layers ?? null, rs, s.meta.toast?.panes ?? null]];
+                    }
+                    // onPage-only: bridge.ts only tracks isoHandlers metadata; code reloads via scoped pushIsoUpdate
+                    return [[s.id, s.meta.name, isoRoutes]];
+                }),
+        ]);
+        const rulesChanged = !prevReload || rulesSig !== prevReload.rulesSig;
+        const siteRulesChanged = !prevReload || siteRulesSig !== prevReload.siteRulesSig;
+        const userScriptsChanged = !prevReload || userScriptsSig !== prevReload.userScriptsSig;
+        const pageFacingChanged = !prevReload || pageFacingSig !== prevReload.pageFacingSig;
+        prevReload = { rulesSig, siteRulesSig, userScriptsSig, isoSigs, pageFacingSig };
+
         dlog("pipeline", "reload", { total: scripts.length, enabled: scripts.filter((x) => x.enabled).map((x) => x.meta.name) });
         const t2 = performance.now();
         extensionStrategy.reload(scripts, paramValues);
         pageStrategy.reload(scripts, paramValues);
         cdp.reload(scripts, paramValues);
         helperStrategy.reload(scripts, paramValues);
-        rulesApplied = Promise.all([rulesStrategy.reload(scripts, paramValues), siteRules.reload(scripts)]);
+        const prevRulesApplied = rulesApplied;
+        rulesApplied = Promise.all([
+            rulesChanged ? rulesStrategy.reload(scripts, paramValues) : prevRulesApplied,
+            siteRulesChanged ? siteRules.reload(scripts) : Promise.resolve(),
+        ]);
         settledSeq = seq;
         // toasts of tweaks turned off or deleted go; the others take a changed toastStyle
         const wasOn = [...toastScripts.values()].filter((x) => x.enabled).map((x) => x.id);
@@ -1422,23 +1489,30 @@ export function createPipeline(
         setSkipRoutes(scripts);
         warnRoutes(scripts, usStatus);
         userScriptCount = new Set([...isoScripts, ...site].map((x) => x.id)).size;
-        // onPage and onSite code: (un)register the user scripts (onSite: as they were if the analysis failed); open isolated worlds load again
-        void syncUserScripts(isoScripts, analyzed ? site : undefined).then(() => pushIsoUpdate());
+        // onPage and onSite code: (un)register user scripts only when registrations changed; wake only changed isolated worlds
+        if (userScriptsChanged) {
+            void syncUserScripts(isoScripts, analyzed ? site : undefined).then(() => {
+                if (changedIsoIds.size) pushIsoUpdate(changedIsoIds);
+            });
+        } else if (changedIsoIds.size) {
+            pushIsoUpdate(changedIsoIds);
+        }
 
-        // HOT RELOAD: push the new bundle to every open tab's hook so
-        // changes apply without reloading the target tab. Bridges with an
-        // open L2 port get `bundle.update` and ignore the one-shot message.
-        pushBundleUpdate(scripts.filter((x) => x.enabled).map((x) => ({ s: x.id, codeHash: contentHash(x.code) })));
-        revalidateOverlayLinks();
+        // HOT RELOAD: push the new bundle to open tabs only when page-facing state changed.
+        // Bridges with an open L2 port get `bundle.update` and ignore the one-shot message.
+        if (pageFacingChanged) {
+            pushBundleUpdate(scripts.filter((x) => x.enabled).map((x) => ({ s: x.id, codeHash: contentHash(x.code) })));
+            revalidateOverlayLinks();
+            chrome.tabs.query({}, (tabs) => {
+                for (const t of tabs) {
+                    if (t.id === undefined) continue;
+                    try {
+                        chrome.tabs.sendMessage(t.id, { type: "bundleUpdate" }, () => void (chrome.runtime as any).lastError);
+                    } catch {}
+                }
+            });
+        }
         pushPreviewUpdate(scripts.map((x) => ({ s: x.id, codeHash: contentHash(x.code) })));
-        chrome.tabs.query({}, (tabs) => {
-            for (const t of tabs) {
-                if (t.id === undefined) continue;
-                try {
-                    chrome.tabs.sendMessage(t.id, { type: "bundleUpdate" }, () => void (chrome.runtime as any).lastError);
-                } catch {}
-            }
-        });
     }
 
     const off = onScriptsChanged(() => void reload());

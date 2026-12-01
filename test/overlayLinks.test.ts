@@ -394,4 +394,23 @@ describe("the L6 ⇄ L2 relay (MV3 isolated world ⇄ overlay)", () => {
         await tick();
         expect(toBridge.map((r) => r.a.error?.name)).toEqual(["DisconnectedError"]);
     });
+
+    it("pushIsoUpdate(changedIds) only wakes isolated links whose script changed", async () => {
+        const l1 = iso();
+        const l2 = iso();
+        await l1.call("iso.load", { url: PAGE }, "s1");
+        await l2.call("iso.load", { url: PAGE }, "s2");
+        const u1 = collect(l1, "iso.update");
+        const u2 = collect(l2, "iso.update");
+
+        pushIsoUpdate(new Set(["s1"]));
+        await tick();
+        expect(u1).toHaveLength(1);
+        expect(u2).toHaveLength(0);
+
+        pushIsoUpdate(new Set(["s2"]));
+        await tick();
+        expect(u1).toHaveLength(1);
+        expect(u2).toHaveLength(1);
+    });
 });

@@ -753,9 +753,11 @@ export function pushPreviewUpdate(scripts: { s: string; codeHash: string }[]): v
     for (const p of previews) p.ep.push("bundle.update", { scripts });
 }
 
-/** scripts changed: every isolated runtime loads again (re-runs when its code changed) */
-export function pushIsoUpdate(): void {
-    for (const l of isoLinks.values()) l.ep.push("iso.update", {}, l.s!);
+/** scripts changed: reload open isolated worlds (scoped to `changedIds` when supplied) */
+export function pushIsoUpdate(changedIds?: ReadonlySet<string>): void {
+    for (const l of isoLinks.values()) {
+        if (!changedIds || (l.s && changedIds.has(l.s))) l.ep.push("iso.update", {}, l.s!);
+    }
 }
 
 /** tests: forget every link */
