@@ -308,7 +308,8 @@ export function importResolver(scriptNames: Iterable<string>, dataPaths: Iterabl
 /**
  * The ids of the scripts that import the script named `target` (or, with
  * `kind` `"data"`, the data file at that path), directly or through other
- * scripts. The target needn't exist any more (a rename's old name).
+ * scripts. The target needn't exist any more (a rename's old name). Pass
+ * several targets to get the importers of any of them in one pass.
  *
  * @param scripts The scripts to search, each with its id, name and code.
  */
@@ -321,23 +322,30 @@ export function dependantsOf<
         /** The script's source. */
         code: string;
     }
->(target: string, scripts: T[], kind: "script" | "data" = "script"): string[] {
+>(target: string | string[], scripts: T[], kind: "script" | "data" = "script"): string[] {
+    const targets = typeof target === "string" ? [target] : target;
     const names = scripts.map((s) => s.name);
-    const resolve = kind === "data" ? importResolver(names, [target]) : importResolver([...names, target]);
-    const specs = new Map(scripts.map((s) => [s.id, [...importSpecs(s.code)]]));
+    const resolve = kind === "data" ? importResolver(names, targets) : importResolver([...names, ...targets]);
+    const key = (r: ResolvedImport) => (r.kind === "data" ? "d:" + r.path.toLowerCase() : "s:" + r.name);
+    // one pass over every import, so a batch of targets costs the same as one
+    const importers = new Map<string, T[]>();
+    for (const s of scripts) {
+        for (const spec of importSpecs(s.code)) {
+            const r = resolve(s.name, spec);
+            if (!r) continue;
+            const k = key(r);
+            const list = importers.get(k);
+            if (!list) importers.set(k, [s]);
+            else if (!list.includes(s)) list.push(s);
+        }
+    }
     const found = new Set<string>();
-    const queue: ResolvedImport[] = [kind === "data" ? { kind, path: target } : { kind, name: target }];
+    const queue = targets.map((t) => key(kind === "data" ? { kind, path: t } : { kind, name: t }));
     while (queue.length) {
-        const t = queue.shift()!;
-        for (const s of scripts) {
+        for (const s of importers.get(queue.pop()!) ?? []) {
             if (found.has(s.id)) continue;
-            const hit = specs.get(s.id)!.some((spec) => {
-                const r = resolve(s.name, spec);
-                return r?.kind === "data" ? t.kind === "data" && r.path.toLowerCase() === t.path.toLowerCase() : r?.kind === "script" && t.kind === "script" && r.name === t.name;
-            });
-            if (!hit) continue;
             found.add(s.id);
-            queue.push({ kind: "script", name: s.name });
+            queue.push("s:" + s.name);
         }
     }
     return [...found];

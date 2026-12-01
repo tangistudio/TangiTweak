@@ -10,6 +10,18 @@ import { actions } from "./actions";
 
 const cls = (...names: (string | false | null | undefined)[]): string | undefined => names.filter(Boolean).join(" ") || undefined;
 
+/** a long change's step: its text and a bar (`value` null: indeterminate) */
+export function ProgressStatus({ id, progress }: { id: string; progress: { text: string; value: number | null } }) {
+    return (
+        <span id={id} className="progress-status" role="status">
+            <span className="progress-text">{progress.text}</span>
+            <span className={cls("progress-track", progress.value === null && "indeterminate")} aria-hidden="true">
+                <span className="progress-bar" style={progress.value === null ? undefined : { width: `${Math.round(progress.value * 100)}%` }} />
+            </span>
+        </span>
+    );
+}
+
 /** The Code view's toolbar: Enabled switch, typings note, status, Save, folder sync, ↗ and the layout toggles. */
 export function EditorToolbar() {
     // sync: the e2e tests (and quick double clicks) see each save state as it is set
@@ -42,12 +54,7 @@ export function EditorToolbar() {
             </span>
             {" "}
             {t.progress ? (
-                <span id="editor-progress" role="status">
-                    <span className="progress-text">{t.progress.text}</span>
-                    <span className={cls("progress-track", t.progress.value === null && "indeterminate")} aria-hidden="true">
-                        <span className="progress-bar" style={t.progress.value === null ? undefined : { width: `${Math.round(t.progress.value * 100)}%` }} />
-                    </span>
-                </span>
+                <ProgressStatus id="editor-progress" progress={t.progress} />
             ) : (
                 <span id="editor-status" className={[status.cls, status.onClick && "clickable"].filter(Boolean).join(" ")} onClick={() => status.onClick?.()}>
                     {status.text}

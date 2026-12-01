@@ -113,6 +113,7 @@ describe("dependants and missing imports through folders and data files", () => 
         expect(dependantsOf("mock/rate-limits.json", s, "data").sort()).toEqual(["a", "c", "h"]);
         expect(dependantsOf("Other.json", s, "data")).toEqual(["b"]);
         expect(dependantsOf("mock/helpers", s)).toEqual(["a"]);
+        expect(dependantsOf(["mock/rate-limits.json", "Other.json"], s, "data").sort()).toEqual(["a", "b", "c", "h"]);
     });
     it("counts a picked script's data files as dependencies", () => {
         const items = [

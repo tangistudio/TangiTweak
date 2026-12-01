@@ -403,6 +403,12 @@ describe("settings dialog", () => {
         expect($("#btn-vscode").textContent).toBe("Sync In Progress");
         expect(($("#btn-vscode") as HTMLButtonElement).disabled).toBe(true);
         expect($("#btn-folder-disconnect")).toBeNull();
+        // the progress shows in Settings itself (the toolbar's is behind the dialog)
+        const { toolbar } = await import("../src/ui/state/toolbar");
+        expect($("#folder-sync-progress").textContent).toBe("Starting…");
+        await act(async () => void (toolbar.progress = { text: "Reading 3 of 9 files", value: 3 / 9 }));
+        expect($("#folder-sync-progress").textContent).toBe("Reading 3 of 9 files");
+        await act(async () => void (toolbar.progress = null));
         fireEvent.click($("#btn-folder-cancel"));
         expect(folderCancel).toHaveBeenCalledTimes(1);
         await act(async () => void (settings.folder.syncing = "cancelling"));

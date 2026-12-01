@@ -22,11 +22,12 @@ const store: Record<string, any> = {};
     runtime: { lastError: undefined, sendMessage: () => {} },
 };
 
+let compileGate: Promise<unknown> = Promise.resolve();
 // compileForStorage is mocked per-test; saveScript imports it directly
 const compileResult: any = { meta: { active: true, name: "x", match: ["*://*/*"], routes: [{ kind: "onRequest", index: 0, url: ["*://*/*"], exclude: [] }] }, paramDefs: { p: { type: "number", default: 1 } }, error: null };
 vi.mock("../src/background/compileHost", () => ({
     compileForStorage: () => Promise.resolve(structuredClone(compileResult)),
-    compileManyForStorage: (items: any[]) => Promise.resolve(new Map(items.map((x) => [x.id, structuredClone(compileResult)]))),
+    compileManyForStorage: (items: any[]) => compileGate.then(() => new Map(items.map((x) => [x.id, structuredClone(compileResult)]))),
     SANDBOX_COMPILE_FAILED: "sandbox compile failed",
 }));
 
@@ -83,5 +84,23 @@ describe("saveScript sandbox-failure resilience", () => {
         await new Promise((r) => setTimeout(r, 50));
         expect((await getScriptProblems()).has(entry.id)).toBe(false);
         void mid;
+    });
+
+    it("an aborted saveScriptsBatch rejects mid-compile and stores nothing", async () => {
+        compileGate = new Promise(() => {}); // a compile that never ends
+        const ctl = new AbortController();
+        const saving = saveScriptsBatch([{ id: newId(), name: "a", code: "x" }], ctl.signal);
+        await new Promise((r) => setTimeout(r, 20));
+        ctl.abort(new DOMException("cancelled", "AbortError"));
+        await expect(saving).rejects.toThrow("cancelled");
+        expect(Object.keys(store.resScripts ?? {})).toEqual([]);
+        compileGate = Promise.resolve();
+    });
+
+    it("saveScriptsBatch of thousands of scripts finds dependants quickly", async () => {
+        const batch = Array.from({ length: 4000 }, (_, i) => ({ id: "s" + i, name: "f/m" + i, code: `import "./m${(i + 1) % 10}";` }));
+        const t0 = performance.now();
+        await saveScriptsBatch(batch);
+        expect(performance.now() - t0).toBeLessThan(2000);
     });
 });
