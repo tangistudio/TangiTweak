@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { syncUserScripts, runSiteUnits, userScriptsStatus, onUserScriptsStatus, resetUserScripts, ISO_WORLD_CSP } from "../src/background/userScripts";
+import { syncUserScripts, runSiteUnits, runIsoScriptsInTab, userScriptsStatus, onUserScriptsStatus, resetUserScripts, ISO_WORLD_CSP } from "../src/background/userScripts";
 import { debuggerFriendly, debuggerPanesProblem, userScriptsProblem, USER_SCRIPTS_PROBLEM } from "../src/shared/userScriptsStatus";
 import type { RouteMeta } from "../src/shared/route";
 
@@ -202,6 +202,36 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         m.registered.set("wt-main-s1", { id: "wt-main-s1" });
         await syncUserScripts([{ id: "s1", routes: [route("https://a.example/*")] }], []);
         expect([...m.registered.keys()]).toEqual(["tt-iso-s1"]);
+    });
+
+    it("runIsoScriptsInTab injects registered isolated runtimes into an already-open tab and tolerates per-script errors", async () => {
+        const m = mockChrome();
+        m.us.execute = vi
+            .fn()
+            .mockRejectedValueOnce(new Error("frame closed"))
+            .mockResolvedValue([]);
+        await syncUserScripts([
+            { id: "s1", routes: [route("https://a.example/*")] },
+            { id: "s2", routes: [route("https://b.example/*")] },
+        ]);
+        await runIsoScriptsInTab(42);
+        expect(m.us.execute).toHaveBeenCalledTimes(2);
+        expect(m.us.execute.mock.calls.map(([a]: any) => ({ target: a.target, world: a.world, worldId: a.worldId, injectImmediately: a.injectImmediately }))).toEqual([
+            { target: { tabId: 42, allFrames: true }, world: "USER_SCRIPT", worldId: "s1", injectImmediately: true },
+            { target: { tabId: 42, allFrames: true }, world: "USER_SCRIPT", worldId: "s2", injectImmediately: true },
+        ]);
+        expect(m.us.execute.mock.calls[1][0].js[0].code).toContain('"s":"s2"');
+        expect(m.us.execute.mock.calls[1][0].js[0].code.endsWith("\n/*isolated runtime*/")).toBe(true);
+
+        // pre-Chrome 133 (shared USER_SCRIPT world, no worldId) and missing execute (no-op)
+        resetUserScripts();
+        const old = mockChrome({ perWorld: false });
+        old.us.execute = vi.fn(async () => []);
+        await syncUserScripts([{ id: "s1", routes: [route("https://a.example/*")] }]);
+        await runIsoScriptsInTab(7);
+        expect(old.us.execute.mock.calls[0][0].worldId).toBeUndefined();
+        delete old.us.execute;
+        await expect(runIsoScriptsInTab(7)).resolves.toBeUndefined();
     });
 
     it("the Problems text says how to turn them on", () => {

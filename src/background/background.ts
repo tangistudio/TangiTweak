@@ -22,7 +22,7 @@ import { createBadgeCounter, badgeLook, withToastDot, BADGE_WARN } from "./badge
 import { onUnreadToastsChanged, unreadToastTabs } from "./engine/toastCenter";
 import { frameHasHook } from "../shared/missedTap";
 import { tabStatus, TAB_NOTICE, type TabStatus } from "../shared/tabStatus";
-import { onUserScriptsStatus, userScriptsStatus } from "./userScripts";
+import { onUserScriptsStatus, runIsoScriptsInTab, userScriptsStatus } from "./userScripts";
 import { USER_SCRIPTS_NOTICE } from "../shared/userScriptsStatus";
 import { actionIconView, createBusyIndicator } from "./busyIcon";
 import { onBusyChange } from "./engine/busy";
@@ -53,7 +53,7 @@ const onHelperPermission = (p: chrome.permissions.Permissions) => {
 chrome.permissions?.onAdded?.addListener(onHelperPermission);
 chrome.permissions?.onRemoved?.addListener(onHelperPermission);
 
-createPipeline(extensionStrategy, pageStrategy, debuggerStrategy, helperStrategy, new RulesStrategy(), updateTabBadge, noteRequestForBadge);
+const pipeline = createPipeline(extensionStrategy, pageStrategy, debuggerStrategy, helperStrategy, new RulesStrategy(), updateTabBadge, noteRequestForBadge);
 
 // ---- local helper controls for the Editor ----
 chrome.runtime.onMessage.addListener((msg: any, _s, sendResponse) => {
@@ -273,6 +273,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     clearTab(tabId);
     badge.forget(tabId);
     tabNotices.delete(tabId);
+    attemptedBootstrap.delete(tabId);
+    bootstrapping.delete(tabId);
     saveBadge();
 });
 
@@ -357,13 +359,39 @@ chrome.runtime.onMessage.addListener((msg: any, _s, sendResponse) => {
 
 // tabs TangiTweak isn't running in (see tabStatus.ts): a "!" badge, explained in the popup
 const tabNotices = new Map<number, Exclude<TabStatus, "ok">>();
+/** tabs we already tried attaching to for their current document (cleared on load/close/permission grant) */
+const attemptedBootstrap = new Set<number>();
+const bootstrapping = new Set<number>();
+async function bootstrapTab(tabId: number): Promise<boolean> {
+    if (attemptedBootstrap.has(tabId) || bootstrapping.has(tabId)) return false;
+    const sc = (chrome as any).scripting;
+    if (typeof sc?.executeScript !== "function") return false;
+    attemptedBootstrap.add(tabId);
+    bootstrapping.add(tabId);
+    try {
+        // hook first in MAIN world (a tab from before an extension reload keeps its hook and revives on status)
+        await sc.executeScript({ target: { tabId, allFrames: true }, files: ["hook.js"], world: "MAIN" }).catch(() => {});
+        await sc.executeScript({ target: { tabId, allFrames: true }, files: ["bridge.js"] });
+        // isolated onPage runtimes didn't run at document_start either: inject once initial registrations finish
+        void pipeline.ready.then(() => runIsoScriptsInTab(tabId)).catch(() => {});
+        return true;
+    } catch (e: any) {
+        dlogLevel("bg", "debug", `bootstrapping tab ${tabId} failed: ${e?.message || e}`);
+        return false;
+    } finally {
+        bootstrapping.delete(tabId);
+    }
+}
 const hasSiteAccess = (origin: string) =>
     new Promise<boolean>((resolve) => {
         if (!chrome.permissions?.contains) return resolve(true);
         chrome.permissions.contains({ origins: [origin + "/*"] }, (ok) => resolve(!chrome.runtime.lastError && ok !== false));
     });
-async function checkTab(tabId: number, tab: chrome.tabs.Tab | undefined): Promise<TabStatus> {
-    const s = await tabStatus(tab, () => frameHasHook(chrome.tabs, () => chrome.runtime.lastError, tabId), hasSiteAccess);
+async function checkTab(tabId: number, tab: chrome.tabs.Tab | undefined, attach = false): Promise<TabStatus> {
+    let s = await tabStatus(tab, () => frameHasHook(chrome.tabs, () => chrome.runtime.lastError, tabId), hasSiteAccess);
+    if (s === "reload" && attach && !tab?.discarded && (await bootstrapTab(tabId))) {
+        s = await tabStatus(tab, () => frameHasHook(chrome.tabs, () => chrome.runtime.lastError, tabId), hasSiteAccess);
+    }
     if (s === "ok") tabNotices.delete(tabId);
     else tabNotices.set(tabId, s);
     return s;
@@ -371,7 +399,7 @@ async function checkTab(tabId: number, tab: chrome.tabs.Tab | undefined): Promis
 chrome.runtime.onMessage.addListener((msg: any, _s, sendResponse) => {
     if (msg?.type !== "tabStatus" || typeof msg.tabId !== "number") return false;
     tabsGet(msg.tabId).then(async (tab) => {
-        sendResponse(await checkTab(msg.tabId, tab));
+        sendResponse(await checkTab(msg.tabId, tab, true));
         void updateTabBadge(msg.tabId, tab?.url);
     });
     return true;
@@ -401,21 +429,28 @@ async function updateAllTabs(reread = true, check = false): Promise<void> {
     for (const tab of await tabsQueryAll()) {
         const id = tab.id;
         if (id === undefined) continue;
-        if (check) void checkTab(id, tab).then(() => updateTabBadge(id, tab.url));
+        if (check) void checkTab(id, tab, true).then(() => updateTabBadge(id, tab.url));
         else void updateTabBadge(id, tab.url);
     }
 }
 
 chrome.tabs.onActivated.addListener(({ tabId }) => {
     tabsGet(tabId).then(async (tab) => {
-        await checkTab(tabId, tab);
+        await checkTab(tabId, tab, true);
         await updateTabBadge(tabId, tab?.url);
     });
 });
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
-    if (info.status === "loading") tabNotices.delete(tabId);
-    if (info.status === "complete") void checkTab(tabId, tab).then(() => updateTabBadge(tabId, tab.url));
+    if (info.status === "loading") {
+        tabNotices.delete(tabId);
+        attemptedBootstrap.delete(tabId);
+    }
+    if (info.status === "complete") void checkTab(tabId, tab, true).then(() => updateTabBadge(tabId, tab.url));
     else if (info.url !== undefined) void updateTabBadge(tabId, tab.url);
+});
+chrome.permissions?.onAdded?.addListener(() => {
+    attemptedBootstrap.clear();
+    void updateAllTabs(false, true);
 });
 onScriptsChanged(() => void updateAllTabs());
 onUnreadToastsChanged(() => void updateAllTabs(false));
