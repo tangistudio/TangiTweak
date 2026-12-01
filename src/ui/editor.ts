@@ -1672,6 +1672,8 @@ async function folderButtonClicked(): Promise<void> {
         }
         return;
     }
+    // a busy editor runs queued clicks late: one picker at a time
+    if (fsBridge.isPicking()) return;
     try {
         // the first sync can take a while: flag Folder path now, not when it ends
         await fsBridge.openFolder(async (path) => {
@@ -1682,6 +1684,12 @@ async function folderButtonClicked(): Promise<void> {
         if (e?.name === "AbortError") {
             managerLog(settings.folder.syncing ? "folder sync cancelled" : "folder pick cancelled", "warn");
             if (settings.folder.syncing) status("folder sync cancelled");
+            await checkFolderPath();
+            return;
+        }
+        if (e?.name === "NotAllowedError") {
+            // the click was handled too late (the editor was busy): Chrome only opens a picker right after one
+            managerLog("the folder picker didn't open because the editor was busy. Try again", "warn");
             await checkFolderPath();
             return;
         }
@@ -2301,6 +2309,9 @@ function installMonacoTrace(): void {
     window.addEventListener("error", (e) => {
         // benign: a resize callback changed layout, notifications deferred a frame
         if (/^ResizeObserver loop/.test(e.message)) return;
+        // Monaco's leak heuristic: every model listens to its language service,
+        // so a folder of 200+ files trips it without leaking anything
+        if (/potential listener LEAK detected/.test(e.message)) return navLog(`Monaco: ${e.message}`);
         navLog(`window error: ${e.message}`, "error");
     });
     window.addEventListener("unhandledrejection", (e) => {

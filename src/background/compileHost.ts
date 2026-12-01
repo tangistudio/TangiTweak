@@ -248,14 +248,42 @@ export async function analyzeScripts(scripts: { id: string; name: string; code: 
     return out;
 }
 
+// Same scripts, same params: callers share one sandbox pass. After an
+// extension reload every open frame asks for its bundle at once (100+ in a
+// busy profile), and each ran a full analyze before the first one cached it.
+const analyzing = new Map<string, Promise<Map<string, Analyzed>>>();
+
 /** analyzeScripts, every script as it compiles on its own (before bundle roles) */
 async function analyzeUngated(scripts: { id: string; name: string; code: string; updatedAt: number }[], paramValues?: ParamValues): Promise<Map<string, Analyzed>> {
-    const out = new Map<string, Analyzed>();
-    if (!scripts.length) return out;
+    if (!scripts.length) return new Map();
     // imports resolve by name (relative paths) and into the data files
     const dataFiles = await ensureDataFiles();
     await ensurePackages(scripts);
     const pkgs = packagesSnapshot();
+    const key =
+        JSON.stringify(paramValues ?? null) +
+        "." +
+        dataFilesSig() +
+        "." +
+        packagesSig() +
+        "|" +
+        scripts.map((s) => `${s.id}:${s.updatedAt}:${s.name}:${s.code.length}`).join(",");
+    let run = analyzing.get(key);
+    if (!run) {
+        run = analyzeNow(scripts, paramValues, dataFiles, pkgs).finally(() => analyzing.delete(key));
+        analyzing.set(key, run);
+    }
+    // each caller gets its own copy: analyzeScripts gates the entries in place
+    return new Map(await run);
+}
+
+async function analyzeNow(
+    scripts: { id: string; name: string; code: string; updatedAt: number }[],
+    paramValues: ParamValues | undefined,
+    dataFiles: DataFileSource[],
+    pkgs: ReturnType<typeof packagesSnapshot>
+): Promise<Map<string, Analyzed>> {
+    const out = new Map<string, Analyzed>();
     const cached = await readAnalyzeCache();
     const cachedDeps = new Map<string, string[]>();
     if (cached) {
@@ -316,18 +344,24 @@ async function readAnalyzeCache(): Promise<AnalyzeCache | null> {
     }
 }
 
+let persistChain: Promise<void> = Promise.resolve();
+
 async function persistAnalyzeCache(entries: { id: string; closureSig: string; analyzed: Analyzed }[]): Promise<void> {
-    try {
-        // keyed by script id; each write overwrites that id's older entry
-        const cached = (await readAnalyzeCache()) ?? {};
-        for (const e of entries) cached[e.id] = { closureSig: e.closureSig, analyzed: e.analyzed };
-        // bound growth: drop ids not seen in a while (keep ≤ 200)
-        const ids = Object.keys(cached);
-        if (ids.length > 200) for (const id of ids.slice(0, ids.length - 200)) delete cached[id];
-        await chrome.storage.session.set({ [ANALYZE_CACHE_KEY]: cached });
-    } catch (e: any) {
-        dlogLevel("compile", "warn", `analyze cache write failed: ${e?.message || e}`);
-    }
+    const next = persistChain.then(async () => {
+        try {
+            // keyed by script id; each write overwrites that id's older entry
+            const cached = (await readAnalyzeCache()) ?? {};
+            for (const e of entries) cached[e.id] = { closureSig: e.closureSig, analyzed: e.analyzed };
+            // bound growth while comfortably fitting large synced folders (250+ scripts)
+            const ids = Object.keys(cached);
+            if (ids.length > 1000) for (const id of ids.slice(0, ids.length - 1000)) delete cached[id];
+            await chrome.storage.session.set({ [ANALYZE_CACHE_KEY]: cached });
+        } catch (e: any) {
+            dlogLevel("compile", "warn", `analyze cache write failed: ${e?.message || e}`);
+        }
+    });
+    persistChain = next.catch(() => {});
+    return next;
 }
 
 /**
