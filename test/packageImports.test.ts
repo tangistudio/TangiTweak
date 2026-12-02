@@ -217,6 +217,24 @@ describe("downloading a package's module graph", () => {
         expect(unpkg.calls).toEqual([]);
     });
 
+    it("a graph an older resolver stored retries its failed nested requires on a plain ensure, once", async () => {
+        const code = ["cond-user@1.0.0"];
+        await ensure(await bg(), code);
+        const user = "https://unpkg.com/cond-user@1.0.0/index.js";
+        // stored before the resolver could map it (a "#" import, say): only an importer's save retried it
+        delete store[PACKAGE_MODULES_KEY].v;
+        store[PACKAGE_MODULES_KEY].modules[user].requires["cond-lib/is-dev"] = `!cannot import "#is-dev": not a package name`;
+        let p = await bg();
+        expect(await ensure(p, code)).toBe(true);
+        expect(p.packagesSnapshot().modules[user].requires["cond-lib/is-dev"]).toBe("https://unpkg.com/cond-lib@1.0.0/prod.mjs");
+        // a failure the current resolver stored stays until a save
+        store[PACKAGE_MODULES_KEY].modules[user].requires["cond-lib/is-dev"] = `!cannot import "cond-lib/is-dev" (required by ${user}): HTTP 404`;
+        p = await bg();
+        unpkg.calls.length = 0;
+        expect(await ensure(p, code)).toBe(false);
+        expect(unpkg.calls).toEqual([]);
+    });
+
     it("a library's require of a Node.js built-in or a missing file throws a clear error only when run", async () => {
         const p = await bg();
         await ensure(p, ["builtin-lib@1.0.0", "nested-fail@1.0.0"]);

@@ -13,6 +13,7 @@ its section below.
 
 ### Fixed
 
+- **A package import that failed before an update now gets another try.** A failure stored by an older version used to stay until you saved the file that imports the package, so saving a different file of the tweak kept the old error. Now the first compile after the update retries it once.
 - **Packages that use `#` subpath imports now load.** A package such as `vfile` (used by unified and remark) maps internal names like `#minpath` in its package.json `imports`. The download failed with `cannot import "#minpath": not a package name`. These now resolve, picking the browser build.
 - **Named imports from a package without TypeScript declarations type-check.** `import { jiraToMd } from "…"` reported `has no exported member` when the package ships no types. Default, named and namespace imports are now all `any`. Packages stored with the old stub get their typings fetched again.
 - **Calling an imported callable object works.** Libraries such as unified export a callable object that isn't a plain function. Calling it threw `….call is not a function`.

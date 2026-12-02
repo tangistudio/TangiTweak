@@ -68,8 +68,18 @@ const MAX_TYPINGS_FILES = 500;
 const MAX_TYPINGS_BYTES = 10 * 1024 * 1024;
 const RETRY_MS = 60000;
 const CONCURRENCY = 8;
+/**
+ * The version of the nested require resolution. Bump it when that
+ * resolution improves: the nested requires an older version failed get
+ * one retry on the next ensure (otherwise only a save of the script that
+ * imports the package retries them).
+ */
+const RESOLVER_FORMAT = 2;
 
 let state: { aliases: Record<string, string>; modules: Record<string, PackageModule> } = { aliases: {}, modules: {} };
+/** stored modules with a nested require an older resolver failed */
+let stale = new Set<string>();
+const storedState = () => ({ ...state, v: stale.size ? 0 : RESOLVER_FORMAT });
 let typings: StoredTypings = { files: {}, tops: {} };
 let loaded: Promise<void> | null = null;
 /** package URLs whose download failed (not stored: retried) */
@@ -125,6 +135,9 @@ export function loadPackages(force = false): Promise<void> {
         loaded = storageGet([PACKAGE_MODULES_KEY, PACKAGE_TYPINGS_KEY]).then((d) => {
             const m = d[PACKAGE_MODULES_KEY];
             state = { aliases: m?.aliases || {}, modules: m?.modules || {} };
+            stale = new Set(
+                m?.v === RESOLVER_FORMAT ? [] : Object.keys(state.modules).filter((u) => Object.values(state.modules[u].requires).some((r) => r.startsWith("!") && !isBuiltinFailure(r)))
+            );
             const t = d[PACKAGE_TYPINGS_KEY];
             typings = { files: t?.files || {}, tops: t?.tops || {} };
             if (t && t.v !== TYPINGS_FORMAT) typings = withoutStubs(typings);
@@ -329,7 +342,7 @@ function unresolved(mod: PackageModule, spec: string, fallbacks: Fallbacks | und
 
 /** does a stored package's module graph have a nested require to resolve (again)? */
 function hasUnresolved(url: string, fallbacks: Fallbacks | undefined, retry: boolean): boolean {
-    for (const u of packageClosure(state, [url])) if (Object.keys(state.modules[u].requires).some((s) => unresolved(state.modules[u], s, fallbacks, retry))) return true;
+    for (const u of packageClosure(state, [url])) if (Object.keys(state.modules[u].requires).some((s) => unresolved(state.modules[u], s, fallbacks, retry || stale.has(u)))) return true;
     return false;
 }
 
@@ -476,6 +489,7 @@ async function ensureUrls(tops: string[], opts?: { retry?: boolean }, fallbacks?
                         const modules = { ...state.modules };
                         for (const [m, mod] of Object.entries(own.modules)) modules[m] = modules[m] ? { js: mod.js, requires: { ...modules[m].requires, ...mod.requires } } : mod;
                         state = { aliases: { ...state.aliases, ...own.aliases }, modules };
+                        for (const m of Object.keys(own.modules)) stale.delete(m);
                         rebuildSnapshot();
                         failed.delete(u);
                         dlogLevel("packages", "info", `downloaded ${u}`);
@@ -487,7 +501,7 @@ async function ensureUrls(tops: string[], opts?: { retry?: boolean }, fallbacks?
                     }
                 })
             );
-            if (Object.keys(into.modules).length || Object.keys(into.aliases).length) await storageSet({ [PACKAGE_MODULES_KEY]: state });
+            if (Object.keys(into.modules).length || Object.keys(into.aliases).length) await storageSet({ [PACKAGE_MODULES_KEY]: storedState() });
             rebuildSnapshot();
             return true;
         }).finally(() => {
@@ -533,7 +547,8 @@ export async function prunePackages(items: Iterable<ImportingScript>): Promise<v
         const aliases = Object.fromEntries(Object.entries(state.aliases).filter(([, f]) => keep.has(f)));
         const dropped = Object.keys(state.modules).length - Object.keys(modules).length + Object.keys(state.aliases).length - Object.keys(aliases).length;
         state = { aliases, modules };
-        if (dropped) await storageSet({ [PACKAGE_MODULES_KEY]: state });
+        for (const u of stale) if (!keep.has(u)) stale.delete(u);
+        if (dropped) await storageSet({ [PACKAGE_MODULES_KEY]: storedState() });
         rebuildSnapshot();
     });
     await (typingsChain = typingsChain.then(async () => {
