@@ -180,6 +180,19 @@ describe("downloading a package's module graph", () => {
         expect(exportsFile({ main: "x.js" }, "a")).toBeUndefined();
     });
 
+    it("a package's own `#` subpath imports resolve through its package.json `imports` (browser over node)", async () => {
+        const p = await bg();
+        await ensure(p, ["cond-lib@1.0.0/hash"]);
+        const pkgs = p.packagesSnapshot();
+        expect(makePackageLoader(pkgs)("https://unpkg.com/cond-lib@1.0.0/hash")).toEqual({ impl: "browser", gap: 7 });
+    });
+
+    it("an imported callable without Function.prototype (unified's processor) is called like native ESM does", async () => {
+        const p = await bg();
+        await ensure(p, ["cond-lib@1.0.0/uses-callable.mjs"]);
+        expect(makePackageLoader(p.packagesSnapshot())("https://unpkg.com/cond-lib@1.0.0/uses-callable.mjs").out).toBe("called");
+    });
+
     it("a save retries a stored package's failed nested requires (a download from before a fix, a flaky one)", async () => {
         const top = "https://unpkg.com/cond-user@1.0.0";
         const code = ["cond-user@1.0.0"];
@@ -488,7 +501,7 @@ describe("package typings", () => {
         const t = await typingsOf("cjs-lib@2.0.0", "umd-lib@1.0.0");
         expect(t.files["unpkg.com/@types/cjs-lib@2.0.1/index.d.ts"]).toContain("shout(s: string): string");
         expect(JSON.parse(t.files["unpkg.com/cjs-lib@2.0.0/package.json"]).types).toBe("../@types/cjs-lib@2.0.1/index.d.ts");
-        expect(t.files["unpkg.com/umd-lib@1.0.0/index.d.ts"]).toMatch(/no TypeScript declarations[\s\S]*export = mod/);
+        expect(t.files["unpkg.com/umd-lib@1.0.0/index.d.ts"]).toMatch(/no TypeScript declarations[\s\S]*declare module "https:\/\/unpkg\.com\/umd-lib@1\.0\.0";/);
         expect(JSON.parse(t.files["unpkg.com/umd-lib@1.0.0/package.json"]).types).toBe("./index.d.ts");
     });
 

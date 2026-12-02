@@ -49,6 +49,8 @@ import {
     typesCandidates,
     typesPackageName,
     typingsStub,
+    importsTarget,
+    plainImportCalls,
     type PackageModule,
     type PackageModules,
     type PackageStatus,
@@ -299,7 +301,7 @@ function toCommonJs(url: string, text: string): string {
     if (/\.css$/i.test(path)) return `__ttStyle(${JSON.stringify(text)}, ${JSON.stringify(url)});`;
     if (!isEsModule(text)) return text;
     const meta = text.replace(/\bimport\.meta\.url\b/g, JSON.stringify(url)).replace(/\bimport\.meta\b/g, `({ url: ${JSON.stringify(url)} })`);
-    return transform(meta, { transforms: ["imports"], filePath: url, disableESTransforms: true }).code;
+    return plainImportCalls(transform(meta, { transforms: ["imports"], filePath: url, disableESTransforms: true }).code);
 }
 
 /** the ranges the importing tweaks give a Node.js built-in a package requires without depending on it */
@@ -374,6 +376,12 @@ async function downloadGraph(top: string, into: { aliases: Record<string, string
     };
     /** `builtinRange`: a Node.js built-in's fallback (the tweak's own dependency of that name, Browserify's convention) */
     const resolveNested = async (spec: string, from: string, builtinRange?: string): Promise<string> => {
+        if (spec.startsWith("#")) {
+            const own = parsePackageUrl(from);
+            const target = typeof own === "string" ? undefined : importsTarget(await packageJson(own.name, own.version), spec);
+            if (!target || typeof own === "string") throw new Error(`cannot import "${spec}": its package.json "imports" doesn't map it`);
+            return target.startsWith("./") ? fetchModule(`${packageRoot(own)}/${target.slice(2)}`) : resolveNested(target, from);
+        }
         const c = classifyNested(spec.replace(/^node:/, ""), from);
         if ("error" in c) throw new Error(c.error);
         if ("url" in c) return fetchModule(c.url);
@@ -722,10 +730,12 @@ async function crawlTypings(top: string, existing: Record<string, string>): Prom
     const dir = dirOf(p);
     const entry = await entryFor(p.name, p.version, p.sub);
     while (pending.size) await Promise.all([...pending]);
+    // the stub declares the URLs an import resolving to it can have: the requested one and the pinned one
+    const stub = typingsStub(top, `${PACKAGE_ORIGIN}${p.name}@${p.version}${p.sub ? `/${p.sub}` : ""}`);
     if (!p.sub) {
-        if (!entry) add(`${dir}/index.d.ts`, typingsStub(top));
+        if (!entry) add(`${dir}/index.d.ts`, stub);
         pointer(dir, { name: p.name, version: p.version }, entry ?? `${dir}/index.d.ts`);
-    } else if (!entry) add(`${dir}/${stubPath(p.sub)}`, typingsStub(top));
+    } else if (!entry) add(`${dir}/${stubPath(p.sub)}`, stub);
     else if (!naturalDeclaration(p.sub).some((n) => `${dir}/${n}` === entry)) pointer(`${dir}/${p.sub}`, {}, entry);
     for (const [name, d] of deps) pointer(`node_modules/${name}`, { name, version: d.version }, d.types);
     // a range URL (a bundle's bare import) points at what its pinned version gives

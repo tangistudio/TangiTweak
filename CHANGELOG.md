@@ -11,6 +11,12 @@ its section below.
 
 - **The log survives browser crashes and extension restarts.** The background now saves its Log and debug lines (the newest 5000) as they happen. The diagnostics report has a new **Saved log** section with the lines from before the extension last restarted or the browser crashed. Clearing the Log clears it too. On Chrome this also keeps the lines that used to vanish when the background went idle.
 
+### Fixed
+
+- **Packages that use `#` subpath imports now load.** A package such as `vfile` (used by unified and remark) maps internal names like `#minpath` in its package.json `imports`. The download failed with `cannot import "#minpath": not a package name`. These now resolve, picking the browser build.
+- **Named imports from a package without TypeScript declarations type-check.** `import { jiraToMd } from "…"` reported `has no exported member` when the package ships no types. Default, named and namespace imports are now all `any`. Packages stored with the old stub get their typings fetched again.
+- **Calling an imported callable object works.** Libraries such as unified export a callable object that isn't a plain function. Calling it threw `….call is not a function`.
+
 ## [0.43.0-alpha] - 2026-12-01
 
 ### Added

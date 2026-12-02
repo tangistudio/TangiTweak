@@ -30,6 +30,7 @@ import { transform } from "sucrase";
 import { jsxImportSource } from "./builtinSpecs";
 import { setTranspiler } from "./compile";
 import { dlogLevel } from "./debugLog";
+import { plainImportCalls } from "./packageImports";
 
 /**
  * Rewrites `import.meta` MetaProperty AST nodes to `({hot:module.hot})` while
@@ -74,10 +75,10 @@ function rewriteImportMeta(js: string): string {
 
 setTranspiler((code) => {
     try {
-        return rewriteImportMeta(transform(code, { transforms: ["typescript", "jsx", "imports"], jsxRuntime: "automatic", jsxImportSource: jsxImportSource(code), production: true, disableESTransforms: true }).code);
+        return rewriteImportMeta(plainImportCalls(transform(code, { transforms: ["typescript", "jsx", "imports"], jsxRuntime: "automatic", jsxImportSource: jsxImportSource(code), production: true, disableESTransforms: true }).code));
     } catch {}
     try {
-        return rewriteImportMeta(transform(code, { transforms: ["typescript", "imports"], disableESTransforms: true }).code);
+        return rewriteImportMeta(plainImportCalls(transform(code, { transforms: ["typescript", "imports"], disableESTransforms: true }).code));
     } catch (e: any) {
         // The script's error (Problems view) carries the syntax error and its line.
         dlogLevel("compile", "debug", "TS transpile failed (a syntax error — see the Problems view)");

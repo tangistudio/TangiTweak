@@ -32,12 +32,12 @@ import { add as add2 } from "https://unpkg.com/esm-lib@1.0.0/math.js";
 import { go } from "https://unpkg.com/exp-lib@1.0.0";
 import { sub } from "https://unpkg.com/exp-lib@1.0.0/sub";
 import { shout } from "https://unpkg.com/cjs-lib@2.0.0";
-import untyped from "https://unpkg.com/umd-lib@1.0.0";
+import untyped, { named } from "https://unpkg.com/umd-lib@1.0.0";
 const a: number = twice(add(1, add2(2, sub)));
 const b: string = add(1, 2);
 const c: string = go().upper(shout("x")) + EXP_LIB_GLOBAL;
 const d: number = shout("x");
-untyped.anything(a, b, c, d);
+untyped.anything(a, b, c, d, named);
 `;
 /** the two type errors SCRIPT has: line (1-based) and code */
 const EXPECTED = [
@@ -108,7 +108,7 @@ describe("package import typings", () => {
     });
 
     it("a bundle's bare imports resolve in the editor through its package.json dependencies", async () => {
-        const data = [{ path: "t/package.json", text: JSON.stringify({ name: "t", tangitweak: {}, dependencies: { "esm-lib": "^1.0.0", "exp-lib": "1.0.0", "cjs-lib": "^2.0.0" } }) }];
+        const data = [{ path: "t/package.json", text: JSON.stringify({ name: "t", tangitweak: {}, dependencies: { "esm-lib": "^1.0.0", "exp-lib": "1.0.0", "cjs-lib": "^2.0.0", "umd-lib": "^1.0.0" } }) }];
         const code = `import twice, { add } from "esm-lib";
 import { add as add2 } from "esm-lib/math.js";
 import { sub } from "exp-lib/sub";
@@ -116,6 +116,8 @@ import { shout } from "cjs-lib";
 const a: number = twice(add(1, add2(2, sub)));
 const b: string = shout("x");
 const c: number = shout("x");
+import untyped, { named } from "umd-lib";
+untyped(named);
 `;
         const script = { name: "t/index", code };
         await p.ensurePackages([script], { data });

@@ -102,7 +102,7 @@ export interface StoredTypings {
  * improves: the background then drops the packages stored as stubs
  * ({@link withoutStubs}) so they get another try.
  */
-export const TYPINGS_FORMAT = 2;
+export const TYPINGS_FORMAT = 3;
 
 /**
  * Removes the packages stored as stubs ({@link typingsStub}) from stored
@@ -112,7 +112,7 @@ export const TYPINGS_FORMAT = 2;
  * @returns A copy without them; its `v` is left out.
  */
 export function withoutStubs(t: StoredTypings): StoredTypings {
-    const stub = (p: string) => t.files[p]?.startsWith(STUB_HEADER);
+    const stub = (p: string) => isTypingsStub(t.files[p]);
     const tops = Object.fromEntries(Object.entries(t.tops).filter(([, ps]) => !ps.some(stub)));
     const used = new Set(Object.values(tops).flat());
     return { files: Object.fromEntries(Object.entries(t.files).filter(([p]) => used.has(p))), tops };
@@ -475,10 +475,10 @@ function exportsTypesWith(v: any, accept: (condition: string) => boolean): strin
     return undefined;
 }
 
-/** The `exports` entry for subpath `"."` or `"./sub"`: exact keys first, then patterns with one `*`. */
+/** The `exports` entry for subpath `"."` or `"./sub"` (or the `imports` one for `"#x"`): exact keys first, then patterns with one `*`. */
 function exportsEntry(exp: any, key: string): any {
     if (exp === undefined || exp === null) return undefined;
-    const isMap = typeof exp === "object" && !Array.isArray(exp) && Object.keys(exp).some((k) => k.startsWith("."));
+    const isMap = typeof exp === "object" && !Array.isArray(exp) && Object.keys(exp).some((k) => k.startsWith(".") || k.startsWith("#"));
     if (!isMap) return key === "." ? exp : undefined;
     if (key in exp) return exp[key];
     for (const [k, v] of Object.entries(exp)) {
@@ -504,24 +504,36 @@ const RUN_CONDITIONS = new Set(["browser", "production", "import", "module", "re
  * @returns The path inside the package or undefined when `exports` doesn't map it.
  */
 export function exportsFile(pkg: any, sub: string): string | undefined {
-    const pick = (v: any): string | undefined => {
-        if (typeof v === "string") return /\.d\.[mc]?ts$/.test(v) ? undefined : clean(v);
-        if (Array.isArray(v)) {
-            for (const x of v) {
-                const f = pick(x);
-                if (f) return f;
-            }
-            return undefined;
-        }
-        if (!v || typeof v !== "object") return undefined;
-        for (const [k, x] of Object.entries(v)) {
-            if (!RUN_CONDITIONS.has(k)) continue;
-            const f = pick(x);
+    const f = runTarget(exportsEntry(pkg?.exports, sub ? `./${sub}` : "."));
+    return f && clean(f);
+}
+
+/**
+ * What a package's own `#` subpath import (vfile's `#minpath`) maps to through its
+ * package.json `imports`, conditions matched like {@link exportsFile}: a `./` path
+ * inside the package or another package's specifier. Undefined when unmapped.
+ */
+export function importsTarget(pkg: any, spec: string): string | undefined {
+    return runTarget(exportsEntry(pkg?.imports, spec));
+}
+
+/** The first runtime target of an `exports` / `imports` entry; declaration files don't count. */
+function runTarget(v: any): string | undefined {
+    if (typeof v === "string") return /\.d\.[mc]?ts$/.test(v) ? undefined : v;
+    if (Array.isArray(v)) {
+        for (const x of v) {
+            const f = runTarget(x);
             if (f) return f;
         }
         return undefined;
-    };
-    return pick(exportsEntry(pkg?.exports, sub ? `./${sub}` : "."));
+    }
+    if (!v || typeof v !== "object") return undefined;
+    for (const [k, x] of Object.entries(v)) {
+        if (!RUN_CONDITIONS.has(k)) continue;
+        const f = runTarget(x);
+        if (f) return f;
+    }
+    return undefined;
 }
 
 function clean(p: string): string {
@@ -600,13 +612,27 @@ export function naturalDeclaration(sub: string): string[] {
 const STUB_HEADER = "// TangiTweak found no TypeScript declarations for ";
 
 /**
- * The declaration stub for a module without typings: its export is `any`.
+ * The declaration stub for a module without typings: shorthand ambient
+ * modules, so default, namespace and named imports are all `any` (an
+ * `export =` of `any` rejects named ones). TypeScript only uses them for an
+ * import that resolves to the stub with one of these exact specifiers.
  *
- * @param spec The package URL, named in the stub's first comment line.
+ * @param specs The specifiers it declares; the first is named in its first comment line.
  */
-export function typingsStub(spec: string): string {
-    return `${STUB_HEADER}${spec}\ndeclare const mod: any;\nexport = mod;\n`;
+export function typingsStub(...specs: string[]): string {
+    return `${STUB_HEADER}${specs[0]}\n${[...new Set(specs)].map((s) => `declare module ${JSON.stringify(s)};\n`).join("")}`;
 }
+
+/**
+ * Sucrase's imports transform calls an imported function as `_mod.f.call(void 0, …)`,
+ * which throws for a callable object whose prototype chain skips Function.prototype
+ * (unified's processor). Function.prototype.call's own `call` works on any callable,
+ * and unlike `(0, _mod.f)(…)` it can't join the line before (code without semicolons).
+ */
+export const plainImportCalls = (js: string): string => js.replace(/\b(_[\w$]+\.[\w$]+)\.call\(void 0, /g, "Function.prototype.call.call($1, void 0, ");
+
+/** Whether a typings file is a {@link typingsStub}. */
+export const isTypingsStub = (text: string | undefined): boolean => !!text?.startsWith(STUB_HEADER);
 
 /** Where a {@link typingsStub} for a subpath goes, as a path inside the package folder. */
 export function stubPath(sub: string): string {

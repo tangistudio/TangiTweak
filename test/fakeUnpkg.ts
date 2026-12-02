@@ -106,8 +106,17 @@ export const REGISTRY: Registry = {
                 exports: {
                     ".": "./index.js",
                     "./is-dev": { development: "./dev.js", production: { types: "./prod.d.ts", import: "./prod.mjs", require: "./prod.js" }, default: "./prod.js" },
+                    "./hash": "./hash.js",
                 },
+                // subpath imports, like vfile's #minpath
+                imports: { "#impl": { node: "./impl.node.js", default: "./impl.browser.js" }, "#consts": "cond-lib/consts" },
             }),
+            "hash.js": `exports.impl = require("#impl").which;\nexports.gap = require("#consts").GAP;\n`,
+            "impl.node.js": `exports.which = "node";\n`,
+            "impl.browser.js": `exports.which = "browser";\n`,
+            // a callable object whose prototype chain skips Function.prototype (no .call), like unified's processor
+            "callable.mjs": `const proto = { hi: () => "hi" };\nexport const make = (() => { const f = function () { return "called"; }; Object.setPrototypeOf(f, proto); return f; })();\n`,
+            "uses-callable.mjs": `import { make } from "./callable.mjs";\nconst a = [make]\nmake()\nexport const out = make();\n`,
             "index.js": `exports.root = true;\n`,
             "dev.js": `exports.IS_DEV = true;\n`,
             "prod.js": `exports.IS_DEV = "cjs";\n`,

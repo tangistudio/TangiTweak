@@ -8,7 +8,7 @@
 
 import { builtinSpec, jsxElementAt } from "../shared/builtinSpecs";
 import { TWEAK_MODULE } from "../shared/tweakApi";
-import { declarationCandidates, normalizePath, PACKAGE_MODULES_KEY, PACKAGE_ORIGIN, PACKAGE_TYPINGS_KEY, relativePath, TYPINGS_ROOT, type StoredTypings } from "../shared/packageImports";
+import { declarationCandidates, isTypingsStub, normalizePath, PACKAGE_MODULES_KEY, PACKAGE_ORIGIN, PACKAGE_TYPINGS_KEY, relativePath, TYPINGS_ROOT, typingsStub, type StoredTypings } from "../shared/packageImports";
 import { badPackageImports, coveredMissingModule, dependantsOf, importSpecs, isImageDataPath, isMarkdownPath, isSvgPath } from "../shared/scriptImports";
 import { isGitignorePath, isTsxName } from "../shared/scriptName";
 import { scriptLint } from "../shared/scriptLint";
@@ -745,7 +745,9 @@ export function bareImportStubs(scripts: Iterable<{ name: string; code: string }
             const entry = r && "url" in r ? typesEntry(typings, r.url) : undefined;
             if (!entry) continue;
             const folder = `${r!.pkgPath.slice(0, r!.pkgPath.lastIndexOf("/") + 1)}node_modules/${spec}`;
-            out.set(`${folder}/package.json`, JSON.stringify({ types: relativePath(folder, `${TYPINGS_ROOT}/${entry}`) }));
+            // a stub declares the package's URLs; this import names it by `spec`
+            if (isTypingsStub(typings[entry])) out.set(`${folder}/index.d.ts`, typingsStub(spec));
+            out.set(`${folder}/package.json`, JSON.stringify({ types: isTypingsStub(typings[entry]) ? "./index.d.ts" : relativePath(folder, `${TYPINGS_ROOT}/${entry}`) }));
         }
     }
     return out;
