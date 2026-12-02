@@ -5,6 +5,7 @@ import { annotateFromLog, URL_AT_END } from "../network";
 import { HINT_PREFIX, SKIPPED_MARK } from "../../shared/precedence";
 import { outcomeKind, observedLine, RAN_ACTIONS, isRanApi, type OutcomeKind, type NetKind } from "../../shared/netTypes";
 import type { Strategy } from "../../shared/route";
+import { saveLine } from "../logArchive";
 
 export interface LogEntry {
     tabId: number;
@@ -73,7 +74,10 @@ export function log(tabId: number, message: string, level: LogEntry["level"] = "
     const observedOnly = kind === "observed" && level === "debug";
     const entry: LogEntry = { tabId, scriptId, level, message, at: Date.now(), ...(observedOnly ? { kind: "observed" as const } : {}), ...(requestId ? { requestId } : {}), ...(ctx ? { ctx } : {}) };
     if (observedOnly) pushCapped(observedLogs, entry, MAX_OBSERVED_PER_TAB);
-    else pushCapped(tabLogs, entry, MAX_PER_TAB);
+    else {
+        pushCapped(tabLogs, entry, MAX_PER_TAB);
+        saveLine(level, `tab=${tabId}${scriptId ? ` script=${scriptId}` : ""} ${message}`, entry.at);
+    }
     for (const port of uiPorts) {
         port.postMessage({ type: "log", entry });
     }

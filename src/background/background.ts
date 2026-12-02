@@ -15,6 +15,7 @@ import { dlog, dlogLevel, getDebugBuffer, pushEntry, clearDebugBuffer, setSink }
 import * as folderSync from "./folderSync";
 import { addNetworkCountsPort, addNetworkPort } from "./network";
 import { collectDiagnostics } from "./diagnostics";
+import { clearSaved, saveLine } from "./logArchive";
 import { getSettingsText, applySettingsText, applySettingsDoc } from "./settingsFile";
 import { applyTweakDataFile, getDataFolder, setDataFolder, tweakDataFiles } from "./tweakDataFiles";
 import { badgeSetText, badgeSetColor, actionSetTitle, tabsQueryAll, tabsGet } from "../shared/chromeApi";
@@ -34,12 +35,13 @@ const IS_FIREFOX =
     typeof (globalThis as any).browser !== "undefined" &&
     typeof (globalThis as any).browser.webRequest?.filterResponseData === "function";
 
-dlog("bg", "background starting", { firefox: (globalThis as any).browser !== undefined });
+// mirror every debug entry into the Editor's Log view, and save it (survives crashes and restarts)
+setSink((e) => {
+    broadcastEntry({ tabId: -1, scriptId: null, level: e.level || "info", message: `[${e.src}] ${e.msg}`, at: e.at });
+    saveLine(e.level || "debug", `[${e.src}] ${e.msg}`, e.at);
+});
 
-// mirror every debug entry into the Editor's Log view
-setSink((e) =>
-    broadcastEntry({ tabId: -1, scriptId: null, level: e.level || "info", message: `[${e.src}] ${e.msg}`, at: e.at })
-);
+dlog("bg", "background starting", { firefox: (globalThis as any).browser !== undefined });
 
 const extensionStrategy = new ExtensionStrategy();
 const pageStrategy = new PageStrategy();
@@ -237,8 +239,8 @@ chrome.runtime.onMessage.addListener((msg: any, sender, sendResponse) => {
     if (msg && msg.type === "clearDebugLogs") {
         clearDebugBuffer();
         clearLogHistory();
-        sendResponse({});
-        return false;
+        void clearSaved().then(() => sendResponse({}));
+        return true;
     }
     return false;
 });

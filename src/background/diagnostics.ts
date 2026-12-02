@@ -8,6 +8,7 @@ import { listScripts, loadAllParamValues } from "./engine/scriptStore";
 import { listAllStores } from "./engine/stores";
 import { allLogs } from "./engine/logs";
 import { getDebugBuffer } from "../shared/debugLog";
+import { savedLines } from "./logArchive";
 import { isRecording, networkSnapshot } from "./network";
 import { getSettingsText } from "./settingsFile";
 import type { NetBody, NetEntry } from "../shared/netTypes";
@@ -136,6 +137,7 @@ export async function collectDiagnostics(extra: DiagnosticsExtra = {}): Promise<
           });
     const logs = allLogs();
     const debug = getDebugBuffer();
+    const saved = has("saved") ? await savedLines() : [];
     const net = has("network") ? networkSnapshot().slice(-NET_CAP).map(redactEntry) : [];
     const stores = has("stores") ? await listAllStores(scripts) : [];
     const left = [
@@ -251,6 +253,12 @@ export async function collectDiagnostics(extra: DiagnosticsExtra = {}): Promise<
         out.push(`## Debug log (${debug.length} entries)`);
         out.push("");
         out.push(fence("text", debug.map((d) => `${iso(d.at)} ${(d.level || "debug").toUpperCase().padEnd(5)} [${d.src}] ${d.msg}`).join("\n") || "(empty)"));
+        out.push("");
+    }
+    if (has("saved")) {
+        out.push(`## Saved log (${saved.length} lines from before the extension last restarted or the browser crashed)`);
+        out.push("");
+        out.push(fence("text", saved.map((l) => `${iso(l.at)} ${l.level.toUpperCase().padEnd(5)} ${l.text}`).join("\n") || "(empty)"));
         out.push("");
     }
     if (has("network")) {

@@ -60,7 +60,7 @@ describe("diagnostic report", () => {
         for (const h of ["## Problems", "## Log (", "## Scripts (1 of 3)", "### keep.ts", "// code of keep", "## Problem description"]) expect(md).toContain(h);
         for (const h of ["## Environment", "## Other installed extensions", "uBlock", "## Engine state", "## settings.json", "## Debug log", "## Network", "secret", "// code of other"]) expect(md).not.toContain(h);
         expect(settingsText).not.toHaveBeenCalled();
-        expect(md).toContain("Left out by the sender: Environment, Other installed extensions, Engine state, settings.json, Stores, Debug log, Network, 2 of 3 scripts.");
+        expect(md).toContain("Left out by the sender: Environment, Other installed extensions, Engine state, settings.json, Stores, Debug log, Saved log, Network, 2 of 3 scripts.");
         const none = await collectDiagnostics({ include: { sections: ["log"], scripts: [] } });
         expect(none).not.toContain("## Scripts");
         expect(none).toContain("3 of 3 scripts");

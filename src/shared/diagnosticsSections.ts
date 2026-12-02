@@ -8,6 +8,7 @@ export const DIAG_SECTIONS = [
     { id: "stores", label: "Stores", detail: "globalStore and open tabs' tabStore / pageStore data (capped)" },
     { id: "log", label: "Log", detail: "the Log view's lines" },
     { id: "debug", label: "Debug log", detail: "debug-level lines" },
+    { id: "saved", label: "Saved log", detail: "Log and debug lines from before the extension last restarted or the browser crashed" },
     { id: "network", label: "Network", detail: "last 300 requests; credentials redacted, bodies capped" },
 ] as const;
 
