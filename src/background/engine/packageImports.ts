@@ -69,12 +69,13 @@ const MAX_TYPINGS_BYTES = 10 * 1024 * 1024;
 const RETRY_MS = 60000;
 const CONCURRENCY = 8;
 /**
- * The version of the nested require resolution. Bump it when that
- * resolution improves: the nested requires an older version failed get
- * one retry on the next ensure (otherwise only a save of the script that
- * imports the package retries them).
+ * The version of how a package's modules are converted and resolved.
+ * Bump it when either improves: loading an older graph converts its code
+ * again ({@link plainImportCalls}), and the nested requires an older
+ * version failed get one retry on the next ensure (otherwise only a save
+ * of the script that imports the package retries them).
  */
-const RESOLVER_FORMAT = 2;
+const RESOLVER_FORMAT = 3;
 
 let state: { aliases: Record<string, string>; modules: Record<string, PackageModule> } = { aliases: {}, modules: {} };
 /** stored modules with a nested require an older resolver failed */
@@ -135,13 +136,14 @@ export function loadPackages(force = false): Promise<void> {
         loaded = storageGet([PACKAGE_MODULES_KEY, PACKAGE_TYPINGS_KEY]).then((d) => {
             const m = d[PACKAGE_MODULES_KEY];
             state = { aliases: m?.aliases || {}, modules: m?.modules || {} };
-            stale = new Set(
-                m?.v === RESOLVER_FORMAT ? [] : Object.keys(state.modules).filter((u) => Object.values(state.modules[u].requires).some((r) => r.startsWith("!") && !isBuiltinFailure(r)))
-            );
+            const old = m && m.v !== RESOLVER_FORMAT;
+            stale = new Set(old ? Object.keys(state.modules).filter((u) => Object.values(state.modules[u].requires).some((r) => r.startsWith("!") && !isBuiltinFailure(r))) : []);
+            if (old) for (const mod of Object.values(state.modules)) mod.js = plainImportCalls(mod.js);
             const t = d[PACKAGE_TYPINGS_KEY];
             typings = { files: t?.files || {}, tops: t?.tops || {} };
             if (t && t.v !== TYPINGS_FORMAT) typings = withoutStubs(typings);
             rebuildSnapshot();
+            if (old) return storageSet({ [PACKAGE_MODULES_KEY]: storedState() });
         });
     return loaded;
 }

@@ -191,6 +191,15 @@ describe("downloading a package's module graph", () => {
         const p = await bg();
         await ensure(p, ["cond-lib@1.0.0/uses-callable.mjs"]);
         expect(makePackageLoader(p.packagesSnapshot())("https://unpkg.com/cond-lib@1.0.0/uses-callable.mjs").out).toBe("called");
+        // as an older version converted it
+        const url = "https://unpkg.com/cond-lib@1.0.0/uses-callable.mjs";
+        const mod = store[PACKAGE_MODULES_KEY].modules[url];
+        mod.js = mod.js.replace(/Function\.prototype\.call\.call\((_[\w$]+\.[\w$]+), /g, "$1.call(");
+        expect(mod.js).toContain(".make.call(void 0");
+        delete store[PACKAGE_MODULES_KEY].v;
+        const q = await bg();
+        await q.loadPackages();
+        expect(makePackageLoader(q.packagesSnapshot())(url).out).toBe("called");
     });
 
     it("a save retries a stored package's failed nested requires (a download from before a fix, a flaky one)", async () => {
