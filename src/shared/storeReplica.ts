@@ -21,7 +21,7 @@
  */
 import { proxy, subscribe } from "valtio/vanilla";
 import type { Endpoint, Json, StoreOp, StorePersist } from "./wire";
-import { STORE_MAX_BYTES, applyOps, cloneJson, isPlainObject, jsonBytes, missingOps, storeKey, withMissing } from "./storeOps";
+import { STORE_MAX_BYTES, applyOps, cloneJson, isPlainObject, jsonBytes, missingOps, overLimit, storeKey, withMissing } from "./storeOps";
 import { currentCall, currentPage, currentTab, noteRuleTabStore, RULES_PAGE, RULES_TAB } from "./currentPage";
 import { isLocalField, splitInitial, toJson, writeDiff, type Template } from "./storeView";
 
@@ -41,6 +41,8 @@ interface Replica {
     batch: StoreOp[];
     bad: string | null;
     flushQueued: boolean;
+    /** a change was reverted for size, and reported: until the store shrinks */
+    overWarned?: boolean;
     /** `initial`'s fields, shown until the owner confirms the latest declare */
     fill: Json | null;
     declareGen: number;
@@ -370,12 +372,17 @@ export class ReplicaHub {
         if (!batch.length) return;
         const op = `${this.id}:${++this.seq}`;
         rep.pending.push({ op, ops: batch });
-        if (jsonBytes(this.view(rep)) > STORE_MAX_BYTES) {
+        const view = this.view(rep);
+        const bytes = jsonBytes(view);
+        if (bytes > STORE_MAX_BYTES) {
             rep.pending.pop();
-            this.opts.log?.(rep.s, `store "${rep.name}": over ${STORE_MAX_BYTES / 1024 / 1024} MB — the change was reverted`, "error");
+            // a store that keeps growing hits this on every change: say it once, until it shrinks
+            if (!rep.overWarned) this.opts.log?.(rep.s, `store "${rep.name}": ${overLimit(view)}. The change was reverted.`, "error");
+            rep.overWarned = true;
             this.render(rep);
             return;
         }
+        if (bytes < STORE_MAX_BYTES * 0.9) rep.overWarned = false;
         this.ep?.push("store.set", { name: rep.name, op, ops: batch, ...pageOf(rep) }, rep.s);
         this.opts.onChange?.(rep.s, rep.name, rep.page);
     }

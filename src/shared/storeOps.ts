@@ -158,6 +158,14 @@ export const jsonBytes = (v: unknown): number => {
     }
 };
 
+/** "over 1 MB (log 640 KB, entities 410 KB)": the limit, and the top-level keys that fill a store most */
+export function overLimit(data: unknown): string {
+    const big = isPlainObject(data)
+        ? Object.entries(data).map(([k, v]) => [k, jsonBytes(v)] as const).filter(([, n]) => n >= 1024).sort((a, b) => b[1] - a[1]).slice(0, 3)
+        : [];
+    return `over ${STORE_MAX_BYTES / 1024 / 1024} MB${big.length ? ` (${big.map(([k, n]) => `${k} ${Math.round(n / 1024)} KB`).join(", ")})` : ""}`;
+}
+
 /** a store's key among its script's stores: `name`, or `name␀scope` for a `tweak.pageStore` / `tweak.tabStore` copy */
 export const storeKey = (name: string, page?: string): string => (page ? `${name}\u0000${page}` : name);
 

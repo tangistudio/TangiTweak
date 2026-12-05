@@ -14,7 +14,7 @@
  */
 import { proxy, subscribe } from "valtio/vanilla";
 import type { Json, StoreOp } from "./wire";
-import { applyOps, badPath, badValue, cloneJson, isPlainObject, jsonBytes, STORE_MAX_BYTES, withMissing } from "./storeOps";
+import { applyOps, badPath, badValue, cloneJson, isPlainObject, jsonBytes, overLimit, STORE_MAX_BYTES, withMissing } from "./storeOps";
 import { isLocalField, splitInitial, toJson, writeDiff } from "./storeView";
 import type { SiteDown, SiteLog, SiteUp } from "./siteStoreHost";
 
@@ -31,6 +31,8 @@ interface Mirror {
     batch: StoreOp[];
     bad: string | null;
     queued: boolean;
+    /** a change was reverted for size, and reported: until the store shrinks */
+    overWarned?: boolean;
     /** `initial`'s JSON fields, shown until the site's world answers */
     fill: Json | null;
     synced: boolean;
@@ -218,12 +220,16 @@ export class SiteMirrors {
         if (!batch.length) return;
         const op = `${m.sub}:${++this.seq}`;
         m.pending.push({ op, ops: batch });
-        if (jsonBytes(this.view(m)) > STORE_MAX_BYTES) {
+        const view = this.view(m);
+        const bytes = jsonBytes(view);
+        if (bytes > STORE_MAX_BYTES) {
             m.pending.pop();
-            this.o.log?.(m.s, `tweak.siteStore() ${m.name}: over ${STORE_MAX_BYTES / 1024 / 1024} MB — the change was reverted`, "error");
+            if (!m.overWarned) this.o.log?.(m.s, `tweak.siteStore() ${m.name}: ${overLimit(view)}. The change was reverted.`, "error");
+            m.overWarned = true;
             this.render(m);
             return;
         }
+        if (bytes < STORE_MAX_BYTES * 0.9) m.overWarned = false;
         this.o.post({ kind: "site.set", s: m.s, name: m.name, op, ops: batch });
     }
 }

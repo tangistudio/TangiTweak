@@ -13,6 +13,7 @@ its section below.
 
 ### Fixed
 
+- **A store over its 1 MB limit says so once and names what fills it.** A tweak writing to a full store used to log the error on every change (one tweak hit it 206 times). Now it is reported once, until the store shrinks, with its biggest keys, for example `over 1 MB (log 640 KB, entities 410 KB)`.
 - **Packages downloaded before an update pick up its import fixes.** A failure stored by an older version used to stay until you saved the file that imports the package, and stored code kept the old conversion (so `unified` still failed with `.call is not a function`). Now the first load after an update converts stored packages again and retries their failed imports once.
 - **Packages that use `#` subpath imports now load.** A package such as `vfile` (used by unified and remark) maps internal names like `#minpath` in its package.json `imports`. The download failed with `cannot import "#minpath": not a package name`. These now resolve, picking the browser build.
 - **Named imports from a package without TypeScript declarations type-check.** `import { jiraToMd } from "…"` reported `has no exported member` when the package ships no types. Default, named and namespace imports are now all `any`. Packages stored with the old stub get their typings fetched again.

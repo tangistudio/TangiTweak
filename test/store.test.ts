@@ -152,6 +152,26 @@ describe("tweak.globalStore replica + owner", () => {
         expect(t.logs.join()).toMatch(/over 1 MB/);
     });
 
+    it("reports a store over the limit once, naming its biggest keys, until it shrinks", async () => {
+        const t = setup();
+        const A = t.hub("a");
+        const a = A.hub.store("s1", "big", { log: "x".repeat(700 * 1024), entities: "", n: 0 });
+        await settle();
+        for (let i = 0; i < 3; i++) {
+            a.entities = "y".repeat(400 * 1024 + i);
+            await settle();
+        }
+        expect(a.entities).toBe("");
+        const over = t.logs.filter((l) => /over 1 MB/.test(l));
+        expect(over).toHaveLength(1);
+        expect(over[0]).toMatch(/log 700 KB, entities 400 KB/);
+        a.log = "";
+        await settle();
+        a.entities = "y".repeat(1024 * 1024);
+        await settle();
+        expect(t.logs.filter((l) => /over 1 MB/.test(l))).toHaveLength(2);
+    });
+
     it("sends one store.set per microtask and doesn't echo patches", async () => {
         const t = setup();
         const A = t.hub("a");
