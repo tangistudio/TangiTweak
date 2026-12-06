@@ -343,6 +343,15 @@ describe("tsWorkspace", () => {
         h.ws.dispose();
     });
 
+    it("doesn't mark a `<T>expr` cast in a .ts file as JSX", async () => {
+        const h = makeHarness({ diagnose: () => [] });
+        const cast = h.addModel("cast.ts", `const b = <HTMLElement>document.body;\nconst tag = "</a>";\nconst re = /<br\\s*\\/?>/g;\n`);
+        h.ws.sync(() => {}, () => [{ id: "1", name: "cast", model: cast }], () => []);
+        await flush();
+        expect(h.markers.get(cast.uri.toString())?.get(JSX_OWNER) ?? []).toEqual([]);
+        h.ws.dispose();
+    });
+
     it("re-checks JSON data-file importers when setDataFiles updates declarations", async () => {
         const h = makeHarness();
         const cfgConsumer = h.addModel("consumer.ts", 'import cfg from "./data.json";\nexport const v = cfg;\n');

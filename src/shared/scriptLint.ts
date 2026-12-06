@@ -26,6 +26,7 @@
 import { parse } from "acorn";
 import { analyze } from "eslint-scope";
 import { transform } from "sucrase";
+import { jsxElementAt } from "./builtinSpecs";
 import { NO_SITE_STORE, SITE_NO_HANDLES, SITE_NO_STORES } from "./remote";
 import { parseShortcut } from "./shortcut";
 
@@ -708,6 +709,26 @@ export const LINT_ENV: LintEnv = {
 };
 
 const core = scriptLintCore(LINT_ENV);
+
+/**
+ * Offset of the JSX in TypeScript (not TSX) code, or -1: the code parses only
+ * with JSX on. Code that parses either way (a `<T>expr` cast) or neither way
+ * (mid-edit, TypeScript reports it) has none.
+ */
+export function jsxInTsAt(code: string): number {
+    try {
+        transform(code, { transforms: ["typescript"], disableESTransforms: true });
+        return -1;
+    } catch (e) {
+        try {
+            transform(code, { transforms: ["typescript", "jsx"], jsxRuntime: "automatic", production: true, disableESTransforms: true });
+        } catch {
+            return -1;
+        }
+        const at = jsxElementAt(code);
+        return at >= 0 ? at : ((e as { pos?: number }).pos ?? 0);
+    }
+}
 
 /** the script as plain JS with its lines kept (types and JSX gone), or null when it doesn't transpile */
 function lintJs(code: string): string | null {

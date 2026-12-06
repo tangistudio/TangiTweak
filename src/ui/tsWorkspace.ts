@@ -6,12 +6,12 @@
  * half-loaded project or flashes transient missing-module errors.
  */
 
-import { builtinSpec, jsxElementAt } from "../shared/builtinSpecs";
+import { builtinSpec } from "../shared/builtinSpecs";
 import { TWEAK_MODULE } from "../shared/tweakApi";
 import { declarationCandidates, isTypingsStub, normalizePath, PACKAGE_MODULES_KEY, PACKAGE_ORIGIN, PACKAGE_TYPINGS_KEY, relativePath, TYPINGS_ROOT, typingsStub, type StoredTypings } from "../shared/packageImports";
 import { badPackageImports, coveredMissingModule, dependantsOf, importSpecs, isImageDataPath, isMarkdownPath, isSvgPath } from "../shared/scriptImports";
 import { isGitignorePath, isTsxName } from "../shared/scriptName";
-import { scriptLint } from "../shared/scriptLint";
+import { jsxInTsAt, scriptLint } from "../shared/scriptLint";
 import { bareImport, bundleRole, dataReader } from "../shared/tweakBundle";
 import { baseName } from "./explorerTree";
 import { jsonDeclPath, jsonModuleDts } from "./jsonTypes";
@@ -306,7 +306,7 @@ export function createTsWorkspace(host: TsWorkspaceHost): TsWorkspace {
 
     function updateJsxMarker(m: TsModelLike, scriptName: string): void {
         if (m.isDisposed()) return;
-        const at = !isTsxName(scriptName) ? jsxElementAt(m.getValue()) : -1;
+        const at = !isTsxName(scriptName) ? jsxInTsAt(m.getValue()) : -1;
         if (at < 0 && !host.getModelMarkers(m.uri, JSX_OWNER).length) return;
         if (at < 0) {
             host.setModelMarkers(m, JSX_OWNER, []);
@@ -318,7 +318,7 @@ export function createTsWorkspace(host: TsWorkspaceHost): TsWorkspace {
                 severity: sev.Error,
                 source: "tangitweak",
                 code: JSX_IN_TS,
-                message: `JSX needs a .tsx file — rename this script to "${baseName(scriptName)}.tsx"`,
+                message: `JSX needs a .tsx file. Rename this script to "${baseName(scriptName)}.tsx"`,
                 startLineNumber: a.lineNumber,
                 startColumn: a.column,
                 endLineNumber: a.lineNumber,
