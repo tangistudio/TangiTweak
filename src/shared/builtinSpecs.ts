@@ -5,6 +5,7 @@
  * download step can ask without loading the modules.
  */
 import { TWEAK_MODULE } from "./tweakApi";
+import { codeOnly } from "./codeScan";
 
 export const REACT_BUILTINS = ["react", "react-dom", "react-dom/client", "react/jsx-runtime", "react/jsx-dev-runtime"] as const;
 export const VALTIO_BUILTINS = ["valtio", "valtio/vanilla", "valtio/utils", "valtio/vanilla/utils", "valtio/react", "valtio/react/utils"] as const;
@@ -63,8 +64,9 @@ export function usesJsx(code: string): boolean {
     return !!jsxPragma(code) || jsxElementAt(code) >= 0;
 }
 
-/** offset of the first (likely) JSX element's `<`, or -1 */
+/** offset of the first (likely) JSX element's `<`, or -1; tags in comments, strings and regex literals don't count */
 export function jsxElementAt(code: string): number {
-    const m = /(?:^|[=(,:?&|{}[;]|\breturn|=>)\s*(<)(?:[A-Za-z][\w.:-]*|>)/m.exec(code);
+    // the closing tag is looked for in `code`: JSX text such as "Don't" can blank the rest of its line
+    const m = /(?:^|[=(,:?&|{}[;]|\breturn|=>)\s*(<)(?:[A-Za-z][\w.:-]*|>)/m.exec(codeOnly(code));
     return m && /<\/[\w.:-]*>|\/>/.test(code) ? m.index + m[0].lastIndexOf("<", m[0].length - 1) : -1;
 }

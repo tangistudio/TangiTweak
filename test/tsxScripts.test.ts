@@ -62,4 +62,10 @@ describe("jsxElementAt", () => {
         expect(jsxElementAt("return <>hi</>")).toBe(7);
         expect(jsxElementAt("const b = a < c && d > e;")).toBe(-1);
     });
+
+    it("ignores tags in regex literals, strings and comments", () => {
+        expect(jsxElementAt("const RE = /<(u|ins)>([^<\\n]*)<\\/\\1>|<br\\s*\\/?>/gi;")).toBe(-1);
+        expect(jsxElementAt('const s = "<b>x</b>"; // return <i>y</i>')).toBe(-1);
+        expect(jsxElementAt("const RE = /x/;\nconst P = () => <p>Don't</p>;")).toBe(32);
+    });
 });
