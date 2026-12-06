@@ -1,9 +1,16 @@
 import { describe, it, expect } from "vitest";
-import { badPackageImports, coveredMissingModule, dependantsOf, importKeys, missingImports } from "../src/shared/scriptImports";
+import { badPackageImports, coveredMissingModule, dependantsOf, importKeys, importSpecs, missingImports, rewriteImports } from "../src/shared/scriptImports";
 
 describe("script imports", () => {
     it("reads import specifiers", () => {
         expect([...importKeys(`import { a } from "./utils";\nimport x from 'Lib.ts'; const y = await import("./dyn"); require("r")`)]).toEqual(["utils", "lib", "dyn", "r"]);
+    });
+    it("ignores imports in comments and strings", () => {
+        const url = "https://unpkg.com/dayjs";
+        const code = `// was: import dayjs from "${url}"\nconst help = 'write: import x from "lodash"';\nconst t = \`require("a") \${require("b")}\`;\nimport y from "./y";\n`;
+        expect([...importSpecs(code)]).toEqual(["b", "./y"]);
+        expect(badPackageImports(code)).toEqual([]);
+        expect(rewriteImports(code, (s) => s.toUpperCase())).toBe(code.replace(`require("b")`, `require("B")`).replace(`"./y"`, `"./Y"`));
     });
     it("finds direct and transitive importers by name (case-insensitively)", () => {
         const s = [

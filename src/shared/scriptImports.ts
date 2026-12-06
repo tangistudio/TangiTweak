@@ -21,8 +21,8 @@
  *   `tweakBundle.ts`). Only the built-ins' esm.sh URLs are accepted.
  *
  * The specifiers are found with a regular expression (`from "…"`,
- * `import "…"`, `import("…")`, `require("…")`), not a parser, so ones in
- * comments and strings count too.
+ * `import "…"`, `import("…")`, `require("…")`) over the code proper: ones in
+ * comments, strings and regex literals don't count ({@link codeOnly}).
  *
  * The module also holds the data file helpers (image `data:` URLs, SVG
  * markup, icons) the import rules depend on.
@@ -31,12 +31,21 @@
  */
 
 import { builtinSpec, jsxImportSource, usesJsx } from "./builtinSpecs";
+import { codeOnly } from "./codeScan";
 import { scriptFrame } from "./scriptError";
 import { finalUrl, isUrlSpec, makePackageLoader, packageClosure, urlImportMessage, type PackageModule, type PackageModules } from "./packageImports";
 import type { PackageFn } from "./siteCode";
 import { bareImport, dataReader, dependenciesOf } from "./tweakBundle";
 
 const IMPORT_RE = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["']([^"'\n]+)["']/g;
+
+/** the {@link IMPORT_RE} matches whose keyword is code, not in a comment or string */
+function importMatches(code: string): RegExpExecArray[] {
+    const all = [...code.matchAll(IMPORT_RE)] as RegExpExecArray[];
+    if (!all.length) return all;
+    const masked = codeOnly(code);
+    return all.filter((m) => masked[m.index] !== " ");
+}
 
 function specKey(spec: string): string {
     return spec.replace(/^\.\//, "").replace(/\.(ts|js)$/, "").toLowerCase();
@@ -48,7 +57,7 @@ function specKey(spec: string): string {
  */
 export function importKeys(code: string): Set<string> {
     const out = new Set<string>();
-    for (const m of code.matchAll(IMPORT_RE)) out.add(specKey(m[1]));
+    for (const m of importMatches(code)) out.add(specKey(m[1]));
     return out;
 }
 
@@ -58,7 +67,7 @@ export function importKeys(code: string): Set<string> {
  */
 export function importSpecs(code: string): Set<string> {
     const out = new Set<string>();
-    for (const m of code.matchAll(IMPORT_RE)) out.add(m[1]);
+    for (const m of importMatches(code)) out.add(m[1]);
     if (usesJsx(code)) out.add(`${jsxImportSource(code)}/jsx-runtime`);
     return out;
 }
@@ -78,7 +87,7 @@ export interface BadPackageImport {
 /** The URL imports in `code`, for the Editor's markers; the built-ins' esm.sh URLs are allowed and not listed. */
 export function badPackageImports(code: string): BadPackageImport[] {
     const out: BadPackageImport[] = [];
-    for (const m of code.matchAll(IMPORT_RE)) {
+    for (const m of importMatches(code)) {
         const spec = m[1];
         if (!isUrlSpec(spec) || builtinSpec(spec)) continue;
         out.push({ offset: m.index! + m[0].length - 1 - spec.length, length: spec.length, spec, message: urlImportMessage(spec) });
@@ -101,15 +110,21 @@ export function coveredMissingModule(message: string): boolean {
  * for it; a specifier for which `to` returns undefined is kept.
  */
 export function rewriteImports(code: string, to: (spec: string) => string | undefined): string {
-    return code.replace(IMPORT_RE, (m, spec: string) => {
-        const next = to(spec);
-        return next === undefined ? m : m.slice(0, m.length - spec.length - 1) + next + m.slice(-1);
-    });
+    let out = "";
+    let at = 0;
+    for (const m of importMatches(code)) {
+        const next = to(m[1]);
+        if (next === undefined) continue;
+        const from = m.index + m[0].length - 1 - m[1].length;
+        out += code.slice(at, from) + next;
+        at = from + m[1].length;
+    }
+    return out + code.slice(at);
 }
 
 /** The 1-based line of the first import of exactly `spec` in `code` (undefined when it has none). */
 export function importLine(code: string, spec: string): number | undefined {
-    for (const m of code.matchAll(IMPORT_RE)) if (m[1] === spec) return code.slice(0, m.index).split("\n").length;
+    for (const m of importMatches(code)) if (m[1] === spec) return code.slice(0, m.index).split("\n").length;
     return undefined;
 }
 

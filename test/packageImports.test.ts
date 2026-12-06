@@ -122,6 +122,7 @@ describe("package URLs", () => {
         expect(isEsModule(`export default 1`)).toBe(true);
         expect(isEsModule(`const a = 1;\nimport x from "y"`)).toBe(true);
         expect(isEsModule(`module.exports = { importer: 1 }; // import x from "y"`)).toBe(false);
+        expect(isEsModule("module.exports = 1;\nconst doc = `\nimport x from 'y'`;")).toBe(false);
         expect(isEsModule(`exports.a = 1;\nexports.b = 2;\nimports.c = 3;`)).toBe(false);
         expect(requireSpecs(`a.require("no"); require("x"); require('./y'); myrequire("z")`)).toEqual(["x", "./y"]);
         const refs = declarationRefs(`/// <reference path="./g.d.ts" />\n/// <reference types="node" />\nimport a from "./a";\nexport * from "b/c";\ntype T = import("./t");\nimport e = require("e");\ndeclare module "ambient" {}\ndeclare module "./aug" {}\n// import z from "./commented"`);

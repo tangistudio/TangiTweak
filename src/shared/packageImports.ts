@@ -24,6 +24,7 @@
  * @module
  */
 
+import { codeOnly } from "./codeScan";
 import type { PackageFn } from "./siteCode";
 import { scriptScope } from "./scriptScope";
 
@@ -402,9 +403,11 @@ export function dependencyRange(pkg: any, dep: string): string | undefined {
     return undefined;
 }
 
-/** Whether code (CommonJS or an ES module) uses ES module syntax: an `import` or `export` statement at the start of a line or after another statement. */
+const ES_SYNTAX_RE = /(?:^|[;})\]]|\*\/)[ \t]*(?:import(?![\w$])[ \t]*(?:[\w$*{]|["'])|export(?![\w$])[ \t]*[\w$*{])/m;
+
+/** Whether code (CommonJS or an ES module) uses ES module syntax: an `import` or `export` statement at the start of a line or after another statement, not in a comment or string. */
 export function isEsModule(code: string): boolean {
-    return /(?:^|[;})\]]|\*\/)[ \t]*(?:import(?![\w$])[ \t]*(?:[\w$*{]|["'])|export(?![\w$])[ \t]*[\w$*{])/m.test(code);
+    return ES_SYNTAX_RE.test(code) && ES_SYNTAX_RE.test(codeOnly(code));
 }
 
 /** The string specifiers CommonJS code `require`s, each once. */
