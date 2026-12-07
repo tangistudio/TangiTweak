@@ -273,9 +273,109 @@ describe("compileHost analyze cache priming & partial analyze", () => {
         // s1 was primed by compileManyForStorage; only s2 needed sandbox analyze
         expect(rpcCalls).toEqual([{ op: "analyze", ids: ["s2"] }]);
 
-        // Second analyzeScripts with no changes hits cache completely (0 sandbox RPCs)
+        // Second analyzeScripts with no changes hits in-memory cache (0 sandbox RPCs, 0 session reads)
         rpcCalls.length = 0;
-        await analyzeScripts([plain, stateful] as any, {});
+        let sessionGets = 0;
+        const origGet = (globalThis as any).chrome.storage.session.get;
+        (globalThis as any).chrome.storage.session.get = async (k: string) => {
+            sessionGets++;
+            return origGet(k);
+        };
+        const again = await analyzeScripts([plain, stateful] as any, {});
         expect(rpcCalls).toEqual([]);
+        expect(sessionGets).toBe(0);
+        expect(again.has("s1")).toBe(true);
+        expect(again.has("s2")).toBe(true);
+
+        // Mutating caller's returned Map does not corrupt the cached copy
+        again.delete("s1");
+        expect((await analyzeScripts([plain, stateful] as any, {})).has("s1")).toBe(true);
+
+        // Same updatedAt + same code.length but different code still invalidates memory cache
+        const edited = {
+            ...plain,
+            code: `import { tweak } from "tangitweak"; tweak.onSite("*://other.test/*", () => {});`,
+        };
+        expect(edited.code.length).toBe(plain.code.length);
+        const editedRes = await analyzeScripts([edited, stateful] as any, {});
+        expect(rpcCalls).toEqual([{ op: "analyze", ids: ["s1"] }]);
+        expect(editedRes.has("s1")).toBe(true);
+    });
+
+    it("does not pin a failed sandbox analyze in memory so the next call retries", async () => {
+        const sessionStore: Record<string, any> = {};
+        vi.stubGlobal("chrome", {
+            storage: {
+                session: {
+                    get: async (k: string) => ({ [k]: sessionStore[k] }),
+                    set: async (v: any) => Object.assign(sessionStore, v),
+                    remove: async (k: string) => {
+                        delete sessionStore[k];
+                    },
+                },
+            },
+        });
+        vi.resetModules();
+
+        let failNext = true;
+        let analyzeCalls = 0;
+        (globalThis as any).__ttSandboxLink = (server: any) => {
+            let inner: any;
+            const hostWire = new Endpoint((msg) => inner.wire(msg));
+            hostWire.handle("store.init", () => ({}));
+            inner = origFactory({
+                ...server,
+                wire: (msg: any) => {
+                    hostWire.receive(msg);
+                    server.wire?.(msg);
+                },
+            });
+            return {
+                ...inner,
+                call: (payload: any) => {
+                    if (payload.op === "analyze") {
+                        analyzeCalls++;
+                        if (failNext) return Promise.resolve(null);
+                    }
+                    return inner.call(payload);
+                },
+            };
+        };
+
+        const bundlePkg = { path: "retry/package.json", text: `{"dependencies":{"tangitweak":"^0.40.0"}}` };
+        vi.doMock("../src/background/engine/dataFiles", () => ({
+            ensureDataFiles: async () => [bundlePkg],
+            dataFilesSig: () => "retry",
+        }));
+        vi.doMock("../src/background/engine/packageImports", () => ({
+            ensurePackages: async () => ({ aliases: {}, modules: {}, failed: {} }),
+            loadPackages: async () => ({ aliases: {}, modules: {}, failed: {} }),
+            packagesSnapshot: () => ({ aliases: {}, modules: {}, failed: {} }),
+            packagesSig: () => "",
+        }));
+        vi.doMock("../src/background/engine/stores", () => ({
+            SW_EPOCH: "e1",
+            storeOwner: { init: async () => ({}), subscribe: () => () => {} },
+        }));
+        vi.doMock("../src/background/engine/logs", () => ({ log: () => {} }));
+
+        const { analyzeScripts } = await import("../src/background/compileHost");
+        const s = {
+            id: "s1",
+            name: "retry/index",
+            enabled: true,
+            updatedAt: 1,
+            code: `import { tweak } from "tangitweak"; tweak.onSite("*://retry.test/*", () => {});`,
+            meta: { name: "retry/index", match: [], active: true, routes: [] },
+        };
+
+        const first = await analyzeScripts([s] as any, {});
+        expect(first.has("s1")).toBe(false);
+        expect(analyzeCalls).toBe(1);
+
+        failNext = false;
+        const second = await analyzeScripts([s] as any, {});
+        expect(second.has("s1")).toBe(true);
+        expect(analyzeCalls).toBeGreaterThanOrEqual(2);
     });
 });

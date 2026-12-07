@@ -40,10 +40,10 @@ import { bareImport, dataReader, dependenciesOf } from "./tweakBundle";
 const IMPORT_RE = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["']([^"'\n]+)["']/g;
 
 /** the {@link IMPORT_RE} matches whose keyword is code, not in a comment or string */
-function importMatches(code: string): RegExpExecArray[] {
+function importMatches(code: string, blanked?: string): RegExpExecArray[] {
     const all = [...code.matchAll(IMPORT_RE)] as RegExpExecArray[];
     if (!all.length) return all;
-    const masked = codeOnly(code);
+    const masked = blanked ?? codeOnly(code);
     return all.filter((m) => masked[m.index] !== " ");
 }
 
@@ -61,14 +61,22 @@ export function importKeys(code: string): Set<string> {
     return out;
 }
 
+const IMPORT_SPECS_CACHE_MAX = 512;
+const importSpecsCache = new Map<string, readonly string[]>();
+
 /**
  * The import specifiers in `code`, as written, plus the JSX runtime
  * (`<source>/jsx-runtime`) that a file with JSX imports once compiled.
  */
 export function importSpecs(code: string): Set<string> {
+    const cached = importSpecsCache.get(code);
+    if (cached) return new Set(cached);
     const out = new Set<string>();
-    for (const m of importMatches(code)) out.add(m[1]);
-    if (usesJsx(code)) out.add(`${jsxImportSource(code)}/jsx-runtime`);
+    const blanked = codeOnly(code);
+    for (const m of importMatches(code, blanked)) out.add(m[1]);
+    if (usesJsx(code, blanked)) out.add(`${jsxImportSource(code)}/jsx-runtime`);
+    if (importSpecsCache.size >= IMPORT_SPECS_CACHE_MAX) importSpecsCache.clear();
+    importSpecsCache.set(code, [...out]);
     return out;
 }
 

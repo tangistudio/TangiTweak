@@ -60,13 +60,13 @@ export const jsxImportSource = (code: string): string => jsxPragma(code) ?? "rea
  * the Editor's language mode (the compiler tries JSX anyway): a pragma, or
  * an element/fragment opening in expression position plus a closing tag.
  */
-export function usesJsx(code: string): boolean {
-    return !!jsxPragma(code) || jsxElementAt(code) >= 0;
+export function usesJsx(code: string, blanked?: string): boolean {
+    return !!jsxPragma(code) || jsxElementAt(code, blanked) >= 0;
 }
 
 /** offset of the first (likely) JSX element's `<`, or -1; tags in comments, strings and regex literals don't count */
-export function jsxElementAt(code: string): number {
+export function jsxElementAt(code: string, blanked?: string): number {
     // the closing tag is looked for in `code`: JSX text such as "Don't" can blank the rest of its line
-    const m = /(?:^|[=(,:?&|{}[;]|\breturn|=>)\s*(<)(?:[A-Za-z][\w.:-]*|>)/m.exec(codeOnly(code));
+    const m = /(?:^|[=(,:?&|{}[;]|\breturn|=>)\s*(<)(?:[A-Za-z][\w.:-]*|>)/m.exec(blanked ?? codeOnly(code));
     return m && /<\/[\w.:-]*>|\/>/.test(code) ? m.index + m[0].lastIndexOf("<", m[0].length - 1) : -1;
 }

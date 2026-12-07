@@ -233,41 +233,74 @@ export async function compileManyForStorage(
     return out;
 }
 
-/**
- * Analyze ALL scripts (meta.routes/paramDefs/deps) with the stored param
- * values — routes may be built from params. Reload + getHookBundle path.
- */
-export async function analyzeScripts(scripts: { id: string; name: string; code: string; updatedAt: number }[], paramValues?: ParamValues): Promise<Map<string, Analyzed>> {
-    const out = await analyzeUngated(scripts, paramValues);
-    const read = dataReader(await ensureDataFiles());
-    const names = scripts.map((s) => s.name);
-    for (const s of scripts) {
-        const a = out.get(s.id);
-        if (a) out.set(s.id, gateCompiled(s.name, a, names, read));
-    }
-    return out;
-}
-
-// Same scripts, same params: callers share one sandbox pass. After an
-// extension reload every open frame asks for its bundle at once (100+ in a
-// busy profile), and each ran a full analyze before the first one cached it.
+// Same scripts, same params: callers share one sandbox pass and reuse the
+// last complete result in memory until any script, param, data file or
+// package changes. After an extension reload every open frame asks for its
+// bundle at once (100+ in a busy profile), and subsequent navigations would
+// otherwise re-read chrome.storage.session and recompute scriptGraph every time.
 const analyzing = new Map<string, Promise<Map<string, Analyzed>>>();
+let lastAnalyzed: { key: string; codes: string[]; map: Map<string, Analyzed> } | null = null;
 
-/** analyzeScripts, every script as it compiles on its own (before bundle roles) */
-async function analyzeUngated(scripts: { id: string; name: string; code: string; updatedAt: number }[], paramValues?: ParamValues): Promise<Map<string, Analyzed>> {
-    if (!scripts.length) return new Map();
-    // imports resolve by name (relative paths) and into the data files
-    const dataFiles = await ensureDataFiles();
-    await ensurePackages(scripts);
-    const pkgs = packagesSnapshot();
-    const key =
+function analyzeKey(
+    scripts: { id: string; name: string; code: string; updatedAt: number }[],
+    paramValues?: ParamValues
+): string {
+    return (
         JSON.stringify(paramValues ?? null) +
         "." +
         dataFilesSig() +
         "." +
         packagesSig() +
         "|" +
-        scripts.map((s) => `${s.id}:${s.updatedAt}:${s.name}:${s.code.length}`).join(",");
+        scripts.map((s) => `${s.id}:${s.updatedAt}:${s.name}:${s.code.length}`).join(",")
+    );
+}
+
+/**
+ * Analyze ALL scripts (meta.routes/paramDefs/deps) with the stored param
+ * values — routes may be built from params. Reload + getHookBundle path.
+ */
+export async function analyzeScripts(scripts: { id: string; name: string; code: string; updatedAt: number }[], paramValues?: ParamValues): Promise<Map<string, Analyzed>> {
+    if (!scripts.length) return new Map();
+    const dataFiles = await ensureDataFiles();
+    const hitKey = analyzeKey(scripts, paramValues);
+    if (
+        lastAnalyzed &&
+        lastAnalyzed.key === hitKey &&
+        lastAnalyzed.codes.length === scripts.length &&
+        lastAnalyzed.codes.every((c, i) => c === scripts[i].code)
+    ) {
+        return new Map(lastAnalyzed.map);
+    }
+    const out = await analyzeUngated(scripts, paramValues, dataFiles);
+    const read = dataReader(dataFiles);
+    const names = scripts.map((s) => s.name);
+    for (const s of scripts) {
+        const a = out.get(s.id);
+        if (a) out.set(s.id, gateCompiled(s.name, a, names, read));
+    }
+    // only cache complete passes — never pin a partial/failed sandbox response
+    if (out.size === scripts.length) {
+        lastAnalyzed = {
+            key: analyzeKey(scripts, paramValues),
+            codes: scripts.map((s) => s.code),
+            map: new Map(out),
+        };
+    }
+    return out;
+}
+
+/** analyzeScripts, every script as it compiles on its own (before bundle roles) */
+async function analyzeUngated(
+    scripts: { id: string; name: string; code: string; updatedAt: number }[],
+    paramValues: ParamValues | undefined,
+    dataFiles: DataFileSource[]
+): Promise<Map<string, Analyzed>> {
+    if (!scripts.length) return new Map();
+    // imports resolve by name (relative paths) and into the data files
+    await ensurePackages(scripts);
+    const pkgs = packagesSnapshot();
+    const key = analyzeKey(scripts, paramValues);
     let run = analyzing.get(key);
     if (!run) {
         run = analyzeNow(scripts, paramValues, dataFiles, pkgs).finally(() => analyzing.delete(key));
@@ -335,10 +368,16 @@ const ANALYZE_CACHE_KEY = "resAnalyzeCache";
 
 type AnalyzeCache = Record<string, { closureSig?: string; analyzed: Analyzed }>;
 
+let memAnalyzeCache: AnalyzeCache | null = null;
+let memAnalyzeLoaded = false;
+
 async function readAnalyzeCache(): Promise<AnalyzeCache | null> {
+    if (memAnalyzeLoaded) return memAnalyzeCache;
     try {
         const got = await chrome.storage.session.get(ANALYZE_CACHE_KEY);
-        return got?.[ANALYZE_CACHE_KEY] ?? null;
+        memAnalyzeCache = got?.[ANALYZE_CACHE_KEY] ?? null;
+        memAnalyzeLoaded = true;
+        return memAnalyzeCache;
     } catch {
         return null;
     }
@@ -350,11 +389,13 @@ async function persistAnalyzeCache(entries: { id: string; closureSig: string; an
     const next = persistChain.then(async () => {
         try {
             // keyed by script id; each write overwrites that id's older entry
-            const cached = (await readAnalyzeCache()) ?? {};
+            const cached = { ...((await readAnalyzeCache()) ?? {}) };
             for (const e of entries) cached[e.id] = { closureSig: e.closureSig, analyzed: e.analyzed };
             // bound growth while comfortably fitting large synced folders (250+ scripts)
             const ids = Object.keys(cached);
             if (ids.length > 1000) for (const id of ids.slice(0, ids.length - 1000)) delete cached[id];
+            memAnalyzeCache = cached;
+            memAnalyzeLoaded = true;
             await chrome.storage.session.set({ [ANALYZE_CACHE_KEY]: cached });
         } catch (e: any) {
             dlogLevel("compile", "warn", `analyze cache write failed: ${e?.message || e}`);
