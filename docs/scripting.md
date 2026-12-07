@@ -1412,7 +1412,8 @@ tweak.onPage("*://app.example.com/*", (ctx) => {
     framework re-rendering the match's children). If the page keeps
     removing it, more than 20 times a second, it stops and Problems says so
     (until the next save). Without it the UI goes back only when
-    `ctx.mount` runs again.
+    `ctx.mount` runs again. Floating mounts (`ctx.mount(ui)`) always restore
+    when removed from the page.
   - In `onPage` the UI sits in a `<tangitweak-mount>` element with a closed
     shadow root: the page's CSS doesn't reach it (`ctx.style` does). It's
     `display: contents`, so a label next to text stays on its line.

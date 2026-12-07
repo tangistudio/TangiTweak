@@ -660,6 +660,7 @@ export class ScriptLife {
         }
         if (typeof ui === "function" && !client.createElement) throw new TypeError("ctx.mount: a render-function UI needs React's createElement");
         const single = typeof target !== "string" || !!o.first;
+        const autoRestore = target === undefined ? true : !!o.autoRestore;
         // one mount per (handler, target, position, key): mounting there again re-renders it
         const where = typeof target === "string" ? ":" + target : target ? "@" + this.targetId(target as Element) : "";
         const key = "mount:" + run.h + where + (target === undefined ? "" : "|" + pos + (single ? "|first" : "") + (shadow ? "|shadow" : "")) + (o.key ? "#" + o.key : "");
@@ -669,7 +670,7 @@ export class ScriptLife {
                 target: target as string | Element | undefined,
                 pos,
                 single,
-                autoRestore: !!o.autoRestore,
+                autoRestore,
                 ui,
                 client,
                 Fn: notHot((p: { anchor?: Element }) => (m.ui as (a?: Element) => unknown)(p.anchor)),
@@ -698,7 +699,7 @@ export class ScriptLife {
         });
         owner.ui = ui;
         owner.client = client;
-        owner.autoRestore = !!o.autoRestore;
+        owner.autoRestore = autoRestore;
         owner.restoreOff = false;
         this.syncMount(owner, true);
         return () => this.unclaim(run, key);
@@ -861,14 +862,17 @@ export class ScriptLife {
     private syncMount(m: MountOwner, rendered: boolean): void {
         const doc = this.o.doc;
         if (m.target === undefined) {
-            const sl = m.slots.get(null) ?? this.addSlot(m, null, null);
             const base = this.o.shadow !== false ? doc.documentElement : doc.body || doc.documentElement;
-            if (sl.host.parentNode !== base) {
+            if (!base) return;
+            let sl = m.slots.get(null);
+            const fresh = !sl;
+            if (!sl) sl = this.addSlot(m, null, null);
+            if (sl.host.parentNode !== base && (rendered || fresh || this.allowRestore(m))) {
                 base.appendChild(sl.host);
                 sl.top?.raise();
             }
-            if (m.onTop) sl.top ??= keepOnTop(sl.host as HTMLElement);
-            sl.root.render(this.uiOf(m, undefined));
+            if (m.onTop && sl.host.parentNode === base) sl.top ??= keepOnTop(sl.host as HTMLElement);
+            if (rendered || fresh) sl.root.render(this.uiOf(m, undefined));
             return;
         }
         const anchors = this.anchorsOf(m);
@@ -952,6 +956,21 @@ export class ScriptLife {
         }
     }
 
+    /** the page removed a mount's host: put it back only with autoRestore, and not in a fight with the page */
+    private allowRestore(m: MountOwner): boolean {
+        if (!m.autoRestore || m.restoreOff) return false;
+        const now = Date.now();
+        m.restores = m.restores.filter((t) => now - t < 1000);
+        m.restores.push(now);
+        if (m.restores.length > MAX_RESTORES) {
+            m.restoreOff = true;
+            const what = m.target === undefined ? "" : typeof m.target === "string" ? JSON.stringify(m.target) : "element";
+            this.o.onError?.(new Error(`ctx.mount(${what}): the page keeps removing the UI, so autoRestore stopped (until the next save)`));
+            return false;
+        }
+        return true;
+    }
+
     /** put `sl`'s host where `m.pos` says (`force`: also when it's only missing, not just moved) */
     private place(m: MountOwner, sl: Slot, force: boolean): void {
         const a = sl.anchor!;
@@ -962,18 +981,7 @@ export class ScriptLife {
             if (m.pos === "overlay") this.position(sl);
             return;
         }
-        if (!force) {
-            // the page removed it: back only with autoRestore, and not in a fight with the page
-            if (!m.autoRestore || m.restoreOff) return;
-            const now = Date.now();
-            m.restores = m.restores.filter((t) => now - t < 1000);
-            m.restores.push(now);
-            if (m.restores.length > MAX_RESTORES) {
-                m.restoreOff = true;
-                this.o.onError?.(new Error(`ctx.mount(${typeof m.target === "string" ? JSON.stringify(m.target) : "element"}): the page keeps removing the UI, so autoRestore stopped (until the next save)`));
-                return;
-            }
-        }
+        if (!force && !this.allowRestore(m)) return;
         if (m.pos === "inside-first") a.insertBefore(h, a.firstChild);
         else if (m.pos === "before") parent.insertBefore(h, a);
         else if (m.pos === "after") parent.insertBefore(h, a.nextSibling);

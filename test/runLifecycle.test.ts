@@ -409,6 +409,30 @@ describe("ScriptLife", () => {
         expect(errors).toEqual([]);
     });
 
+    it("ctx.mount floating: re-attaches when removed from <html> without re-rendering, and caps fights", async () => {
+        const tick = () => new Promise((r) => setTimeout(r, 0));
+        reload((ctx) => (ctx as any).mount("floating"));
+        const host = document.documentElement.querySelector(":scope > tangitweak-mount")!;
+        expect(host).not.toBeNull();
+        // unrelated page mutations must not re-render the floating root
+        document.body.appendChild(document.createElement("div"));
+        await tick();
+        expect(react.roots[0].rendered).toEqual(["floating"]);
+        // root hydration stripping direct children of <html> puts the same host back
+        host.remove();
+        await tick();
+        expect(host.parentNode).toBe(document.documentElement);
+        expect(react.roots.length).toBe(1);
+        expect(react.roots[0].rendered).toEqual(["floating"]);
+        // a page fighting back stops after the cap
+        for (let i = 0; i < 25; i++) {
+            host.remove();
+            await tick();
+        }
+        expect(host.parentNode).toBeNull();
+        expect(String(errors[0])).toMatch(/keeps removing the UI, so autoRestore stopped/);
+    });
+
     it("ctx.mount: needs React; there's no mount without it", () => {
         const noReact = new ScriptLife({
             doc: document,
