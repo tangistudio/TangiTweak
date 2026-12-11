@@ -53,6 +53,8 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         resetUserScripts();
     });
     afterEach(() => {
+        resetUserScripts();
+        vi.useRealTimers();
         vi.unstubAllGlobals();
     });
 
@@ -70,6 +72,7 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
     });
 
     it("toggles made while a sync runs wait as one sync of the latest scripts, not one each", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
         const m = mockChrome();
         let release!: () => void;
         m.us.register.mockImplementationOnce(() => new Promise<void>((r) => (release = r)));
@@ -82,7 +85,9 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         m.calls.length = 0;
         release();
         await Promise.all([first, ...later]);
-        expect(m.calls).toEqual(["unregister tt-iso-s1", "reset s1"]);
+        expect(m.calls).toEqual([]);
+        await vi.advanceTimersByTimeAsync(60_000);
+        await vi.waitFor(() => expect(m.calls).toEqual(["unregister tt-iso-s1", "reset s1"]));
     });
 
     it("without the optional permission: no-permission, nothing registered", async () => {
@@ -137,7 +142,8 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         expect(m.registered.get("tt-iso-s1").worldId).toBeUndefined();
     });
 
-    it("re-syncing on save: unchanged registrations stay, changed routes update, removed scripts go (and their worlds reset)", async () => {
+    it("re-syncing on save: unchanged registrations stay, changed routes update, removed scripts go a minute later (and their worlds reset)", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
         const m = mockChrome();
         await syncUserScripts([
             { id: "s1", routes: [route("https://a.example/*")] },
@@ -151,10 +157,13 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         ]);
         expect(m.calls).toEqual([]);
         await syncUserScripts([{ id: "s1", routes: [route("https://c.example/*")] }, { id: "s3", routes: [route("https://d.example/*")] }]);
-        expect(m.calls).toEqual(["unregister tt-iso-s2", "reset s2", "update tt-iso-s1", "register tt-iso-s3"]);
+        expect(m.calls).toEqual(["update tt-iso-s1", "register tt-iso-s3"]);
+        await vi.advanceTimersByTimeAsync(60_000);
+        await vi.waitFor(() => expect(m.calls).toEqual(["update tt-iso-s1", "register tt-iso-s3", "unregister tt-iso-s2", "reset s2"]));
         expect(m.registered.get("tt-iso-s1").js[0].code).toContain("https://c.example/*");
-        // other extensions' ids (or a user's) are never touched
+        // other extensions' ids (or a user's) are never touched: a restarted worker reads Chrome's list
         m.registered.set("other", { id: "other", js: [] });
+        resetUserScripts();
         await syncUserScripts([]);
         expect([...m.registered.keys()]).toEqual(["other"]);
     });
@@ -173,6 +182,7 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
     });
 
     it("onSite: one MAIN-world registration per script; a save updates it and runs nothing in open tabs", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
         const m = mockChrome();
         m.us.execute = vi.fn(async () => []);
         await syncUserScripts([], [{ id: "s1", units: ["u1", "lib"], routes: anyHost }]);
@@ -184,7 +194,8 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         await syncUserScripts([{ id: "s1", routes: [route("https://a.example/*")] }]);
         expect(m.registered.has("tt-main-s1") && m.registered.has("tt-main-s2")).toBe(true);
         await syncUserScripts([], [{ id: "s2", units: ["v1"], routes: anyHost }]);
-        expect(m.registered.has("tt-main-s1")).toBe(false);
+        await vi.advanceTimersByTimeAsync(60_000);
+        await vi.waitFor(() => expect(m.registered.has("tt-main-s1")).toBe(false));
         // open pages ask for what they lack (runSiteUnits): a tab that can't run code now holds up no sync
         expect(m.us.execute).not.toHaveBeenCalled();
     });
@@ -204,6 +215,36 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         resetUserScripts(); // a restarted worker: removals go at once
         await syncUserScripts([], []);
         expect(m.calls).toEqual(["unregister tt-iso-s1,tt-main-s1,tt-iso-s2,tt-main-s2", "reset s1", "reset s2"]);
+    });
+
+    it("a switched-off script stays registered (its code inert) until a minute passes without a switch-off: switching it back on meanwhile asks Chrome for nothing", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+        const m = mockChrome();
+        const iso = [{ id: "s1", routes: [route("https://a.example/*")] }];
+        const site = (u: string) => [{ id: "s1", units: [u], routes: anyHost }];
+        await syncUserScripts(iso, site("u1"));
+        m.calls.length = 0;
+        m.us.configureWorld.mockClear();
+        // off, and on again 30 s later
+        await syncUserScripts([], []);
+        await vi.advanceTimersByTimeAsync(30_000);
+        await syncUserScripts(iso, site("u1"));
+        expect(m.calls).toEqual([]);
+        expect(m.us.configureWorld).not.toHaveBeenCalled();
+        // each switch-off starts the minute over, then all go in one call: isolated off, onSite off 30 s later
+        await syncUserScripts([], site("u1"));
+        await vi.advanceTimersByTimeAsync(30_000);
+        await syncUserScripts([], []);
+        await vi.advanceTimersByTimeAsync(59_000);
+        expect(m.calls).toEqual([]);
+        await vi.advanceTimersByTimeAsync(1_000);
+        await vi.waitFor(() => expect(m.calls).toEqual(["unregister tt-main-s1,tt-iso-s1", "reset s1"]));
+        // back on with changed code while idle: updated in place, never registered twice
+        m.calls.length = 0;
+        await syncUserScripts([], site("u1"));
+        await syncUserScripts([], []);
+        await syncUserScripts([], site("u2"));
+        expect(m.calls).toEqual(["register tt-main-s1", "update tt-main-s1"]);
     });
 
     it("registrations inject only on their routes' hosts (any-host routes: every page); an older version's every-page registration is narrowed once", async () => {
@@ -394,6 +435,7 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
     });
 
     it("incremental syncs skip full getScripts() and redundant configureWorld() calls, and self-heal on drift", async () => {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
         const m = mockChrome();
         const s1 = { id: "s1", routes: [route("https://a.example/*")] };
         const s2 = { id: "s2", routes: [route("https://b.example/*")] };
@@ -406,13 +448,14 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         m.us.configureWorld.mockClear();
         m.calls.length = 0;
 
-        // Disabling s2 uses the in-memory mirror: no full getScripts(), no configureWorld() for s1
+        // Disabling s2 uses the in-memory mirror: no full getScripts(), no configureWorld() for s1; its registration goes a minute later
         await syncUserScripts([s1], [site1]);
+        await vi.advanceTimersByTimeAsync(60_000);
+        await vi.waitFor(() => expect(m.calls).toEqual(["unregister tt-iso-s2", "reset s2"]));
         expect(m.us.getScripts.mock.calls.filter((c: any[]) => c.length === 0)).toHaveLength(0);
         expect(m.us.configureWorld).not.toHaveBeenCalled();
-        expect(m.calls).toEqual(["unregister tt-iso-s2", "reset s2"]);
 
-        // Re-enabling s2 configures only s2's world (s1 stays cached)
+        // Re-enabling s2 once it went configures only s2's world (s1 stays cached)
         m.calls.length = 0;
         await syncUserScripts([s1, s2], [site1]);
         expect(m.us.configureWorld).toHaveBeenCalledTimes(1);

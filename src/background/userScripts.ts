@@ -74,8 +74,21 @@ let syncing: Promise<void> = Promise.resolve();
 let queuedSync: Promise<void> | null = null;
 /** in-memory mirror of what we registered/configured in this SW lifetime to avoid full getScripts()/configureWorld() IPC on every toggle */
 const configuredWorlds = new Set<string>();
-/** our registrations by id (`tt-iso-…`, `tt-main-…`): their {@link regHash}, and the world of an isolated one; null: ask Chrome */
-let synced: Map<string, { hash: string; worldId?: string }> | null = null;
+/** a registration of ours: its {@link regHash}, the world of an isolated one, and since when it's no longer wanted (see {@link IDLE_MS}) */
+type Reg = { hash: string; worldId?: string; idleSince?: number };
+/** our registrations by id (`tt-iso-…`, `tt-main-…`); null: ask Chrome */
+let synced: Map<string, Reg> | null = null;
+/**
+ * How long a script no longer wanted (switched off, deleted) stays registered:
+ * each register/update/unregister makes Chrome re-send every registered script
+ * to every renderer, so switching it back on meanwhile costs no call, and the
+ * switch-offs of a busy minute go in one. Its code still injects into new
+ * frames, inert: the page's hook compiles only the onSite units its status
+ * names, and the isolated runtime stops when the worker has no run for it.
+ */
+const IDLE_MS = 60_000;
+/** the sync that removes the idle registrations */
+let sweep: ReturnType<typeof setTimeout> | undefined;
 
 /** the running sync's current step (its busy label), the slower steps so far, and how long it waited for the one before */
 let syncStep = "";
@@ -228,7 +241,7 @@ async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
     const source = await step("runtime", runtimeSource);
     const fromCache = synced !== null;
     try {
-        let have: Map<string, { hash: string; worldId?: string }>;
+        let have: Map<string, Reg>;
         let stale: string[] = [];
         if (fromCache) have = new Map(synced!);
         else {
@@ -253,7 +266,7 @@ async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
         ];
         const add: any[] = [];
         const change: any[] = [];
-        const nextSynced = new Map<string, { hash: string; worldId?: string }>();
+        const nextSynced = new Map<string, Reg>();
         const size = { USER_SCRIPT: { bytes: 0, every: 0 }, MAIN: { bytes: 0, every: 0 } };
         for (const reg of regs) {
             const n = reg.js.reduce((sum: number, j: { code: string }) => sum + j.code.length, 0);
@@ -266,11 +279,17 @@ async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
             if (!old) add.push(reg);
             else if (old.hash !== hash || (reg.worldId !== undefined && old.worldId !== reg.worldId)) change.push(reg);
         }
-        const goneIso = [...have.keys()].filter((id) => id.startsWith(ID_PREFIX));
+        // `have`: no longer wanted. Kept while this worker knows since when (Chrome's list may be from long ago), all removed once the last went idle IDLE_MS ago
+        const now = Date.now();
+        const lastIdle = Math.max(0, ...[...have.values()].map((r) => r.idleSince ?? now));
+        const idle = fromCache && have.size > 0 && now - lastIdle < IDLE_MS;
+        if (idle) for (const [id, r] of have) nextSynced.set(id, { ...r, idleSince: r.idleSince ?? now });
+        const gone = idle ? [] : [...have.keys()];
+        const goneIso = gone.filter((id) => id.startsWith(ID_PREFIX));
         // worlds first: a registration may inject right away
         await step("worlds", () => ensureWorlds(us, perWorld, next.iso.map((s) => s.id)));
         // one call per kind, isolated and onSite together: each makes Chrome re-send every registered script to every renderer and rewrite its stored copy
-        if (stale.length || have.size) await step("unregister", () => us.unregister({ ids: [...stale, ...have.keys()] }));
+        if (stale.length || gone.length) await step("unregister", () => us.unregister({ ids: [...stale, ...gone] }));
         if (perWorld && typeof us.resetWorldConfiguration === "function" && goneIso.length) {
             await step("resetWorld", async () => {
                 for (const id of goneIso) {
@@ -283,10 +302,12 @@ async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
         if (change.length) await step("update", () => us.update(change));
         if (add.length) await step("register", () => us.register(add));
         synced = nextSynced;
+        clearTimeout(sweep);
+        sweep = idle ? setTimeout(() => void syncUserScripts(), lastIdle + IDLE_MS - now) : undefined;
         dlogLevel(
             "userScripts",
             "debug",
-            `user scripts: ${next.iso.length} isolated, ${next.site.length} onSite registered (${add.length} new, ${change.length} changed, ${have.size} removed)${perWorld ? "" : ", shared world"}${fromCache ? " [cached]" : ""} — ${Date.now() - t0} ms${stepNote(size)}`
+            `user scripts: ${next.iso.length} isolated, ${next.site.length} onSite registered (${add.length} new, ${change.length} changed, ${gone.length} removed${idle ? `, ${have.size} idle, removed in ${Math.ceil((lastIdle + IDLE_MS - now) / 1000)} s` : ""})${perWorld ? "" : ", shared world"}${fromCache ? " [cached]" : ""} — ${Date.now() - t0} ms${stepNote(size)}`
         );
     } catch (e) {
         clearSyncCache();
@@ -447,6 +468,8 @@ export function resetUserScripts(): void {
     siteExecWaiters.length = 0;
     syncing = Promise.resolve();
     queuedSync = null;
+    clearTimeout(sweep);
+    sweep = undefined;
     clearSyncCache();
     runtime = null;
 }
