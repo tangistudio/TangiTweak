@@ -81,6 +81,7 @@ import {
     type FsChangeRecord,
 } from "./folderSync/reconcilePlanner";
 import { createSupportFilesManager } from "./folderSync/supportFiles";
+import { STORAGE_KEYS } from "./storageRegistry";
 
 export { BACKUP_DIR };
 
@@ -199,7 +200,7 @@ async function refreshKnown(): Promise<void> {
 // would rebuild `known` from the CURRENT folder and silently absorb every
 // file added/changed/removed while it was down; without `owned` it would
 // lose the merge base and couldn't tell which side changed.
-const KNOWN_KEY = "folderSyncKnown";
+const KNOWN_KEY = STORAGE_KEYS.FOLDER_SYNC_KNOWN;
 
 function storageLocal(): chrome.storage.LocalStorageArea | null {
     return typeof chrome !== "undefined" && chrome.storage?.local ? chrome.storage.local : null;

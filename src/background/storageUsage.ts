@@ -15,6 +15,14 @@ import { packageUrlsIn, prunePackages } from "./engine/packageImports";
 import { PACKAGE_MODULES_KEY, PACKAGE_TYPINGS_KEY, packageClosure, type PackageModules, type StoredTypings } from "../shared/packageImports";
 import { bundleOf, dataReader, scriptRoles } from "../shared/tweakBundle";
 import { jsonBytes } from "../shared/storeOps";
+import {
+    STORAGE_KEYS,
+    classifyLocalKey,
+    classifySessionKey,
+    findOrphanScriptStoreKeys,
+    matchesSessionStoreKey,
+    scriptIdFromLocalStoreKey,
+} from "./storageRegistry";
 
 export interface HeapUsage {
     used: number;
@@ -75,10 +83,6 @@ export interface StorageUsageReport {
 
 export type CleanupAction = "logs" | "network" | "caches";
 
-const SCRIPT_STORE_PREFIX = "resStore.";
-const SESSION_STORE_PREFIX = "ttStores.";
-const ANALYZE_CACHE_KEY = "resAnalyzeCache";
-const SYNC_KEYS = new Set(["folderSyncKnown", "resFolders", "resScriptOrder", "resMetaVersion"]);
 const DEFAULT_SESSION_QUOTA = 10 * 1024 * 1024;
 
 function approxBytes(value: unknown): number {
@@ -155,21 +159,21 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
     const debugLogs = getDebugBuffer();
     const netEntries = networkSnapshot();
 
-    const scriptsById: Record<string, Script> = localAll.resScripts || {};
+    const scriptsById: Record<string, Script> = localAll[STORAGE_KEYS.SCRIPTS] || {};
     const dataById: Record<string, DataFile> = localAll[DATA_FILES_KEY] || {};
     const dataList = Object.values(dataById);
-    const paramsMap: Record<string, any> = localAll.resParams || {};
-    const layersMap: Record<string, any> = localAll.resScriptLayers || {};
+    const paramsMap: Record<string, any> = localAll[STORAGE_KEYS.PARAMS] || {};
+    const layersMap: Record<string, any> = localAll[STORAGE_KEYS.SCRIPT_LAYERS] || {};
     const pkgModules: PackageModules = localAll[PACKAGE_MODULES_KEY] || { aliases: {}, modules: {} };
     const pkgTypings: StoredTypings = localAll[PACKAGE_TYPINGS_KEY] || { files: {}, tops: {} };
-    const analyzeCache: Record<string, any> = localAll[ANALYZE_CACHE_KEY] || {};
+    const analyzeCache: Record<string, any> = localAll[STORAGE_KEYS.ANALYZE_CACHE] || {};
 
     // Measure local storage buckets
-    const scriptsBytes = approxBytes(localAll.resScripts);
+    const scriptsBytes = approxBytes(localAll[STORAGE_KEYS.SCRIPTS]);
     const dataFilesBytes = approxBytes(localAll[DATA_FILES_KEY]);
     const pkgModBytes = approxBytes(localAll[PACKAGE_MODULES_KEY]);
     const pkgTypBytes = approxBytes(localAll[PACKAGE_TYPINGS_KEY]);
-    const analyzeBytes = approxBytes(localAll[ANALYZE_CACHE_KEY]);
+    const analyzeBytes = approxBytes(localAll[STORAGE_KEYS.ANALYZE_CACHE]);
     const analyzeCount = Object.keys(analyzeCache).length;
 
     let liveScriptStoreBytes = 0;
@@ -183,9 +187,10 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
     for (const [k, v] of Object.entries(localAll)) {
         const b = approxBytes(v);
         localSumBytes += b + k.length;
-        if (k === "resScripts" || k === DATA_FILES_KEY || k === PACKAGE_MODULES_KEY || k === PACKAGE_TYPINGS_KEY || k === ANALYZE_CACHE_KEY) continue;
-        if (k.startsWith(SCRIPT_STORE_PREFIX)) {
-            const sid = k.slice(SCRIPT_STORE_PREFIX.length);
+        const bucket = classifyLocalKey(k);
+        if (bucket === "scripts" || bucket === "dataFiles" || bucket === "packageModules" || bucket === "packageTypings" || bucket === "analyzeCache") continue;
+        const sid = scriptIdFromLocalStoreKey(k);
+        if (sid !== null) {
             if (scriptsById[sid]) {
                 liveScriptStoreBytes += b;
                 liveScriptStoreKeys += Object.keys(v || {}).length;
@@ -193,9 +198,9 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
                 orphanStores++;
                 orphanBytes += b;
             }
-        } else if (k === "resParams" || k === "resScriptLayers") {
+        } else if (bucket === "tweakStores") {
             liveScriptStoreBytes += b;
-        } else if (SYNC_KEYS.has(k)) {
+        } else if (bucket === "folderSync") {
             syncBytes += b;
         } else {
             otherLocalBytes += b;
@@ -211,7 +216,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
     for (const [k, v] of Object.entries(sessionAll)) {
         const b = approxBytes(v);
         sessionSumBytes += b + k.length;
-        if (k.startsWith(SESSION_STORE_PREFIX)) {
+        if (classifySessionKey(k) === "sessionStores") {
             sessionStoreBytes += b;
             sessionStoreCount++;
         } else {
@@ -299,19 +304,17 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
     }
 
     // Attribute per-script code, disk storage, params, layers, and session caches
-    const sessionStoreEntries = Object.entries(sessionAll).filter(([k]) => k.startsWith(SESSION_STORE_PREFIX));
+    const sessionStoreEntries = Object.entries(sessionAll).filter(([k]) => classifySessionKey(k) === "sessionStores");
     for (const s of scripts) {
         const g = scriptToGroup.get(s.id)!;
         g.codeBytes += approxBytes(scriptsById[s.id] ?? s);
-        const storeVal = localAll[SCRIPT_STORE_PREFIX + s.id];
+        const storeVal = localAll[STORAGE_KEYS.SCRIPT_STORE_PREFIX + s.id];
         if (storeVal !== undefined) g.storeDiskBytes += approxBytes(storeVal);
         if (paramsMap[s.id] !== undefined) g.storeDiskBytes += approxBytes(paramsMap[s.id]);
         if (layersMap[s.id] !== undefined) g.storeDiskBytes += approxBytes(layersMap[s.id]);
         if (analyzeCache[s.id] !== undefined) g.storeDiskBytes += approxBytes(analyzeCache[s.id]);
-        const sessKey = SESSION_STORE_PREFIX + s.id;
-        const sessPrefix = sessKey + ".";
         for (const [k, v] of sessionStoreEntries) {
-            if (k === sessKey || k.startsWith(sessPrefix)) g.sessionBytes += approxBytes(v);
+            if (matchesSessionStoreKey(k, s.id)) g.sessionBytes += approxBytes(v);
         }
     }
 
@@ -472,8 +475,8 @@ export async function cleanupStorage(action: CleanupAction): Promise<StorageUsag
         await prunePackages(scripts.map((s) => ({ name: s.meta.name, code: s.code })));
         // Drop orphaned resStore.<deletedScriptId> keys whose script no longer exists
         const localAll = await localGet(null);
-        const liveIds = new Set(Object.keys(localAll.resScripts || {}));
-        const orphans = Object.keys(localAll).filter((k) => k.startsWith(SCRIPT_STORE_PREFIX) && !liveIds.has(k.slice(SCRIPT_STORE_PREFIX.length)));
+        const liveIds = new Set(Object.keys(localAll[STORAGE_KEYS.SCRIPTS] || {}));
+        const orphans = findOrphanScriptStoreKeys(localAll, liveIds);
         if (orphans.length && (globalThis as any).chrome?.storage?.local?.remove) {
             await new Promise<void>((resolve) => chrome.storage.local.remove(orphans, () => (void chrome.runtime?.lastError, resolve())));
         }

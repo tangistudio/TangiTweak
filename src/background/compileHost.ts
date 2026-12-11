@@ -26,6 +26,7 @@ import { ensurePackages, loadPackages, packagesSig, packagesSnapshot } from "./e
 import { SW_EPOCH } from "./engine/stores";
 import { log } from "./engine/logs";
 import { scriptGraph } from "../shared/moduleGraph";
+import { STORAGE_KEYS } from "./storageRegistry";
 
 interface PlainScript {
     id: string;
@@ -370,7 +371,7 @@ async function analyzeNow(
 
 // ---- analyze cache (MV3): local storage so it survives extension reloads ----
 
-const ANALYZE_CACHE_KEY = "resAnalyzeCache";
+const ANALYZE_CACHE_KEY = STORAGE_KEYS.ANALYZE_CACHE;
 
 type AnalyzeCache = Record<string, { closureSig?: string; analyzed: Analyzed }>;
 

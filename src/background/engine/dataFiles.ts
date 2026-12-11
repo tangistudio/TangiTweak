@@ -5,6 +5,7 @@
  * recompile the importers).
  */
 import type { DataFileSource } from "../../shared/compile";
+import { STORAGE_KEYS } from "../storageRegistry";
 
 /** a JSON or SVG file scripts import (`import limits from "./mock/rate-limits.json"`, an .svg as its markup); it never runs */
 export interface DataFile {
@@ -15,9 +16,9 @@ export interface DataFile {
     savedAt: number;
 }
 
-export const DATA_FILES_KEY = "resDataFiles";
+export const DATA_FILES_KEY = STORAGE_KEYS.DATA_FILES;
 /** explicit folder paths (empty ones included); folders with contents are implied */
-export const FOLDERS_KEY = "resFolders";
+export const FOLDERS_KEY = STORAGE_KEYS.FOLDERS;
 /** largest data file (characters) */
 export const MAX_DATA_FILE = 5 * 1024 * 1024;
 

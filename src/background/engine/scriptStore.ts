@@ -14,6 +14,7 @@ import { DATA_FILES_KEY, FOLDERS_KEY, MAX_DATA_FILE, localGet, setDataFilesSnaps
 import { allFolders, ancestorFolders, isInFolder, movedPath, stackingOrder } from "../../shared/folders";
 import { dataFilePathProblem, folderPathProblem, scriptNameProblem, scriptFileKey } from "../../shared/scriptName";
 import { perf } from "../perfMonitor";
+import { STORAGE_KEYS } from "../storageRegistry";
 
 export interface Script {
     id: string;
@@ -29,10 +30,10 @@ export interface Script {
     layers?: ScriptLayers;
 }
 
-const STORE_KEY = "resScripts";
-const ORDER_KEY = "resScriptOrder";
+const STORE_KEY = STORAGE_KEYS.SCRIPTS;
+const ORDER_KEY = STORAGE_KEYS.SCRIPT_ORDER;
 /** the extension version that compiled the stored meta */
-const META_VERSION_KEY = "resMetaVersion";
+const META_VERSION_KEY = STORAGE_KEYS.META_VERSION;
 
 const storageGet = localGet;
 
@@ -676,7 +677,7 @@ export function deleteFolder(path: string): Promise<{ scripts: number; dataFiles
 }
 
 // ---- per-script KV storage ----
-const SCRIPT_STORE_PREFIX = "resStore.";
+const SCRIPT_STORE_PREFIX = STORAGE_KEYS.SCRIPT_STORE_PREFIX;
 
 export async function scriptStorageGet(scriptId: string, key: string): Promise<any> {
     const obj = await storageGet(SCRIPT_STORE_PREFIX + scriptId);
@@ -707,7 +708,7 @@ export async function scriptStorageDelete(scriptId: string, key: string): Promis
 }
 
 // ---- per-script layer set by the user (popup, Editor, .tweak/settings.json) ----
-const LAYERS_KEY = "resScriptLayers";
+const LAYERS_KEY = STORAGE_KEYS.SCRIPT_LAYERS;
 
 /** The user's layer per script id: { scriptId: layer }. */
 export async function loadScriptLayers(): Promise<Record<string, Layer>> {
@@ -726,7 +727,7 @@ export async function setScriptLayer(scriptId: string, layer: Layer | undefined)
 }
 
 // ---- per-script parameter values (tweak.params) ----
-const PARAMS_KEY = "resParams";
+const PARAMS_KEY = STORAGE_KEYS.PARAMS;
 
 /** Load all stored param values: { scriptId: { key: value } }. */
 export async function loadAllParamValues(): Promise<{ [scriptId: string]: Record<string, any> }> {

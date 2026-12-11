@@ -16,9 +16,10 @@
  */
 import type { Endpoint, Json, StoreOp, StorePersist, StoreSnapshot } from "../../shared/wire";
 import { STORE_MAX_BYTES, applyOps, badPath, badValue, cloneJson, isPlainObject, isTabScope, jsonBytes, jsonEqual, missingOps, persistedPart, splitStoreKey, storeKey, tabScopeId, tabScopeOfPage } from "../../shared/storeOps";
+import { STORAGE_KEYS } from "../storageRegistry";
 
 export const STORE_KEY_PREFIX = "$store:";
-const SESSION_PREFIX = "ttStores.";
+const SESSION_PREFIX = STORAGE_KEYS.SESSION_STORES_PREFIX;
 const RING = 256;
 const page = (p: unknown): string | undefined => (typeof p === "string" && p ? p : undefined);
 
