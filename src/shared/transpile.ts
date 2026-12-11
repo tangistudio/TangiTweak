@@ -73,15 +73,30 @@ function rewriteImportMeta(js: string): string {
     return out;
 }
 
+const TRANSPILE_CACHE_MAX = 256;
+const transpileCache = new Map<string, string>();
+
 setTranspiler((code) => {
-    try {
-        return rewriteImportMeta(plainImportCalls(transform(code, { transforms: ["typescript", "jsx", "imports"], jsxRuntime: "automatic", jsxImportSource: jsxImportSource(code), production: true, disableESTransforms: true }).code));
-    } catch {}
-    try {
-        return rewriteImportMeta(plainImportCalls(transform(code, { transforms: ["typescript", "imports"], disableESTransforms: true }).code));
-    } catch (e: any) {
-        // The script's error (Problems view) carries the syntax error and its line.
-        dlogLevel("compile", "debug", "TS transpile failed (a syntax error — see the Problems view)");
-        throw e;
+    const hit = transpileCache.get(code);
+    if (hit !== undefined) {
+        transpileCache.delete(code);
+        transpileCache.set(code, hit);
+        return hit;
     }
+    let out: string | undefined;
+    try {
+        out = rewriteImportMeta(plainImportCalls(transform(code, { transforms: ["typescript", "jsx", "imports"], jsxRuntime: "automatic", jsxImportSource: jsxImportSource(code), production: true, disableESTransforms: true }).code));
+    } catch {}
+    if (out === undefined) {
+        try {
+            out = rewriteImportMeta(plainImportCalls(transform(code, { transforms: ["typescript", "imports"], disableESTransforms: true }).code));
+        } catch (e: any) {
+            // The script's error (Problems view) carries the syntax error and its line.
+            dlogLevel("compile", "debug", "TS transpile failed (a syntax error — see the Problems view)");
+            throw e;
+        }
+    }
+    transpileCache.set(code, out);
+    if (transpileCache.size > TRANSPILE_CACHE_MAX) transpileCache.delete(transpileCache.keys().next().value!);
+    return out;
 });

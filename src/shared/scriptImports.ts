@@ -31,7 +31,7 @@
  */
 
 import { builtinSpec, jsxImportSource, usesJsx } from "./builtinSpecs";
-import { codeOnly } from "./codeScan";
+import { codeOnlyCached } from "./scriptSource";
 import { scriptFrame } from "./scriptError";
 import { finalUrl, isUrlSpec, makePackageLoader, packageClosure, urlImportMessage, type PackageModule, type PackageModules } from "./packageImports";
 import type { PackageFn } from "./siteCode";
@@ -43,7 +43,7 @@ const IMPORT_RE = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["']([^"'\n]
 function importMatches(code: string, blanked?: string): RegExpExecArray[] {
     const all = [...code.matchAll(IMPORT_RE)] as RegExpExecArray[];
     if (!all.length) return all;
-    const masked = blanked ?? codeOnly(code);
+    const masked = blanked ?? codeOnlyCached(code);
     return all.filter((m) => masked[m.index] !== " ");
 }
 
@@ -72,7 +72,7 @@ export function importSpecs(code: string): Set<string> {
     const cached = importSpecsCache.get(code);
     if (cached) return new Set(cached);
     const out = new Set<string>();
-    const blanked = codeOnly(code);
+    const blanked = codeOnlyCached(code);
     for (const m of importMatches(code, blanked)) out.add(m[1]);
     if (usesJsx(code, blanked)) out.add(`${jsxImportSource(code)}/jsx-runtime`);
     if (importSpecsCache.size >= IMPORT_SPECS_CACHE_MAX) importSpecsCache.clear();

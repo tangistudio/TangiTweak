@@ -8,7 +8,7 @@
 import type { Script } from "./scriptStore";
 import { loadScriptLayers } from "./scriptStore";
 import { dataFilesSnapshot } from "./dataFiles";
-import { bundleOf, dataReader, scriptRoles } from "../../shared/tweakBundle";
+import { createBundleIndex } from "../../shared/tweakBundle";
 import { layerOf } from "../../shared/packageMetadata";
 import { packagesSig } from "./packageImports";
 import { isUrlSpec, packageClosure, type PackageModules } from "../../shared/packageImports";
@@ -98,16 +98,18 @@ export function withAnalyzedMeta(scripts: Script[], analyzed: Map<string, Analyz
 /** each script's explicit layers: the user's setting and its package.json `tangitweak.layer` (data files must be loaded) */
 export async function scriptLayersOf(scripts: Script[]): Promise<Map<string, ScriptLayers>> {
     const user = await loadScriptLayers();
-    const read = dataReader(dataFilesSnapshot());
-    const roles = scriptRoles(scripts, dataFilesSnapshot());
+    const bundles = createBundleIndex(
+        scripts.map((s) => s.meta.name),
+        dataFilesSnapshot()
+    );
     const idOf = new Map(scripts.map((s) => [s.meta.name, s.id]));
     const out = new Map<string, ScriptLayers>();
     for (const s of scripts) {
         const l: ScriptLayers = {};
-        const r = roles.get(s.id);
-        const u = user[s.id] ?? (r?.role === "module" && r.entry ? user[idOf.get(r.entry) ?? ""] : undefined);
+        const r = bundles.roleOf(s.meta.name);
+        const u = user[s.id] ?? (r.role === "module" ? user[idOf.get(r.entry) ?? ""] : undefined);
         if (u) l.user = u;
-        const pkg = layerOf(bundleOf(s.meta.name, read)?.pkg);
+        const pkg = layerOf(r.role !== "rewrite" ? r.bundle.pkg : undefined);
         if (pkg) l.pkg = pkg;
         out.set(s.id, l);
     }

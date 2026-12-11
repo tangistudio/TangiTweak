@@ -46,6 +46,7 @@ import { proxy } from "valtio/vanilla";
 import { ReplicaHub } from "./storeReplica";
 import { claimStoreName, storePersist } from "./storeOps";
 import { analyzeScript, lintLineWarning, rulesMessage, scriptLint, type LintAnalysis, type NetAnalysis } from "./scriptLint";
+import { extractToastUsage } from "./scriptSource";
 import type { StorePersist, WireRequest, WireResponse } from "./wire";
 import { fromWireResponse, splitFetchInit, toWireRequest, type WtFetchInit } from "./ttFetch";
 
@@ -1317,6 +1318,17 @@ export interface SiteUse {
     handles: string[];
 }
 
+function siteUsesFrom(a: LintAnalysis): SiteUse[] {
+    const out: SiteUse[] = [];
+    const names = (u: { name: string }[]) => u.map((x) => x.name);
+    for (const s of a.sites) {
+        const use: SiteUse = { nth: s.nth, pageStore: names(s.pageStore), globalStore: names(s.globalStore), handles: names(s.handles) };
+        if (s.tabStore.length) use.tabStore = names(s.tabStore);
+        if (use.pageStore.length || s.tabStore.length || use.globalStore.length || use.handles.length) out.push(use);
+    }
+    return out;
+}
+
 /**
  * For each `tweak.onSite(` call whose handler uses stores (`tweak.pageStore`,
  * `tweak.tabStore`, `tweak.globalStore`) or handles, what it uses: by the
@@ -1328,15 +1340,7 @@ export interface SiteUse {
  */
 export function onSiteUses(code: string): SiteUse[] {
     const a = analyzeScript(code);
-    if (!a) return [];
-    const out: SiteUse[] = [];
-    const names = (u: { name: string }[]) => u.map((x) => x.name);
-    for (const s of a.sites) {
-        const use: SiteUse = { nth: s.nth, pageStore: names(s.pageStore), globalStore: names(s.globalStore), handles: names(s.handles) };
-        if (s.tabStore.length) use.tabStore = names(s.tabStore);
-        if (use.pageStore.length || s.tabStore.length || use.globalStore.length || use.handles.length) out.push(use);
-    }
-    return out;
+    return a ? siteUsesFrom(a) : [];
 }
 
 /**
@@ -1415,7 +1419,7 @@ export function siteProblems(code: string, routes: RouteMeta[]): string[] {
     const a = analyzeScript(code);
     if (!a) return [];
     const out: string[] = net ? netSiteStoreProblems(a, routes) : [];
-    const uses = site ? onSiteUses(code) : [];
+    const uses = site ? siteUsesFrom(a) : [];
     const names = (n: string[]) => n.map((x) => `\`${x}\``).join(", ");
     // The code's own calls, in order (a module's, run with its tweak, are numbered with them).
     let nth = 0;
@@ -1447,8 +1451,6 @@ export function moduleSideEffectProblems(code: string): string[] {
         .map(lintLineWarning);
 }
 
-const lineAt = (code: string, at: number) => code.slice(0, at).split("\n").length;
-
 /**
  * Warnings for the Problems view about `tweak.every` and the toast setup, as
  * `"line N (warning): …"` when the line is known: a fixed interval under the
@@ -1475,14 +1477,16 @@ export function toastEveryProblems(
         if (e.error) at(e.line, `tweak.every #${e.index + 1}: ${e.error}`);
     }
     const repeated = meta.toast?.repeated;
-    if (repeated?.length) {
-        const calls = [...code.matchAll(/\.\s*toastStyle\s*\(/g)];
-        const second = calls[1] ?? calls[0];
-        at(second && lineAt(code, second.index!), `tweak.toastStyle: ${repeated.join(", ")} ${repeated.length > 1 ? "are" : "is"} set more than once; the last call wins`);
-    }
     const panes = new Set(meta.toast?.panes || []);
-    for (const m of code.matchAll(/\.\s*toast\s*\(\s*\{[^{}]*?\bpane\s*:\s*(["'`])([^"'`\n]+)\1/g)) {
-        if (!panes.has(m[2])) at(lineAt(code, m.index! + m[0].indexOf("pane")), `tweak.toast: no tweak.toastPane named "${m[2]}" in this script; the toast shows as a default one`);
+    if (repeated?.length || code.includes("toast")) {
+        const { styleLines, paneRefs } = extractToastUsage(code);
+        if (repeated?.length) {
+            const second = styleLines[1] ?? styleLines[0];
+            at(second, `tweak.toastStyle: ${repeated.join(", ")} ${repeated.length > 1 ? "are" : "is"} set more than once; the last call wins`);
+        }
+        for (const ref of paneRefs) {
+            if (!panes.has(ref.pane)) at(ref.line, `tweak.toast: no tweak.toastPane named "${ref.pane}" in this script; the toast shows as a default one`);
+        }
     }
     return out;
 }

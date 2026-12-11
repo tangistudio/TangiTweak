@@ -21,7 +21,7 @@ import { dlogLevel } from "../shared/debugLog";
 import { sandboxLink, serveSandbox } from "./sandboxLink";
 import type { ScriptRules } from "../shared/rulesProbe";
 import { dataFilesSig, ensureDataFiles, localGet } from "./engine/dataFiles";
-import { dataReader, gateCompiled } from "../shared/tweakBundle";
+import { createBundleIndex, dataReader, gateCompiled } from "../shared/tweakBundle";
 import { ensurePackages, loadPackages, packagesSig, packagesSnapshot } from "./engine/packageImports";
 import { SW_EPOCH } from "./engine/stores";
 import { log } from "./engine/logs";
@@ -188,15 +188,17 @@ export async function compileManyForStorage(
     const t0 = performance.now();
     await ensurePackages(scripts);
     const dataFiles = await ensureDataFiles();
-    const read = dataReader(dataFiles);
-    const names = scripts.map((s) => s.name);
+    const bundles = createBundleIndex(
+        scripts.map((s) => s.name),
+        dataFiles
+    );
     const byId = new Map(scripts.map((s) => [s.id, s]));
     const ungated = new Map<string, Analyzed>();
     const note = (id: string, r: Analyzed) => {
         const name = byId.get(id)?.name;
         dlogLevel("compile", "debug", `compiled "${name}" → active=${r.meta.active} match=${JSON.stringify(r.meta.match)} params=[${Object.keys(r.paramDefs || {}).join(", ")}] deps=[${(r.deps || []).join(", ")}]${r.error ? " — compile error (in the Problems view)" : ""}`);
         ungated.set(id, { meta: r.meta, paramDefs: r.paramDefs || {}, error: r.error, ...(r.syntaxError ? { syntaxError: r.syntaxError } : {}), deps: r.deps || [] });
-        out.set(id, gateCompiled(name ?? "", { meta: r.meta, paramDefs: r.paramDefs || {}, error: r.error }, names, read));
+        out.set(id, bundles.gateCompiled(name ?? "", { meta: r.meta, paramDefs: r.paramDefs || {}, error: r.error }));
     };
     // Use sandbox "analyze" so stores are primed and the sandbox's compile cache
     // is warmed alongside resAnalyzeCache: the immediate pipeline.reload() after
@@ -275,11 +277,13 @@ export async function analyzeScripts(scripts: { id: string; name: string; code: 
         return new Map(lastAnalyzed.map);
     }
     const out = await analyzeUngated(scripts, paramValues, dataFiles);
-    const read = dataReader(dataFiles);
-    const names = scripts.map((s) => s.name);
+    const bundles = createBundleIndex(
+        scripts.map((s) => s.name),
+        dataFiles
+    );
     for (const s of scripts) {
         const a = out.get(s.id);
-        if (a) out.set(s.id, gateCompiled(s.name, a, names, read));
+        if (a) out.set(s.id, bundles.gateCompiled(s.name, a));
     }
     // only cache complete passes — never pin a partial/failed sandbox response
     if (out.size === scripts.length) {

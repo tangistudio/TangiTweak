@@ -23,11 +23,11 @@
  * `scriptLintCore` is self-contained (no outer references): the ESLint
  * plugin written to synced folders embeds its source (generatedFiles).
  */
-import { parse } from "acorn";
 import { analyze } from "eslint-scope";
 import { transform } from "sucrase";
 import { jsxElementAt } from "./builtinSpecs";
 import { NO_SITE_STORE, SITE_NO_HANDLES, SITE_NO_STORES } from "./remote";
+import { parseScriptSource } from "./scriptSource";
 import { parseShortcut } from "./shortcut";
 
 export type LintRule =
@@ -730,32 +730,8 @@ export function jsxInTsAt(code: string): number {
     }
 }
 
-/** the script as plain JS with its lines kept (types and JSX gone), or null when it doesn't transpile */
-function lintJs(code: string): string | null {
-    try {
-        return transform(code, { transforms: ["typescript", "jsx"], jsxRuntime: "automatic", production: true, disableESTransforms: true }).code;
-    } catch {}
-    try {
-        return transform(code, { transforms: ["typescript"], disableESTransforms: true }).code;
-    } catch {
-        return null;
-    }
-}
-
-function parseJs(js: string): any {
-    const opts = { ecmaVersion: "latest", locations: true, ranges: true, allowHashBang: true, allowReturnOutsideFunction: true, allowAwaitOutsideFunction: true } as const;
-    try {
-        return { ast: parse(js, { ...opts, sourceType: "module" }), sourceType: "module" as const };
-    } catch {}
-    try {
-        return { ast: parse(js, { ...opts, sourceType: "script" }), sourceType: "script" as const };
-    } catch {
-        return null;
-    }
-}
-
 const cache = new Map<string, LintAnalysis | null>();
-const CACHE_MAX = 32;
+const CACHE_MAX = 256;
 
 /** the script's analysis (cached by source), or null when it doesn't parse (its compile error says why) */
 export function analyzeScript(code: string): LintAnalysis | null {
@@ -766,8 +742,7 @@ export function analyzeScript(code: string): LintAnalysis | null {
         return hit;
     }
     let out: LintAnalysis | null = null;
-    const js = lintJs(code);
-    const parsed = js === null ? null : parseJs(js);
+    const parsed = parseScriptSource(code);
     if (parsed) {
         try {
             const scopes = analyze(parsed.ast as any, { ecmaVersion: 2022, sourceType: parsed.sourceType, fallback: "iteration" } as any);

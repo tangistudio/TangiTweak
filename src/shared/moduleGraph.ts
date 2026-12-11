@@ -14,7 +14,7 @@ import { builtinSpec } from "./builtinSpecs";
 import { contentHash } from "./folderSync";
 import { finalUrl, isUrlSpec, packageClosure, type PackageModules } from "./packageImports";
 import { importResolver, importSpecs } from "./scriptImports";
-import { bareImport, bundleOf, dataReader } from "./tweakBundle";
+import { createBundleIndex } from "./tweakBundle";
 
 export interface GraphScript {
     id: string;
@@ -59,7 +59,10 @@ export function scriptGraph(
     packages?: PackageModules,
     recordedDeps?: ReadonlyMap<string, readonly string[] | undefined>
 ): ScriptGraph {
-    const read = dataReader(dataFiles);
+    const bundles = createBundleIndex(
+        scripts.map((s) => s.name),
+        dataFiles
+    );
     const dataHashes = new Map<string, string>();
     for (const d of dataFiles) dataHashes.set(d.path, hashText(d.text));
 
@@ -71,7 +74,7 @@ export function scriptGraph(
         if (!byName.has(s.name)) byName.set(s.name, s);
         codeHashes.set(s.id, hashText(s.code));
         paramHashes.set(s.id, hashText(stableJson(paramValues?.[s.id] ?? {})));
-        const b = bundleOf(s.name, read);
+        const b = bundles.bundleOf(s.name);
         bundleHashes.set(s.id, b ? `${b.pkgPath}:${dataHashes.get(b.pkgPath) ?? ""}` : "");
     }
 
@@ -98,7 +101,7 @@ export function scriptGraph(
                 mDeps.push(`url:${spec}`);
                 continue;
             }
-            const bare = bareImport(s.name, spec, read);
+            const bare = bundles.bareImport(s.name, spec);
             if (bare) {
                 dDeps.push(bare.pkgPath);
                 if ("url" in bare) pDeps.push(bare.url);
