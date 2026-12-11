@@ -26,20 +26,30 @@ export type FakeFiles = Map<string, { text: string; t: number }>;
  * NotFoundError unless `special` hands one out (a backup folder) or `dots`
  * lets them be (tweak data folders).
  */
-export function pathDir(files: FakeFiles, o: { tick: () => number; ops?: string[]; special?: (name: string) => any; dots?: boolean }, prefix = "", name = "d", dirs = new Set<string>()): any {
+export function pathDir(files: FakeFiles, o: { tick: () => number; ops?: string[]; special?: (name: string) => any; dots?: boolean; onGetFile?: (path: string) => void }, prefix = "", name = "d", dirs = new Set<string>()): any {
     const notFound = () => Object.assign(new Error("nf"), { name: "NotFoundError" });
-    const fileObj = (f: { text: string; t: number }) => ({ lastModified: f.t, size: f.text.length, text: async () => f.text, arrayBuffer: async () => new TextEncoder().encode(f.text).buffer });
+    const fileObj = (p: string) => {
+        const f = files.get(p);
+        if (!f) throw notFound();
+        // like Chrome: a snapshot can't be read once its file changed
+        const read = () => {
+            if (files.get(p) !== f) throw Object.assign(new Error("changed"), { name: "NotReadableError" });
+            return f.text;
+        };
+        o.onGetFile?.(p);
+        return { lastModified: f.t, size: f.text.length, text: async () => read(), arrayBuffer: async () => new TextEncoder().encode(read()).buffer };
+    };
     const under = (p: string) => (p.startsWith(prefix) ? p.slice(prefix.length) : undefined);
     return {
         kind: "directory",
         name,
         async *values() {
             const subs = new Set<string>();
-            for (const [p, f] of files) {
+            for (const p of files.keys()) {
                 const rest = under(p);
                 if (rest === undefined) continue;
                 if (rest.includes("/")) subs.add(rest.slice(0, rest.indexOf("/")));
-                else yield { kind: "file", name: rest, getFile: async () => fileObj(f) };
+                else yield { kind: "file", name: rest, getFile: async () => fileObj(p) };
             }
             for (const d of dirs) if (under(d) !== undefined && !under(d)!.includes("/")) subs.add(under(d)!);
             for (const n of subs) yield pathDir(files, o, prefix + n + "/", n, dirs);
@@ -51,7 +61,7 @@ export function pathDir(files: FakeFiles, o: { tick: () => number; ops?: string[
                 files.set(p, { text: "", t: o.tick() });
             }
             return {
-                getFile: async () => fileObj(files.get(p)!),
+                getFile: async () => fileObj(p),
                 createWritable: async () => ({
                     write: async (t: string | ArrayBuffer) => {
                         o.ops?.push(`write ${p}`);

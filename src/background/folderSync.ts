@@ -1219,13 +1219,25 @@ async function exportTweakDataNow(force = false, only?: TweakTarget[]): Promise<
         const scopeRoots = only ? only.map((t) => `${t.root}${dataFolder}/`) : null;
         const inScope = (p: string) => !scopeRoots || scopeRoots.some((r) => p.startsWith(r));
         await runPool([...want], SUPPORT_CONCURRENCY, async ([path, text]) => {
-            const sig = await statFile(path);
+            // signature and content from one snapshot: another browser's newer write can't pass for the tracked file and be overwritten
+            const file = await fileHandleAt(path)
+                .then((h: any) => h.getFile())
+                .catch(() => null);
+            const sig: FileSig | null = file && { lastModified: file.lastModified, size: file.size };
             const tracked = dataSigs.get(path);
             if (!force && ((sig && !sameSig(sig, tracked)) || dataBroken.has(path))) return;
             const hash = contentHash(text);
             if (!force && sig && sameSig(sig, tracked) && dataHashes.get(path) === hash) return;
+            let disk: string | null = null;
+            if (file) {
+                try {
+                    disk = await file.text();
+                } catch {
+                    if (!force) return; // it changed since the snapshot: the poll applies it
+                }
+            }
             let wrote = false;
-            if (!sig || !sameData(await readTextOrNull(path), text)) {
+            if (!sameData(disk, text)) {
                 if (!(await writeFile(path, text, false))) return;
                 wrote = true;
             }

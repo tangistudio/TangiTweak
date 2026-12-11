@@ -24,7 +24,8 @@ const listeners: ((c: any, area: string) => void)[] = [];
 };
 const files = new Map<string, { text: string; t: number }>();
 let clock = 1;
-const dir = pathDir(files, { tick: () => clock++, dots: true });
+const fsOpts: Parameters<typeof pathDir>[1] = { tick: () => clock++, dots: true };
+const dir = pathDir(files, fsOpts);
 vi.mock("../src/shared/folderSync", async (orig) => ({ ...(await orig<any>()), loadSavedHandle: async () => dir, saveHandle: async () => {}, clearSavedHandle: async () => {} }));
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -285,6 +286,33 @@ describe("a tweak's data folder in the synced folder", () => {
         await ss.setEnabled(a, true);
         await sleep(600);
         expect(json("a/.tweak/settings.json").enabled).toBe(true);
+        await sync.stop();
+    }, 20000);
+    it("another browser's write landing while this one re-exports what it applied is applied, not overwritten", async () => {
+        const sync = await import("../src/background/folderSync");
+        const ss = await import("../src/background/engine/scriptStore");
+        await seedBundle("a");
+        const a = ss.newId();
+        await ss.saveScript({ id: a, name: "a/index", code: CODE });
+        await sync.startFromStoredHandle({ fresh: true });
+        await sleep(600);
+
+        // the other browser turns it off, then back on just after the re-export of the "off" took its snapshot
+        const path = "a/.tweak/settings.json";
+        let applied = false;
+        const unlisten = ss.onScriptsChanged(() => (applied = true));
+        fsOpts.onGetFile = (p) => {
+            if (!applied || p !== path) return;
+            fsOpts.onGetFile = undefined;
+            files.set(path, { text: JSON.stringify({ enabled: true }), t: clock++ });
+        };
+        files.set(path, { text: JSON.stringify({ enabled: false }), t: clock++ });
+        await sync.flush();
+        unlisten();
+        expect(fsOpts.onGetFile).toBeUndefined();
+        expect(json(path).enabled).toBe(true);
+        await sync.flush();
+        expect((await ss.getScript(a))!.enabled).toBe(true);
         await sync.stop();
     }, 20000);
 });
