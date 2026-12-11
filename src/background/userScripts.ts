@@ -67,6 +67,8 @@ let checking: Promise<UserScriptsStatus> | null = null;
 const listeners: ((s: UserScriptsStatus) => void)[] = [];
 let wanted: { iso: IsoScript[]; site: SiteScript[] } = { iso: [], site: [] };
 let syncing: Promise<void> = Promise.resolve();
+/** the sync waiting its turn: it reads `wanted` when it starts, so calls made meanwhile join it */
+let queuedSync: Promise<void> | null = null;
 /** in-memory mirror of what we registered/configured in this SW lifetime to avoid full getScripts()/configureWorld() IPC on every toggle */
 const configuredWorlds = new Set<string>();
 let syncedIso: Map<string, { code: string; worldId?: string }> | null = null;
@@ -165,21 +167,24 @@ function runtimeSource(): Promise<string> {
  * Register exactly `scripts` (and configure their worlds) and `site`
  * (none: the last `site`);
  * does nothing while user scripts are off — `syncUserScripts()` again (no
- * argument) once they're on. Calls run one at a time.
+ * argument) once they're on. Calls run one at a time; the ones made while a
+ * sync waits its turn join it (toggling off, on, off during a slow register
+ * is one more sync, not three).
  */
 export function syncUserScripts(scripts?: IsoScript[], site?: SiteScript[]): Promise<void> {
     if (scripts) wanted = { iso: scripts, site: site ?? wanted.site };
-    const want = wanted;
+    if (queuedSync) return queuedSync;
     const queuedAt = Date.now();
     let started = false;
     const end = beginBusy(() => `userScripts:sync (${started ? syncStep : "queued"})`);
-    syncing = syncing
+    syncing = queuedSync = syncing
         .then(() => {
+            queuedSync = null;
             started = true;
             syncStep = "start";
             syncSteps = [];
             syncQueuedMs = Date.now() - queuedAt;
-            return doSync(want);
+            return doSync(wanted);
         })
         .catch((e: any) => dlogLevel("userScripts", "warn", `syncing user scripts failed at ${syncStep}: ${e?.message || e}`))
         .finally(end);
@@ -449,6 +454,7 @@ export function resetUserScripts(): void {
     siteExecActive = 0;
     siteExecWaiters.length = 0;
     syncing = Promise.resolve();
+    queuedSync = null;
     clearSyncCache();
     runtime = null;
 }

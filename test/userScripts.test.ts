@@ -59,11 +59,28 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         let release!: () => void;
         m.us.register.mockImplementationOnce(() => new Promise<void>((r) => (release = r)));
         const first = syncUserScripts([{ id: "s1", routes: [route("https://a.example/*")] }]);
+        await vi.waitFor(() => expect(m.us.register).toHaveBeenCalled());
         const second = syncUserScripts([]);
-        await vi.waitFor(() => expect(busyNow().map((b) => b.label)).toEqual(["userScripts:sync (register)", "userScripts:sync (queued)"]));
+        expect(busyNow().map((b) => b.label)).toEqual(["userScripts:sync (register)", "userScripts:sync (queued)"]);
         release();
         await Promise.all([first, second]);
         expect(busyNow()).toEqual([]);
+    });
+
+    it("toggles made while a sync runs wait as one sync of the latest scripts, not one each", async () => {
+        const m = mockChrome();
+        let release!: () => void;
+        m.us.register.mockImplementationOnce(() => new Promise<void>((r) => (release = r)));
+        const s1 = [{ id: "s1", routes: [route("https://a.example/*")] }];
+        const first = syncUserScripts(s1);
+        await vi.waitFor(() => expect(m.us.register).toHaveBeenCalled());
+        // off, on, off while Chrome is still registering (seconds when it's busy)
+        const later = [syncUserScripts([]), syncUserScripts(s1), syncUserScripts([])];
+        expect(busyNow().map((b) => b.label)).toEqual(["userScripts:sync (register)", "userScripts:sync (queued)"]);
+        m.calls.length = 0;
+        release();
+        await Promise.all([first, ...later]);
+        expect(m.calls).toEqual(["unregister tt-iso-s1", "reset s1"]);
     });
 
     it("without the optional permission: no-permission, nothing registered", async () => {
