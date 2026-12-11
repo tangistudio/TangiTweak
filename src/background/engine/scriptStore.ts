@@ -13,6 +13,7 @@ import { findParamDef, getParamAtPath, isValidParamValue, resolveParamValues, se
 import { DATA_FILES_KEY, FOLDERS_KEY, MAX_DATA_FILE, localGet, setDataFilesSnapshot, type DataFile } from "./dataFiles";
 import { allFolders, ancestorFolders, isInFolder, movedPath, stackingOrder } from "../../shared/folders";
 import { dataFilePathProblem, folderPathProblem, scriptNameProblem, scriptFileKey } from "../../shared/scriptName";
+import { perf } from "../perfMonitor";
 
 export interface Script {
     id: string;
@@ -91,14 +92,17 @@ export async function holdingChanges<T>(work: () => Promise<T>): Promise<T> {
 
 /** every script in stacking order (= explorer order: depth-first, subfolders before a folder's scripts) */
 export async function listScripts(): Promise<Script[]> {
+    const t0 = Date.now();
     const obj = await storageGet([STORE_KEY, ORDER_KEY, FOLDERS_KEY]);
     const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
     const order: string[] = obj[ORDER_KEY] || Object.keys(byId);
-    return stackingOrder(
+    const list = stackingOrder(
         order.filter((id) => byId[id]).map((id) => byId[id]),
         (s) => s.meta.name,
         obj[FOLDERS_KEY] || []
     );
+    perf.listScripts(Date.now() - t0, list.length);
+    return list;
 }
 
 export async function getScript(id: string): Promise<Script | undefined> {
@@ -106,14 +110,24 @@ export async function getScript(id: string): Promise<Script | undefined> {
     return (obj[STORE_KEY] || {})[id];
 }
 
+// ponytail: single FIFO write queue for resScripts/resScriptOrder/resDataFiles/resFolders;
+// Chrome storage keeps all scripts in one key and the sandbox compiles serially, so per-bundle
+// locking would still race on read-compile-write updates to STORE_KEY.
+let storeWrites: Promise<unknown> = Promise.resolve();
+function oneStoreWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const run = storeWrites.then(fn, fn);
+    storeWrites = run.catch(() => {});
+    return run;
+}
+
 export function saveScript(partial: Pick<Script, "id" | "code"> & Partial<Script> & { name?: string }): Promise<Script> {
-    return whileBusy(() => saveScriptNow(partial));
+    return whileBusy(() => oneStoreWrite(() => saveScriptNow(partial)), "scriptStore:save");
 }
 
 /** `signal`: abort before anything is stored (a running compile is left to finish unused) */
 export function saveScriptsBatch(partials: (Pick<Script, "id" | "code"> & Partial<Script> & { name?: string })[], signal?: AbortSignal): Promise<Script[]> {
     if (!partials.length) return Promise.resolve([]);
-    return whileBusy(() => saveScriptsBatchNow(partials, signal));
+    return whileBusy(() => oneStoreWrite(() => saveScriptsBatchNow(partials, signal)), "scriptStore:saveBatch");
 }
 
 /** `p`, or `signal`'s reason as soon as it aborts (the work itself runs on) */
@@ -128,6 +142,7 @@ function untilAborted<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
 }
 
 async function saveScriptsBatchNow(partials: (Pick<Script, "id" | "code"> & Partial<Script> & { name?: string })[], signal?: AbortSignal): Promise<Script[]> {
+    signal?.throwIfAborted();
     const obj = await storageGet([STORE_KEY, ORDER_KEY]);
     const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
     const order: string[] = obj[ORDER_KEY] || Object.keys(byId);
@@ -351,50 +366,65 @@ async function recompileMeta(byId: { [id: string]: Script }, ids: string[], allV
  * changed since — e.g. `binary: false` used to be dropped) or before
  * routes recorded their registration line: recompile it once, at startup.
  */
-export async function refreshStaleMeta(): Promise<void> {
-    const obj = await storageGet([STORE_KEY, META_VERSION_KEY]);
-    const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
-    const version = chrome.runtime.getManifest().version;
-    const otherVersion = obj[META_VERSION_KEY] !== version;
-    const stale = Object.values(byId)
-        .filter((s) => otherVersion || s.meta.routes?.some((r) => r.line === undefined))
-        .map((s) => s.id);
-    const changed = stale.length ? await recompileMeta(byId, stale, await loadAllParamValues()) : [];
-    if (otherVersion) await storageSet({ [META_VERSION_KEY]: version });
-    if (!changed.length) return;
-    // re-read: a save may have landed while compiling (MV3: sandbox RPC)
-    const fresh: { [id: string]: Script } = (await storageGet(STORE_KEY))[STORE_KEY] || {};
-    for (const id of changed) if (fresh[id]?.code === byId[id].code) fresh[id] = { ...fresh[id], meta: byId[id].meta, paramDefs: byId[id].paramDefs, error: byId[id].error };
-    await storageSet({ [STORE_KEY]: fresh });
-    notify();
-}
-
-export async function deleteScript(id: string): Promise<void> {
-    void clearScriptErrors(id);
-    void clearScriptTypeErrors(id);
-    const obj = await storageGet([STORE_KEY, ORDER_KEY]);
-    const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
-    const order: string[] = obj[ORDER_KEY] || [];
-    const gone = byId[id];
-    const importers = gone ? dependantsOf(gone.meta.name, plain(byId)).filter((x) => x !== id) : [];
-    delete byId[id];
-    // its importers' imports now resolve to stubs: drop what came from it (e.g. imported param defs)
-    if (importers.length) await recompileMeta(byId, importers, await loadAllParamValues());
-    const folders = gone ? await keptFolders([gone.meta.name]) : null;
-    await storageSet({
-        [STORE_KEY]: byId,
-        [ORDER_KEY]: order.filter((x) => x !== id),
-        ...(folders ? { [FOLDERS_KEY]: folders } : {}),
+export function refreshStaleMeta(): Promise<void> {
+    return oneStoreWrite(async () => {
+        const obj = await storageGet([STORE_KEY, META_VERSION_KEY]);
+        const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
+        const version = chrome.runtime.getManifest().version;
+        const otherVersion = obj[META_VERSION_KEY] !== version;
+        const stale = Object.values(byId)
+            .filter((s) => otherVersion || s.meta.routes?.some((r) => r.line === undefined))
+            .map((s) => s.id);
+        if (!stale.length) {
+            if (otherVersion) await storageSet({ [META_VERSION_KEY]: version });
+            return;
+        }
+        await whileBusy(async () => {
+            const changed = await recompileMeta(byId, stale, await loadAllParamValues());
+            if (otherVersion) await storageSet({ [META_VERSION_KEY]: version });
+            if (!changed.length) return;
+            const fresh: { [id: string]: Script } = (await storageGet(STORE_KEY))[STORE_KEY] || {};
+            for (const id of changed) if (fresh[id]?.code === byId[id].code) fresh[id] = { ...fresh[id], meta: byId[id].meta, paramDefs: byId[id].paramDefs, error: byId[id].error };
+            await storageSet({ [STORE_KEY]: fresh });
+            notify();
+        }, "scriptStore:refreshStaleMeta");
     });
-    void prunePackages(plain(byId));
-    notify();
 }
 
-export async function setEnabled(id: string, enabled: boolean): Promise<void> {
-    const script = await getScript(id);
-    if (!script) return;
-    script.enabled = enabled;
-    await saveScript(script);
+export function deleteScript(id: string): Promise<void> {
+    return oneStoreWrite(async () => {
+        void clearScriptErrors(id);
+        void clearScriptTypeErrors(id);
+        const obj = await storageGet([STORE_KEY, ORDER_KEY]);
+        const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
+        const order: string[] = obj[ORDER_KEY] || [];
+        const gone = byId[id];
+        const importers = gone ? dependantsOf(gone.meta.name, plain(byId)).filter((x) => x !== id) : [];
+        delete byId[id];
+        // its importers' imports now resolve to stubs: drop what came from it (e.g. imported param defs)
+        if (importers.length) await recompileMeta(byId, importers, await loadAllParamValues());
+        const folders = gone ? await keptFolders([gone.meta.name]) : null;
+        await storageSet({
+            [STORE_KEY]: byId,
+            [ORDER_KEY]: order.filter((x) => x !== id),
+            ...(folders ? { [FOLDERS_KEY]: folders } : {}),
+        });
+        void prunePackages(plain(byId));
+        notify();
+    });
+}
+
+export function setEnabled(id: string, enabled: boolean): Promise<void> {
+    return oneStoreWrite(async () => {
+        const obj = await storageGet(STORE_KEY);
+        const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
+        const prev = byId[id];
+        if (!prev || prev.enabled === enabled) return;
+        // flip enabled in place: code/name/params didn't change, so skip sandbox recompile and keep updatedAt intact
+        byId[id] = { ...prev, enabled };
+        await storageSet({ [STORE_KEY]: byId });
+        notify();
+    });
 }
 
 export function newId(): string {
@@ -489,52 +519,58 @@ async function commitDataFiles(byId: { [id: string]: Script }, data: { [id: stri
  * the stored text. Its importers (transitively) recompile and hot-apply.
  * Throws on an invalid path, a clash, or a text over MAX_DATA_FILE.
  */
-export async function saveDataFile(partial: { id?: string; path?: string; text?: string }): Promise<DataFile> {
-    const obj = await storageGet([STORE_KEY, DATA_FILES_KEY, FOLDERS_KEY]);
-    const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
-    const data: { [id: string]: DataFile } = obj[DATA_FILES_KEY] || {};
-    const id = partial.id || newDataFileId();
-    const prev = data[id];
-    const path = partial.path ?? prev?.path;
-    const text = partial.text ?? prev?.text ?? "";
-    if (!path) throw new Error("a data file needs a path");
-    const problem = dataFilePathProblem(path);
-    if (problem) throw new Error(`invalid data file path "${path}": ${problem}`);
-    if (text.length > MAX_DATA_FILE) throw new Error(`data file "${path}" is too large (${(text.length / 1048576).toFixed(1)} MB; at most 5 MB)`);
-    const folders = allFolders(obj[FOLDERS_KEY] || [], [...Object.values(byId).map((s) => s.meta.name), ...Object.values(data).filter((d) => d.id !== id).map((d) => d.path)]);
-    const clash = dataFileClash(path, data, folders, id);
-    if (clash) throw new Error(clash);
-    const file: DataFile = { id, path, text, savedAt: Date.now() };
-    data[id] = file;
-    const importers = dataDependants(path, plain(byId));
-    if (prev && prev.path !== path) for (const x of dataDependants(prev.path, plain(byId))) if (!importers.includes(x)) importers.push(x);
-    const kept = prev && folderOf(prev.path) !== folderOf(path) ? await keptFolders([prev.path]) : null;
-    await commitDataFiles(byId, data, importers, kept ? { [FOLDERS_KEY]: kept } : {});
-    return file;
+export function saveDataFile(partial: { id?: string; path?: string; text?: string }): Promise<DataFile> {
+    return oneStoreWrite(async () => {
+        const obj = await storageGet([STORE_KEY, DATA_FILES_KEY, FOLDERS_KEY]);
+        const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
+        const data: { [id: string]: DataFile } = obj[DATA_FILES_KEY] || {};
+        const id = partial.id || newDataFileId();
+        const prev = data[id];
+        const path = partial.path ?? prev?.path;
+        const text = partial.text ?? prev?.text ?? "";
+        if (!path) throw new Error("a data file needs a path");
+        const problem = dataFilePathProblem(path);
+        if (problem) throw new Error(`invalid data file path "${path}": ${problem}`);
+        if (text.length > MAX_DATA_FILE) throw new Error(`data file "${path}" is too large (${(text.length / 1048576).toFixed(1)} MB; at most 5 MB)`);
+        const folders = allFolders(obj[FOLDERS_KEY] || [], [...Object.values(byId).map((s) => s.meta.name), ...Object.values(data).filter((d) => d.id !== id).map((d) => d.path)]);
+        const clash = dataFileClash(path, data, folders, id);
+        if (clash) throw new Error(clash);
+        const file: DataFile = { id, path, text, savedAt: Date.now() };
+        data[id] = file;
+        const importers = dataDependants(path, plain(byId));
+        if (prev && prev.path !== path) for (const x of dataDependants(prev.path, plain(byId))) if (!importers.includes(x)) importers.push(x);
+        const kept = prev && folderOf(prev.path) !== folderOf(path) ? await keptFolders([prev.path]) : null;
+        await commitDataFiles(byId, data, importers, kept ? { [FOLDERS_KEY]: kept } : {});
+        return file;
+    });
 }
 
-export async function deleteDataFile(id: string): Promise<void> {
-    const obj = await storageGet([STORE_KEY, DATA_FILES_KEY]);
-    const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
-    const data: { [id: string]: DataFile } = obj[DATA_FILES_KEY] || {};
-    const gone = data[id];
-    if (!gone) return;
-    delete data[id];
-    const kept = await keptFolders([gone.path]);
-    await commitDataFiles(byId, data, dataDependants(gone.path, plain(byId)), kept ? { [FOLDERS_KEY]: kept } : {});
+export function deleteDataFile(id: string): Promise<void> {
+    return oneStoreWrite(async () => {
+        const obj = await storageGet([STORE_KEY, DATA_FILES_KEY]);
+        const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
+        const data: { [id: string]: DataFile } = obj[DATA_FILES_KEY] || {};
+        const gone = data[id];
+        if (!gone) return;
+        delete data[id];
+        const kept = await keptFolders([gone.path]);
+        await commitDataFiles(byId, data, dataDependants(gone.path, plain(byId)), kept ? { [FOLDERS_KEY]: kept } : {});
+    });
 }
 
 /** add an (empty) folder; its missing parents are implied. Throws on an invalid path or a clash with a data file. */
-export async function createFolder(path: string): Promise<void> {
-    const problem = folderPathProblem(path);
-    if (problem) throw new Error(`invalid folder name "${path}": ${problem}`);
-    const data = await loadDataStore();
-    const clash = [path, ...ancestorFolders(path)].find((f) => Object.values(data).some((d) => d.path.toLowerCase() === f.toLowerCase()));
-    if (clash) throw new Error(`"${clash}" is a data file`);
-    const folders = await loadFolderList();
-    if (folders.some((f) => f.toLowerCase() === path.toLowerCase())) return;
-    await storageSet({ [FOLDERS_KEY]: [...folders, path] });
-    notify();
+export function createFolder(path: string): Promise<void> {
+    return oneStoreWrite(async () => {
+        const problem = folderPathProblem(path);
+        if (problem) throw new Error(`invalid folder name "${path}": ${problem}`);
+        const data = await loadDataStore();
+        const clash = [path, ...ancestorFolders(path)].find((f) => Object.values(data).some((d) => d.path.toLowerCase() === f.toLowerCase()));
+        if (clash) throw new Error(`"${clash}" is a data file`);
+        const folders = await loadFolderList();
+        if (folders.some((f) => f.toLowerCase() === path.toLowerCase())) return;
+        await storageSet({ [FOLDERS_KEY]: [...folders, path] });
+        notify();
+    });
 }
 
 /**
@@ -543,96 +579,100 @@ export async function createFolder(path: string): Promise<void> {
  * Import specifiers elsewhere are not rewritten. Throws on an invalid
  * target, a move into itself, or a clash.
  */
-export async function renameFolder(from: string, to: string): Promise<void> {
-    if (from === to) return;
-    const problem = folderPathProblem(to);
-    if (problem) throw new Error(`invalid folder name "${to}": ${problem}`);
-    if (isInFolder(to, from)) throw new Error(`can't move "${from}" into itself`);
-    const obj = await storageGet([STORE_KEY, DATA_FILES_KEY, FOLDERS_KEY]);
-    const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
-    const data: { [id: string]: DataFile } = obj[DATA_FILES_KEY] || {};
-    const explicit: string[] = obj[FOLDERS_KEY] || [];
-    const scripts = Object.values(byId);
-    const files = Object.values(data);
-    const existing = allFolders(explicit, [...scripts.map((s) => s.meta.name), ...files.map((d) => d.path)]);
-    if (!existing.includes(from)) throw new Error(`no folder "${from}"`);
-    // only a case change may land on an existing folder (itself)
-    if (to.toLowerCase() !== from.toLowerCase() && existing.some((f) => f.toLowerCase() === to.toLowerCase())) throw new Error(`a folder "${to}" already exists`);
-    const dataClash = [to, ...ancestorFolders(to)].find((f) => files.some((d) => !isInFolder(d.path, from) && d.path.toLowerCase() === f.toLowerCase()));
-    if (dataClash) throw new Error(`"${dataClash}" is a data file`);
-    const before = plain(byId);
-    const renamed: [string, string][] = [];
-    const moved: string[] = [];
-    for (const s of scripts) {
-        if (!isInFolder(s.meta.name, from)) continue;
-        const next = movedPath(s.meta.name, from, to);
-        if (scriptNameProblem(next)) throw new Error(`can't move "${s.meta.name}": ${scriptNameProblem(next)}`);
-        renamed.push([s.meta.name, next]);
-        moved.push(s.id);
-    }
-    const takenKeys = new Set(scripts.filter((s) => !isInFolder(s.meta.name, from)).map((s) => scriptFileKey(s.meta.name)));
-    const taken = renamed.find(([, next]) => takenKeys.has(scriptFileKey(next)));
-    if (taken) throw new Error(`a script named "${taken[1]}" already exists`);
-    const movedData: [string, string][] = [];
-    for (const d of files) {
-        if (!isInFolder(d.path, from)) continue;
-        const next = movedPath(d.path, from, to);
-        movedData.push([d.path, next]);
-        data[d.id] = { ...d, path: next };
-    }
-    for (const s of scripts) if (moved.includes(s.id)) byId[s.id] = { ...s, meta: { ...s.meta, name: movedPath(s.meta.name, from, to) } };
-    const after = plain(byId);
-    const folders = explicit.map((f) => (f.toLowerCase() === from.toLowerCase() ? to : movedPath(f, from, to)));
-    if (!folders.includes(to)) folders.push(to);
-    // the moved scripts resolve their relative imports from the new folder;
-    // whatever imported the old or imports the new paths recompiles
-    const affected = new Set(moved);
-    for (const [a, b] of renamed) for (const id of [...dependantsOf(a, before), ...dependantsOf(b, after)]) affected.add(id);
-    for (const [a, b] of movedData) for (const id of [...dependantsOf(a, before, "data"), ...dependantsOf(b, after, "data")]) affected.add(id);
-    setDataFilesSnapshot(data);
-    await recompileMeta(byId, [...affected], await loadAllParamValues());
-    await storageSet({ [STORE_KEY]: byId, [DATA_FILES_KEY]: data, [FOLDERS_KEY]: folders });
-    for (const [a, b] of renamed) for (const fn of renameListeners) await fn(a, b);
-    for (const id of affected) void clearScriptErrors(id);
-    notify();
+export function renameFolder(from: string, to: string): Promise<void> {
+    return oneStoreWrite(async () => {
+        if (from === to) return;
+        const problem = folderPathProblem(to);
+        if (problem) throw new Error(`invalid folder name "${to}": ${problem}`);
+        if (isInFolder(to, from)) throw new Error(`can't move "${from}" into itself`);
+        const obj = await storageGet([STORE_KEY, DATA_FILES_KEY, FOLDERS_KEY]);
+        const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
+        const data: { [id: string]: DataFile } = obj[DATA_FILES_KEY] || {};
+        const explicit: string[] = obj[FOLDERS_KEY] || [];
+        const scripts = Object.values(byId);
+        const files = Object.values(data);
+        const existing = allFolders(explicit, [...scripts.map((s) => s.meta.name), ...files.map((d) => d.path)]);
+        if (!existing.includes(from)) throw new Error(`no folder "${from}"`);
+        // only a case change may land on an existing folder (itself)
+        if (to.toLowerCase() !== from.toLowerCase() && existing.some((f) => f.toLowerCase() === to.toLowerCase())) throw new Error(`a folder "${to}" already exists`);
+        const dataClash = [to, ...ancestorFolders(to)].find((f) => files.some((d) => !isInFolder(d.path, from) && d.path.toLowerCase() === f.toLowerCase()));
+        if (dataClash) throw new Error(`"${dataClash}" is a data file`);
+        const before = plain(byId);
+        const renamed: [string, string][] = [];
+        const moved: string[] = [];
+        for (const s of scripts) {
+            if (!isInFolder(s.meta.name, from)) continue;
+            const next = movedPath(s.meta.name, from, to);
+            if (scriptNameProblem(next)) throw new Error(`can't move "${s.meta.name}": ${scriptNameProblem(next)}`);
+            renamed.push([s.meta.name, next]);
+            moved.push(s.id);
+        }
+        const takenKeys = new Set(scripts.filter((s) => !isInFolder(s.meta.name, from)).map((s) => scriptFileKey(s.meta.name)));
+        const taken = renamed.find(([, next]) => takenKeys.has(scriptFileKey(next)));
+        if (taken) throw new Error(`a script named "${taken[1]}" already exists`);
+        const movedData: [string, string][] = [];
+        for (const d of files) {
+            if (!isInFolder(d.path, from)) continue;
+            const next = movedPath(d.path, from, to);
+            movedData.push([d.path, next]);
+            data[d.id] = { ...d, path: next };
+        }
+        for (const s of scripts) if (moved.includes(s.id)) byId[s.id] = { ...s, meta: { ...s.meta, name: movedPath(s.meta.name, from, to) } };
+        const after = plain(byId);
+        const folders = explicit.map((f) => (f.toLowerCase() === from.toLowerCase() ? to : movedPath(f, from, to)));
+        if (!folders.includes(to)) folders.push(to);
+        // the moved scripts resolve their relative imports from the new folder;
+        // whatever imported the old or imports the new paths recompiles
+        const affected = new Set(moved);
+        for (const [a, b] of renamed) for (const id of [...dependantsOf(a, before), ...dependantsOf(b, after)]) affected.add(id);
+        for (const [a, b] of movedData) for (const id of [...dependantsOf(a, before, "data"), ...dependantsOf(b, after, "data")]) affected.add(id);
+        setDataFilesSnapshot(data);
+        await recompileMeta(byId, [...affected], await loadAllParamValues());
+        await storageSet({ [STORE_KEY]: byId, [DATA_FILES_KEY]: data, [FOLDERS_KEY]: folders });
+        for (const [a, b] of renamed) for (const fn of renameListeners) await fn(a, b);
+        for (const id of affected) void clearScriptErrors(id);
+        notify();
+    });
 }
 
 /** delete a folder and everything in it; the counts of what went */
-export async function deleteFolder(path: string): Promise<{ scripts: number; dataFiles: number; folders: number }> {
-    const obj = await storageGet([STORE_KEY, ORDER_KEY, DATA_FILES_KEY, FOLDERS_KEY]);
-    const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
-    const order: string[] = obj[ORDER_KEY] || Object.keys(byId);
-    const data: { [id: string]: DataFile } = obj[DATA_FILES_KEY] || {};
-    const explicit: string[] = obj[FOLDERS_KEY] || [];
-    const inside = (p: string) => isInFolder(p, path);
-    const before = plain(byId);
-    const goneScripts = Object.values(byId).filter((s) => inside(s.meta.name));
-    const goneData = Object.values(data).filter((d) => inside(d.path));
-    const subfolders = allFolders(explicit, [...before.map((s) => s.name), ...Object.values(data).map((d) => d.path)]).filter(inside);
-    for (const s of goneScripts) {
-        delete byId[s.id];
-        void clearScriptErrors(s.id);
-        void clearScriptTypeErrors(s.id);
-    }
-    for (const d of goneData) delete data[d.id];
-    const importers = new Set<string>();
-    for (const s of goneScripts) for (const id of dependantsOf(s.meta.name, before)) if (byId[id]) importers.add(id);
-    for (const d of goneData) for (const id of dependantsOf(d.path, before, "data")) if (byId[id]) importers.add(id);
-    setDataFilesSnapshot(data);
-    if (importers.size) await recompileMeta(byId, [...importers], await loadAllParamValues());
-    const folders = explicit.filter((f) => f.toLowerCase() !== path.toLowerCase() && !inside(f));
-    // its parent stays
-    const parent = folderOf(path);
-    if (parent && !folders.some((f) => f.toLowerCase() === parent.toLowerCase())) folders.push(parent);
-    await storageSet({
-        [STORE_KEY]: byId,
-        [ORDER_KEY]: order.filter((id) => byId[id]),
-        [DATA_FILES_KEY]: data,
-        [FOLDERS_KEY]: folders,
+export function deleteFolder(path: string): Promise<{ scripts: number; dataFiles: number; folders: number }> {
+    return oneStoreWrite(async () => {
+        const obj = await storageGet([STORE_KEY, ORDER_KEY, DATA_FILES_KEY, FOLDERS_KEY]);
+        const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
+        const order: string[] = obj[ORDER_KEY] || Object.keys(byId);
+        const data: { [id: string]: DataFile } = obj[DATA_FILES_KEY] || {};
+        const explicit: string[] = obj[FOLDERS_KEY] || [];
+        const inside = (p: string) => isInFolder(p, path);
+        const before = plain(byId);
+        const goneScripts = Object.values(byId).filter((s) => inside(s.meta.name));
+        const goneData = Object.values(data).filter((d) => inside(d.path));
+        const subfolders = allFolders(explicit, [...before.map((s) => s.name), ...Object.values(data).map((d) => d.path)]).filter(inside);
+        for (const s of goneScripts) {
+            delete byId[s.id];
+            void clearScriptErrors(s.id);
+            void clearScriptTypeErrors(s.id);
+        }
+        for (const d of goneData) delete data[d.id];
+        const importers = new Set<string>();
+        for (const s of goneScripts) for (const id of dependantsOf(s.meta.name, before)) if (byId[id]) importers.add(id);
+        for (const d of goneData) for (const id of dependantsOf(d.path, before, "data")) if (byId[id]) importers.add(id);
+        setDataFilesSnapshot(data);
+        if (importers.size) await recompileMeta(byId, [...importers], await loadAllParamValues());
+        const folders = explicit.filter((f) => f.toLowerCase() !== path.toLowerCase() && !inside(f));
+        // its parent stays
+        const parent = folderOf(path);
+        if (parent && !folders.some((f) => f.toLowerCase() === parent.toLowerCase())) folders.push(parent);
+        await storageSet({
+            [STORE_KEY]: byId,
+            [ORDER_KEY]: order.filter((id) => byId[id]),
+            [DATA_FILES_KEY]: data,
+            [FOLDERS_KEY]: folders,
+        });
+        if (goneScripts.length) void prunePackages(plain(byId));
+        notify();
+        return { scripts: goneScripts.length, dataFiles: goneData.length, folders: subfolders.length };
     });
-    if (goneScripts.length) void prunePackages(plain(byId));
-    notify();
-    return { scripts: goneScripts.length, dataFiles: goneData.length, folders: subfolders.length };
 }
 
 // ---- per-script KV storage ----
@@ -752,16 +792,18 @@ async function writeParamValue(scriptId: string, key: string, value: any, knownP
     // stored meta of the script and its importers
     const changed = s ? await recompileMeta(byId, [scriptId, ...dependantsOf(s.meta.name, plain(byId)).filter((id) => id !== scriptId)], all) : [];
     if (changed.length) {
-        // re-read: a save may have landed while compiling (MV3: sandbox RPC)
-        const fresh: { [id: string]: Script } = (await storageGet(STORE_KEY))[STORE_KEY] || {};
-        for (const id of changed) {
-            const u = byId[id];
-            if (fresh[id]?.code !== u.code) continue;
-            // a value the script can't load with (e.g. its `parse` throws) is
-            // a compile error: stored below, shown in the Problems view
-            fresh[id] = { ...fresh[id], meta: u.meta, paramDefs: u.paramDefs, error: u.error };
-        }
-        await storageSet({ [STORE_KEY]: fresh });
+        await oneStoreWrite(async () => {
+            // re-read: a save may have landed while compiling (MV3: sandbox RPC)
+            const fresh: { [id: string]: Script } = (await storageGet(STORE_KEY))[STORE_KEY] || {};
+            for (const id of changed) {
+                const u = byId[id];
+                if (fresh[id]?.code !== u.code) continue;
+                // a value the script can't load with (e.g. its `parse` throws) is
+                // a compile error: stored below, shown in the Problems view
+                fresh[id] = { ...fresh[id], meta: u.meta, paramDefs: u.paramDefs, error: u.error };
+            }
+            await storageSet({ [STORE_KEY]: fresh });
+        });
     }
     notify();
 }

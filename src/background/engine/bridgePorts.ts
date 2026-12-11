@@ -62,9 +62,14 @@ export function bridgeLinks(tabId?: number): BridgeLink[] {
     return tabs.flatMap((f) => [...f.values()]);
 }
 
-/** scripts changed: tell every connected bridge (the rest get the one-shot `bundleUpdate`) */
-export function pushBundleUpdate(scripts: { s: string; codeHash: string }[]): number {
-    const all = bridgeLinks();
-    for (const l of all) l.ep.push("bundle.update", { scripts });
-    return all.length;
+/** whether `(tabId, frameId)` currently has an open L2 `tt-bridge` port */
+export function hasBridgeLink(tabId: number, frameId: number): boolean {
+    return !!links.get(tabId)?.has(frameId);
+}
+
+/** scripts changed: tell matching connected bridges (the rest get the one-shot `bundleUpdate`) */
+export function pushBundleUpdate(scripts: { s: string; codeHash: string }[], match?: (link: BridgeLink) => boolean): number {
+    const targets = match ? bridgeLinks().filter(match) : bridgeLinks();
+    for (const l of targets) l.ep.push("bundle.update", { scripts });
+    return targets.length;
 }

@@ -1,0 +1,344 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import type { Script } from "../src/background/engine/scriptStore";
+import type { Analyzed } from "../src/background/compileHost";
+import type { RouteMeta } from "../src/shared/route";
+
+describe("pipeline hot-reload coalescing and route scoping", () => {
+    let scriptsState: Script[];
+    let analyzedState: Map<string, Analyzed>;
+    let analyzeCalls: number;
+    let analyzeGate: Promise<void> | null;
+    let tabsState: { id: number; url: string; frames: { frameId: number; url: string }[] }[];
+    let sentMessages: { tabId: number; msg: any; frameId?: number }[];
+    let bridgeLinksState: { tabId: number; frameId: number; url?: string }[];
+    let pushedTo: { tabId: number; frameId: number }[];
+    let pipeline: { reload(): Promise<void>; ready: Promise<void>; dispose(): void } | null = null;
+
+    function makeScript(id: string, name: string, code: string, routes: RouteMeta[], enabled = true): Script {
+        return {
+            id,
+            code,
+            enabled,
+            createdAt: 1,
+            updatedAt: 1,
+            meta: { active: routes.length > 0, name, match: [], routes },
+            paramDefs: {},
+            error: null,
+        };
+    }
+
+    function setScripts(list: Script[]) {
+        scriptsState = list;
+        analyzedState = new Map(
+            list.map((s) => [
+                s.id,
+                { meta: s.meta, paramDefs: s.paramDefs || {}, error: null, deps: [] },
+            ])
+        );
+    }
+
+    beforeEach(() => {
+        scriptsState = [];
+        analyzedState = new Map();
+        analyzeCalls = 0;
+        analyzeGate = null;
+        tabsState = [];
+        sentMessages = [];
+        bridgeLinksState = [];
+        pushedTo = [];
+        pipeline = null;
+        vi.resetModules();
+
+        const storageLocal: Record<string, any> = {};
+        vi.stubGlobal("chrome", {
+            runtime: {
+                id: "ext",
+                lastError: undefined,
+                getURL: (p: string) => "chrome-extension://ext/" + p,
+                onMessage: { addListener: () => {}, removeListener: () => {} },
+                sendMessage: () => {},
+            },
+            storage: {
+                local: {
+                    get: (k: any, cb?: any) => {
+                        const res = typeof k === "string" ? { [k]: storageLocal[k] } : { ...storageLocal };
+                        cb?.(res);
+                        return Promise.resolve(res);
+                    },
+                    set: (v: any, cb?: any) => {
+                        Object.assign(storageLocal, v);
+                        cb?.();
+                        return Promise.resolve();
+                    },
+                },
+                onChanged: { addListener: () => {}, removeListener: () => {} },
+            },
+            tabs: {
+                onRemoved: { addListener: () => {}, removeListener: () => {} },
+                onUpdated: { addListener: () => {}, removeListener: () => {} },
+                onReplaced: { addListener: () => {}, removeListener: () => {} },
+                query: (_q: any, cb: (tabs: any[]) => void) => cb(tabsState.map((t) => ({ id: t.id, url: t.url }))),
+                sendMessage: (tabId: number, msg: any, optsOrCb?: any, cb?: any) => {
+                    const frameId = typeof optsOrCb === "object" ? optsOrCb.frameId : undefined;
+                    sentMessages.push({ tabId, msg, frameId });
+                    (typeof optsOrCb === "function" ? optsOrCb : cb)?.();
+                },
+            },
+            webNavigation: {
+                onBeforeNavigate: { addListener: () => {}, removeListener: () => {} },
+                onCommitted: { addListener: () => {}, removeListener: () => {} },
+                onHistoryStateUpdated: { addListener: () => {}, removeListener: () => {} },
+                getAllFrames: ({ tabId }: { tabId: number }, cb: (frames: any[]) => void) => {
+                    const tab = tabsState.find((t) => t.id === tabId);
+                    cb(tab ? tab.frames : []);
+                },
+            },
+        });
+    });
+
+    afterEach(() => {
+        pipeline?.dispose();
+        vi.restoreAllMocks();
+    });
+
+    async function bootPipeline() {
+        vi.doMock("../src/background/engine/scriptStore", () => ({
+            listScripts: async () => scriptsState,
+            getScript: async (id: string) => scriptsState.find((s) => s.id === id),
+            onScriptsChanged: () => () => {},
+            saveScript: async () => {},
+            deleteScript: async () => {},
+            setEnabled: async () => {},
+            newId: () => "id",
+            scriptStorageGet: async () => undefined,
+            scriptStorageSet: async () => {},
+            loadAllParamValues: async () => ({}),
+            getParamValues: async () => ({}),
+            setParamValue: async () => {},
+            setParamFromCode: async () => {},
+            loadScriptLayers: async () => ({}),
+            setScriptLayer: async () => {},
+            listDataFiles: async () => [],
+            getDataFile: async () => undefined,
+            saveDataFile: async () => {},
+            deleteDataFile: async () => {},
+            listFolders: async () => [],
+            createFolder: async () => {},
+            renameFolder: async () => {},
+            deleteFolder: async () => {},
+        }));
+        vi.doMock("../src/background/engine/dataFiles", () => ({
+            dataFilesSnapshot: () => [],
+            ensureDataFiles: async () => [],
+            loadDataFiles: async () => [],
+        }));
+        vi.doMock("../src/background/engine/packageImports", () => ({
+            loadPackages: async () => ({ aliases: {}, modules: {}, failed: {} }),
+            packagesSig: () => "",
+            packagesSnapshot: () => ({ aliases: {}, modules: {}, failed: {} }),
+            requestPackages: async () => {},
+        }));
+        vi.doMock("../src/background/engine/stores", () => ({
+            prepareStores: async () => {},
+            storeOwner: { retain: () => {}, onChange: () => () => {}, init: async () => ({}) },
+        }));
+        vi.doMock("../src/background/compileHost", () => ({
+            analyzeScripts: async () => {
+                analyzeCalls++;
+                if (analyzeGate) await analyzeGate;
+                return new Map(analyzedState);
+            },
+        }));
+        vi.doMock("../src/background/userScripts", () => ({
+            canRunPanes: async () => true,
+            onUserScriptsStatus: () => () => {},
+            runSiteUnits: async () => {},
+            syncUserScripts: async () => {},
+            userScriptsStatus: async () => "ok",
+        }));
+        vi.doMock("../src/background/engine/bridgePorts", () => ({
+            onBridgeConnect: () => () => {},
+            bridgeLinks: () => [],
+            hasBridgeLink: (tabId: number, frameId: number) =>
+                bridgeLinksState.some((l) => l.tabId === tabId && l.frameId === frameId),
+            pushBundleUpdate: (_scripts: any, match?: (link: any) => boolean) => {
+                const links = bridgeLinksState.map((l) => ({
+                    tabId: l.tabId,
+                    frameId: l.frameId,
+                    port: { sender: { url: l.url } },
+                }));
+                const targets = match ? links.filter(match) : links;
+                for (const t of targets) pushedTo.push({ tabId: t.tabId, frameId: t.frameId });
+                return targets.length;
+            },
+        }));
+        vi.doMock("../src/background/engine/overlayLinks", () => ({
+            pushIsoUpdate: () => {},
+            pushPreviewUpdate: () => {},
+            revalidateOverlayLinks: () => {},
+            setupOverlayLinks: () => {},
+        }));
+        vi.doMock("../src/background/engine/schedules", () => ({
+            createSchedules: () => ({ reload: async () => {}, dispose: () => {}, list: async () => [], runNow: async () => {} }),
+        }));
+        vi.doMock("../src/background/engine/pages", () => ({ installPages: () => {} }));
+        vi.doMock("../src/background/engine/busy", () => ({ beginBusy: () => () => {} }));
+
+        const { createPipeline } = await import("../src/background/engine/pipeline");
+        const noopStrategy: any = { reload: () => {}, dispose: () => {}, active: () => false, matchingNames: () => [] };
+        const p = createPipeline(
+            noopStrategy,
+            { ...noopStrategy, handleRequest: async () => null },
+            { ...noopStrategy, attach: async () => {}, detach: () => {}, isAttached: () => false },
+            noopStrategy,
+            { ...noopStrategy, reload: async () => {} }
+        );
+        pipeline = p;
+        await p.ready;
+        return p;
+    }
+
+    it("coalesces overlapping reload() calls into the in-flight pass plus one trailing pass", async () => {
+        setScripts([
+            makeScript("s1", "jira/index", "v1", [{ kind: "onDocument", index: 0, url: ["*://jira.mongodb.org/*"], exclude: [] }]),
+        ]);
+        tabsState = [{ id: 1, url: "https://jira.mongodb.org/browse/A-1", frames: [{ frameId: 0, url: "https://jira.mongodb.org/browse/A-1" }] }];
+        const p = await bootPipeline();
+        analyzeCalls = 0;
+        sentMessages = [];
+
+        let releaseFirst!: () => void;
+        analyzeGate = new Promise<void>((r) => (releaseFirst = r));
+
+        setScripts([makeScript("s1", "jira/index", "v2", [{ kind: "onDocument", index: 0, url: ["*://jira.mongodb.org/*"], exclude: [] }])]);
+        const r1 = p.reload();
+        // Three more saves land while the first reload is still analyzing
+        setScripts([makeScript("s1", "jira/index", "v3", [{ kind: "onDocument", index: 0, url: ["*://jira.mongodb.org/*"], exclude: [] }])]);
+        const r2 = p.reload();
+        setScripts([makeScript("s1", "jira/index", "v4", [{ kind: "onDocument", index: 0, url: ["*://jira.mongodb.org/*"], exclude: [] }])]);
+        const r3 = p.reload();
+        setScripts([makeScript("s1", "jira/index", "v5", [{ kind: "onDocument", index: 0, url: ["*://jira.mongodb.org/*"], exclude: [] }])]);
+        const r4 = p.reload();
+
+        expect(r2).toBe(r1);
+        expect(r3).toBe(r1);
+        expect(r4).toBe(r1);
+
+        analyzeGate = null;
+        releaseFirst();
+        await r1;
+
+        // 1 in-flight (discarded) + 1 trailing final pass = 2 total, NOT 4
+        expect(analyzeCalls).toBe(2);
+        // Only the final settled pass notified the tab
+        expect(sentMessages).toEqual([{ tabId: 1, msg: { type: "bundleUpdate" }, frameId: 0 }]);
+    });
+
+    it("scopes hot-reload updates to frames matching changed scripts, including teardown and broad fallbacks", async () => {
+        const jiraRoute: RouteMeta[] = [{ kind: "onDocument", index: 0, url: ["*://jira.mongodb.org/*"], exclude: [] }];
+        const pageNetRoute: RouteMeta[] = [{ kind: "onRequest", index: 0, url: ["*://api.example.com/*"], exclude: [], strategy: "page" }];
+        setScripts([
+            makeScript("jira", "jira/index", "v1", jiraRoute),
+            makeScript("net", "ray/index", "v1", pageNetRoute),
+        ]);
+        tabsState = [
+            {
+                id: 1,
+                url: "https://jira.mongodb.org/browse/ABC-1",
+                frames: [
+                    { frameId: 0, url: "https://jira.mongodb.org/browse/ABC-1" },
+                    { frameId: 7, url: "https://events.pagerduty.com/widget" },
+                    { frameId: 8, url: "about:blank" },
+                ],
+            },
+            {
+                id: 2,
+                url: "https://cloud.mongodb.com/",
+                frames: [
+                    { frameId: 0, url: "https://cloud.mongodb.com/" },
+                    { frameId: 4, url: "https://js.stripe.com/v3/controller.html" },
+                ],
+            },
+            {
+                id: 3,
+                url: "https://jira.mongodb.org/browse/ABC-2",
+                frames: [{ frameId: 0, url: "https://jira.mongodb.org/browse/ABC-2" }],
+            },
+        ];
+        // Tab 1 top frame + Tab 2 top frame have L2 ports; Tab 3 top frame does not
+        bridgeLinksState = [
+            { tabId: 1, frameId: 0, url: "https://jira.mongodb.org/browse/ABC-1" },
+            { tabId: 2, frameId: 0, url: "https://cloud.mongodb.com/" },
+        ];
+
+        const p = await bootPipeline();
+
+        // 1) Save Jira script: only Jira L2 port (tab 1) and Jira non-L2 frame (tab 3) are notified.
+        // Atlas, Stripe, PagerDuty, about:blank, and tab 1's redundant sendMessage are all skipped.
+        pushedTo = [];
+        sentMessages = [];
+        setScripts([
+            makeScript("jira", "jira/index", "v2", jiraRoute),
+            makeScript("net", "ray/index", "v1", pageNetRoute),
+        ]);
+        await p.reload();
+        expect(pushedTo).toEqual([{ tabId: 1, frameId: 0 }]);
+        expect(sentMessages).toEqual([{ tabId: 3, msg: { type: "bundleUpdate" }, frameId: 0 }]);
+
+        // 2) Disable Jira script: Jira frames STILL get notified so they tear down; Atlas/Stripe still skipped.
+        pushedTo = [];
+        sentMessages = [];
+        setScripts([
+            makeScript("jira", "jira/index", "v2", jiraRoute, false),
+            makeScript("net", "ray/index", "v1", pageNetRoute),
+        ]);
+        await p.reload();
+        expect(pushedTo).toEqual([{ tabId: 1, frameId: 0 }]);
+        expect(sentMessages).toEqual([{ tabId: 3, msg: { type: "bundleUpdate" }, frameId: 0 }]);
+
+        // 3) Edit ONLY callback code of a pure page-strategy network script: no tab needs a reload
+        // because route metadata sent to hooks didn't change (callbacks run in the background sandbox).
+        pushedTo = [];
+        sentMessages = [];
+        setScripts([
+            makeScript("jira", "jira/index", "v2", jiraRoute, false),
+            makeScript("net", "ray/index", "v2", pageNetRoute),
+        ]);
+        await p.reload();
+        expect(pushedTo).toEqual([]);
+        expect(sentMessages).toEqual([]);
+
+        // 4) Mixed script (Jira onDocument + page-strategy onRequest): editing its code only reloads Jira tabs.
+        setScripts([
+            makeScript("mixed", "bonsai/index", "v1", [jiraRoute[0], pageNetRoute[0]]),
+            makeScript("net", "ray/index", "v2", pageNetRoute),
+        ]);
+        await p.reload();
+        pushedTo = [];
+        sentMessages = [];
+        setScripts([
+            makeScript("mixed", "bonsai/index", "v2", [jiraRoute[0], pageNetRoute[0]]),
+            makeScript("net", "ray/index", "v2", pageNetRoute),
+        ]);
+        await p.reload();
+        expect(pushedTo).toEqual([{ tabId: 1, frameId: 0 }]);
+        expect(sentMessages).toEqual([{ tabId: 3, msg: { type: "bundleUpdate" }, frameId: 0 }]);
+
+        // 5) Changing the page-strategy onRequest URL pattern DOES broadcast to all L2 ports and tabs.
+        const pageNetRouteV2: RouteMeta[] = [
+            { kind: "onRequest", index: 0, url: ["*://api2.example.com/*"], exclude: [], strategy: "page" },
+        ];
+        pushedTo = [];
+        sentMessages = [];
+        setScripts([
+            makeScript("mixed", "bonsai/index", "v2", [jiraRoute[0], pageNetRoute[0]]),
+            makeScript("net", "ray/index", "v2", pageNetRouteV2),
+        ]);
+        await p.reload();
+        expect(pushedTo).toEqual([
+            { tabId: 1, frameId: 0 },
+            { tabId: 2, frameId: 0 },
+        ]);
+        expect(sentMessages.map((m) => m.tabId)).toEqual([1, 2, 3]);
+    });
+});

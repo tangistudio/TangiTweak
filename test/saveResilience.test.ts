@@ -97,6 +97,30 @@ describe("saveScript sandbox-failure resilience", () => {
         compileGate = Promise.resolve();
     });
 
+    it("serializes concurrent saveScript calls so neither write overwrites the other", async () => {
+        let releaseFirst!: () => void;
+        const firstGate = new Promise<void>((r) => (releaseFirst = r));
+        let firstPaused = false;
+        compileGate = new Promise<void>((r) => {
+            void firstGate.then(r);
+        });
+        const idA = newId();
+        const idB = newId();
+        // Start first save (blocks inside compileManyForStorage)
+        const pA = saveScript({ id: idA, name: "alpha", code: "export const a = 1;" });
+        await new Promise((r) => setTimeout(r, 15));
+        firstPaused = true;
+        // Kick off second save while first is mid-compile; it must queue behind pA instead of racing on resScripts
+        const pB = saveScript({ id: idB, name: "beta", code: "export const b = 2;" });
+        expect(firstPaused).toBe(true);
+        compileGate = Promise.resolve();
+        releaseFirst();
+        await Promise.all([pA, pB]);
+        expect(Object.keys(store.resScripts ?? {}).sort()).toEqual([idA, idB].sort());
+        expect(store.resScriptOrder).toContain(idA);
+        expect(store.resScriptOrder).toContain(idB);
+    });
+
     it("saveScriptsBatch of thousands of scripts finds dependants quickly", async () => {
         const batch = Array.from({ length: 4000 }, (_, i) => ({ id: "s" + i, name: "f/m" + i, code: `import "./m${(i + 1) % 10}";` }));
         const t0 = performance.now();

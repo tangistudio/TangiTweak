@@ -37,6 +37,7 @@
 import type { RouteMeta } from "../shared/route";
 import type { UserScriptsStatus } from "../shared/userScriptsStatus";
 import { dlogLevel } from "../shared/debugLog";
+import { beginBusy } from "./engine/busy";
 import { contentHash } from "../shared/folderSync";
 
 export const USER_SCRIPT_PORT = "tt-user-script";
@@ -45,6 +46,8 @@ const SITE_PREFIX = "tt-main-";
 /** the runtime compiles the script with `new Function`; the page's CSP doesn't apply */
 export const ISO_WORLD_CSP = "script-src 'self' 'unsafe-eval'; object-src 'self'";
 const STATUS_TTL_MS = 2000;
+const SITE_EXEC_CONCURRENCY = 4;
+const SITE_EXEC_SLOT_MS = 3000;
 
 /** a script with isolated onPage handlers */
 export interface IsoScript {
@@ -64,6 +67,16 @@ let checking: Promise<UserScriptsStatus> | null = null;
 const listeners: ((s: UserScriptsStatus) => void)[] = [];
 let wanted: { iso: IsoScript[]; site: SiteScript[] } = { iso: [], site: [] };
 let syncing: Promise<void> = Promise.resolve();
+/** in-memory mirror of what we registered/configured in this SW lifetime to avoid full getScripts()/configureWorld() IPC on every toggle */
+const configuredWorlds = new Set<string>();
+let syncedIso: Map<string, { code: string; worldId?: string }> | null = null;
+let syncedSite: Map<string, string> | null = null;
+
+function clearSyncCache(): void {
+    configuredWorlds.clear();
+    syncedIso = null;
+    syncedSite = null;
+}
 
 const api = (): any => {
     try {
@@ -85,7 +98,8 @@ export function userScriptsStatus(fresh = false): Promise<UserScriptsStatus> {
             if (!granted) value = "no-permission";
             else {
                 const us = api();
-                value = us ? await us.getScripts().then(() => "ok" as const, () => "off" as const) : "off";
+                // pass an impossible id filter so Chrome checks API availability without serializing all registered scripts
+                value = us ? await us.getScripts({ ids: ["__tt_probe__"] }).then(() => "ok" as const, () => "off" as const) : "off";
             }
         } catch {
             value = "off";
@@ -93,6 +107,7 @@ export function userScriptsStatus(fresh = false): Promise<UserScriptsStatus> {
         const changed = status?.value !== value;
         const first = !status;
         status = { value, at: Date.now() };
+        if (value !== "ok") clearSyncCache();
         if (changed && !first) for (const fn of listeners) fn(value);
         return value;
     })().finally(() => (checking = null));
@@ -131,58 +146,117 @@ function runtimeSource(): Promise<string> {
 export function syncUserScripts(scripts?: IsoScript[], site?: SiteScript[]): Promise<void> {
     if (scripts) wanted = { iso: scripts, site: site ?? wanted.site };
     const want = wanted;
-    syncing = syncing.then(() => doSync(want)).catch((e: any) => dlogLevel("userScripts", "warn", `syncing user scripts failed: ${e?.message || e}`));
+    const end = beginBusy("userScripts:sync");
+    syncing = syncing
+        .then(() => doSync(want))
+        .catch((e: any) => dlogLevel("userScripts", "warn", `syncing user scripts failed: ${e?.message || e}`))
+        .finally(end);
     return syncing;
 }
 
-async function doSync({ iso: want, site }: typeof wanted): Promise<void> {
+async function ensureWorlds(us: any, perWorld: boolean, ids: string[]): Promise<void> {
+    if (perWorld) {
+        const missing = ids.filter((id) => !configuredWorlds.has(id));
+        if (!missing.length) return;
+        await Promise.all(
+            missing.map(async (id) => {
+                await us.configureWorld({ worldId: id, csp: ISO_WORLD_CSP, messaging: true });
+                configuredWorlds.add(id);
+            })
+        );
+    } else if (ids.length && !configuredWorlds.has("")) {
+        await us.configureWorld({ csp: ISO_WORLD_CSP, messaging: true });
+        configuredWorlds.add("");
+    }
+}
+
+async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
     if ((await userScriptsStatus(true)) !== "ok") return;
     const us = api();
     if (!us) return;
+    const { iso: want, site } = next;
+    const t0 = Date.now();
     const perWorld = typeof us.getWorldConfigurations === "function";
     const source = await runtimeSource();
-    const registered = (await us.getScripts()) as any[];
-    // registrations under the ids of the extension's former name (Wiretrick) would run stale code
-    const stale = registered.filter((r) => /^wt-(iso|main)-/.test(r.id)).map((r) => r.id);
-    if (stale.length) await us.unregister({ ids: stale });
-    const have = new Map<string, any>(registered.filter((r) => r.id.startsWith(ID_PREFIX)).map((r) => [r.id, r]));
-    const add: any[] = [];
-    const change: any[] = [];
-    for (const s of want) {
-        const reg: any = { id: ID_PREFIX + s.id, matches: ["<all_urls>"], allFrames: true, runAt: "document_start", world: "USER_SCRIPT", js: [{ code: `${preludeFor(s)}\n${source}` }] };
-        if (perWorld) reg.worldId = s.id;
-        const old = have.get(reg.id);
-        have.delete(reg.id);
-        if (!old) add.push(reg);
-        else if (old.js?.[0]?.code !== reg.js[0].code || (perWorld && old.worldId !== s.id)) change.push(reg);
+    const fromCache = syncedIso !== null && syncedSite !== null;
+    try {
+        let haveIso: Map<string, { code: string; worldId?: string }>;
+        let haveSite: Map<string, string>;
+        if (fromCache) {
+            haveIso = new Map(syncedIso!);
+            haveSite = new Map(syncedSite!);
+        } else {
+            const registered = (await us.getScripts()) as any[];
+            // registrations under the ids of the extension's former name (Wiretrick) would run stale code
+            const stale = registered.filter((r) => /^wt-(iso|main)-/.test(r.id)).map((r) => r.id);
+            if (stale.length) await us.unregister({ ids: stale });
+            haveIso = new Map(
+                registered
+                    .filter((r) => r.id.startsWith(ID_PREFIX))
+                    .map((r) => [r.id, { code: contentHash(String(r.js?.[0]?.code ?? "")), worldId: r.worldId }])
+            );
+            haveSite = new Map(
+                registered
+                    .filter((r) => r.id.startsWith(SITE_PREFIX))
+                    .map((r) => [r.id, contentHash((r.js || []).map((j: any) => j.code).join("\0"))])
+            );
+        }
+        const add: any[] = [];
+        const change: any[] = [];
+        const nextIso = new Map<string, { code: string; worldId?: string }>();
+        for (const s of want) {
+            const code = `${preludeFor(s)}\n${source}`;
+            const hash = contentHash(code);
+            const reg: any = { id: ID_PREFIX + s.id, matches: ["<all_urls>"], allFrames: true, runAt: "document_start", world: "USER_SCRIPT", js: [{ code }] };
+            if (perWorld) reg.worldId = s.id;
+            nextIso.set(reg.id, { code: hash, worldId: perWorld ? s.id : undefined });
+            const old = haveIso.get(reg.id);
+            haveIso.delete(reg.id);
+            if (!old) add.push(reg);
+            else if (old.code !== hash || (perWorld && old.worldId !== s.id)) change.push(reg);
+        }
+        // worlds first: a registration may inject right away
+        await ensureWorlds(us, perWorld, want.map((s) => s.id));
+        if (haveIso.size) await us.unregister({ ids: [...haveIso.keys()] });
+        if (perWorld && typeof us.resetWorldConfiguration === "function") {
+            for (const id of haveIso.keys()) {
+                const worldId = id.slice(ID_PREFIX.length);
+                configuredWorlds.delete(worldId);
+                await us.resetWorldConfiguration(worldId).catch(() => {});
+            }
+        }
+        if (change.length) await us.update(change);
+        if (add.length) await us.register(add);
+        syncedIso = nextIso;
+        dlogLevel("userScripts", "debug", `user scripts: ${want.length} registered (${add.length} new, ${change.length} changed, ${haveIso.size} removed)${perWorld ? "" : ", shared world"}${fromCache ? " [cached]" : ""} — ${Date.now() - t0} ms`);
+        syncedSite = await syncSite(us, site, haveSite);
+    } catch (e) {
+        clearSyncCache();
+        if (fromCache && allowRetry) return doSync(next, false);
+        throw e;
     }
-    // worlds first: a registration may inject right away
-    if (perWorld) for (const s of want) await us.configureWorld({ worldId: s.id, csp: ISO_WORLD_CSP, messaging: true });
-    else if (want.length) await us.configureWorld({ csp: ISO_WORLD_CSP, messaging: true });
-    if (have.size) await us.unregister({ ids: [...have.keys()] });
-    if (perWorld && typeof us.resetWorldConfiguration === "function") for (const id of have.keys()) await us.resetWorldConfiguration(id.slice(ID_PREFIX.length)).catch(() => {});
-    if (change.length) await us.update(change);
-    if (add.length) await us.register(add);
-    dlogLevel("userScripts", "debug", `user scripts: ${want.length} registered (${add.length} new, ${change.length} changed, ${have.size} removed)${perWorld ? "" : ", shared world"}`);
-    await syncSite(us, site, registered.filter((r) => r.id.startsWith(SITE_PREFIX)));
 }
 
 /** the MAIN-world registrations (onSite code), for the documents that load from now on */
-async function syncSite(us: any, want: SiteScript[], registered: any[]): Promise<void> {
-    const have = new Map<string, any>(registered.map((r) => [r.id, r]));
+async function syncSite(us: any, want: SiteScript[], have: Map<string, string>): Promise<Map<string, string>> {
+    const t0 = Date.now();
     const add: any[] = [];
     const change: any[] = [];
+    const nextSite = new Map<string, string>();
     for (const s of want) {
         const reg = { id: SITE_PREFIX + s.id, matches: ["*://*/*"], allFrames: true, runAt: "document_start", world: "MAIN", js: s.units.map((code) => ({ code })) };
+        const hash = contentHash(s.units.join("\0"));
+        nextSite.set(reg.id, hash);
         const was = have.get(reg.id);
         have.delete(reg.id);
         if (!was) add.push(reg);
-        else if ((was.js || []).map((j: any) => j.code).join("\0") !== s.units.join("\0")) change.push(reg);
+        else if (was !== hash) change.push(reg);
     }
     if (have.size) await us.unregister({ ids: [...have.keys()] });
     if (change.length) await us.update(change);
     if (add.length) await us.register(add);
-    dlogLevel("userScripts", "debug", `user scripts (onSite): ${want.length} registered (${add.length} new, ${change.length} changed, ${have.size} removed)`);
+    dlogLevel("userScripts", "debug", `user scripts (onSite): ${want.length} registered (${add.length} new, ${change.length} changed, ${have.size} removed) — ${Date.now() - t0} ms`);
+    return nextSite;
 }
 
 /**
@@ -196,18 +270,72 @@ async function syncSite(us: any, want: SiteScript[], registered: any[]): Promise
  * The hook asks again while it waits: the same code for a document whose
  * run is still under way isn't run again.
  */
-export async function runSiteUnits(target: { tabId: number; frameId: number; documentId?: string }, units: string[]): Promise<void> {
+let siteExecActive = 0;
+const siteExecWaiters: (() => void)[] = [];
+
+async function withSiteExecSlot<T>(fn: () => Promise<T>, priority = false): Promise<T> {
+    if (siteExecActive >= SITE_EXEC_CONCURRENCY) {
+        await new Promise<void>((r) => (priority ? siteExecWaiters.unshift(r) : siteExecWaiters.push(r)));
+    }
+    siteExecActive++;
+    let released = false;
+    const release = () => {
+        if (released) return;
+        released = true;
+        siteExecActive--;
+        siteExecWaiters.shift()?.();
+    };
+    // a tab paused in DevTools or blocked on an alert dialog must not wedge other tabs' slots
+    const timer = setTimeout(release, SITE_EXEC_SLOT_MS);
+    try {
+        return await fn();
+    } finally {
+        clearTimeout(timer);
+        release();
+    }
+}
+
+export async function runSiteUnits(target: { tabId: number; frameId: number; documentId?: string }, units: string[], priority = false): Promise<void> {
     if (!units.length) return;
     const us = api();
     if (typeof us?.execute !== "function") return;
     const { tabId, frameId, documentId } = target;
-    const key = documentId && `${tabId} ${documentId} ${contentHash(units.join("\0"))}`;
-    if (key && running.has(key)) return;
-    if (key) running.add(key);
+    const docKey = documentId ? `${tabId}:d:${documentId}` : `${tabId}:f:${frameId}`;
+    let active = running.get(docKey);
+    const freshUnits: string[] = [];
+    const addedHashes: string[] = [];
+    for (const u of units) {
+        const h = contentHash(u);
+        if (active?.has(h)) continue;
+        if (!active) {
+            active = new Set();
+            running.set(docKey, active);
+        }
+        active.add(h);
+        addedHashes.push(h);
+        freshUnits.push(u);
+    }
+    if (!freshUnits.length) return;
+    const t0 = Date.now();
+    let tExec = t0;
     try {
-        await us.execute({ target: documentId ? { tabId, documentIds: [documentId] } : { tabId, frameIds: [frameId] }, world: "MAIN", injectImmediately: true, js: units.map((code) => ({ code })) });
+        await withSiteExecSlot(() => {
+            tExec = Date.now();
+            return us.execute({
+                target: documentId ? { tabId, documentIds: [documentId] } : { tabId, frameIds: [frameId] },
+                world: "MAIN",
+                injectImmediately: true,
+                js: freshUnits.map((code) => ({ code })),
+            });
+        }, priority);
     } finally {
-        if (key) running.delete(key);
+        const set = running.get(docKey);
+        if (set) {
+            for (const h of addedHashes) set.delete(h);
+            if (set.size === 0) running.delete(docKey);
+        }
+        const dt = Date.now() - t0;
+        if (dt >= 300) dlogLevel("userScripts", "debug", `onSite execute tab ${tabId} (${freshUnits.length} unit(s)) — ${dt} ms (wait ${tExec - t0} ms)`);
     }
 }
 /**
@@ -225,8 +353,7 @@ export async function runIsoScriptsInTab(tabId: number): Promise<void> {
     const source = await runtimeSource();
     for (const s of wanted.iso) {
         try {
-            if (perWorld) await us.configureWorld({ worldId: s.id, csp: ISO_WORLD_CSP, messaging: true });
-            else await us.configureWorld({ csp: ISO_WORLD_CSP, messaging: true });
+            await ensureWorlds(us, perWorld, [s.id]);
             await us.execute({
                 target: { tabId, allFrames: true },
                 world: "USER_SCRIPT",
@@ -256,8 +383,7 @@ export async function runPaneWorld(target: { tabId: number; frameId: number; doc
     if (typeof us?.execute !== "function") throw new Error("this browser can't run code in a page on demand");
     const perWorld = typeof us.getWorldConfigurations === "function";
     // the same world settings as the script's isolated code (syncUserScripts): eval, and a port back here
-    if (perWorld) await us.configureWorld({ worldId: s, csp: ISO_WORLD_CSP, messaging: true });
-    else await us.configureWorld({ csp: ISO_WORLD_CSP, messaging: true });
+    await ensureWorlds(us, perWorld, [s]);
     const { tabId, frameId, documentId } = target;
     await us.execute({
         target: documentId ? { tabId, documentIds: [documentId] } : { tabId, frameIds: [frameId] },
@@ -268,8 +394,8 @@ export async function runPaneWorld(target: { tabId: number; frameId: number; doc
     });
 }
 
-/** the runs under way: tab, document and a hash of the code */
-const running = new Set<string>();
+/** onSite unit hashes currently running per document/frame (`docKey` → set of unit hashes) */
+const running = new Map<string, Set<string>>();
 
 /** tests: forget the cached status and registrations */
 export function resetUserScripts(): void {
@@ -278,6 +404,9 @@ export function resetUserScripts(): void {
     listeners.length = 0;
     wanted = { iso: [], site: [] };
     running.clear();
+    siteExecActive = 0;
+    siteExecWaiters.length = 0;
     syncing = Promise.resolve();
+    clearSyncCache();
     runtime = null;
 }

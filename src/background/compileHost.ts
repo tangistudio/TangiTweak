@@ -20,7 +20,7 @@ import type { ParamTree } from "../shared/scriptDef";
 import { dlogLevel } from "../shared/debugLog";
 import { sandboxLink, serveSandbox } from "./sandboxLink";
 import type { ScriptRules } from "../shared/rulesProbe";
-import { dataFilesSig, ensureDataFiles } from "./engine/dataFiles";
+import { dataFilesSig, ensureDataFiles, localGet } from "./engine/dataFiles";
 import { dataReader, gateCompiled } from "../shared/tweakBundle";
 import { ensurePackages, loadPackages, packagesSig, packagesSnapshot } from "./engine/packageImports";
 import { SW_EPOCH } from "./engine/stores";
@@ -46,9 +46,6 @@ export interface Analyzed {
 }
 
 type ParamValues = { [scriptId: string]: Record<string, any> };
-
-/** Scripts referencing a live store at top level need sandbox store priming before caching analysis. */
-const USES_STORE_RE = /\b(?:global|tab|page)Store\b/;
 
 // ---- RPC ----
 
@@ -201,31 +198,36 @@ export async function compileManyForStorage(
         ungated.set(id, { meta: r.meta, paramDefs: r.paramDefs || {}, error: r.error, ...(r.syntaxError ? { syntaxError: r.syntaxError } : {}), deps: r.deps || [] });
         out.set(id, gateCompiled(name ?? "", { meta: r.meta, paramDefs: r.paramDefs || {}, error: r.error }, names, read));
     };
-    const resp = await sandboxCallWithData({ op: "compileMany", ids, scripts, paramValues });
+    // Use sandbox "analyze" so stores are primed and the sandbox's compile cache
+    // is warmed alongside resAnalyzeCache: the immediate pipeline.reload() after
+    // save hits 100% cache even for scripts that use globalStore/tabStore/pageStore.
+    const resp = await sandboxCallWithData({
+        op: "analyze",
+        ids,
+        scripts: scripts.map((s) => ({ ...s, updatedAt: 0, enabled: true })),
+        paramValues,
+    });
     for (const id of ids) {
         const r = resp?.results?.[id];
         if (r) note(id, r);
         else dlogLevel("compile", "warn", `compileManyForStorage: sandbox returned nothing for "${byId.get(id)?.name}" — its meta is NOT updated`);
     }
     if (ungated.size) {
+        const cached = await readAnalyzeCache();
         const depsMap = new Map<string, string[]>();
+        if (cached) {
+            for (const s of scripts) {
+                const deps = cached[s.id]?.analyzed?.deps;
+                if (deps) depsMap.set(s.id, deps);
+            }
+        }
         for (const [id, a] of ungated) depsMap.set(id, a.deps);
         const graph = scriptGraph(scripts, paramValues, dataFiles, packagesSnapshot(), depsMap);
         const toCache: { id: string; closureSig: string; analyzed: Analyzed }[] = [];
         for (const [id, a] of ungated) {
             const s = byId.get(id);
             if (!s?.name) continue;
-            const closure = graph.closures.get(id);
-            let usesStore = false;
-            if (closure) {
-                for (const cid of closure) {
-                    if (USES_STORE_RE.test(byId.get(cid)?.code ?? "")) {
-                        usesStore = true;
-                        break;
-                    }
-                }
-            }
-            if (!usesStore) toCache.push({ id, closureSig: graph.sigs.get(id)!, analyzed: a });
+            toCache.push({ id, closureSig: graph.sigs.get(id)!, analyzed: a });
         }
         if (toCache.length) await persistAnalyzeCache(toCache);
     }
@@ -362,7 +364,7 @@ async function analyzeNow(
     return out;
 }
 
-// ---- analyze cache (MV3): session storage, refreshed on script changes ----
+// ---- analyze cache (MV3): local storage so it survives extension reloads ----
 
 const ANALYZE_CACHE_KEY = "resAnalyzeCache";
 
@@ -374,7 +376,7 @@ let memAnalyzeLoaded = false;
 async function readAnalyzeCache(): Promise<AnalyzeCache | null> {
     if (memAnalyzeLoaded) return memAnalyzeCache;
     try {
-        const got = await chrome.storage.session.get(ANALYZE_CACHE_KEY);
+        const got = await localGet(ANALYZE_CACHE_KEY);
         memAnalyzeCache = got?.[ANALYZE_CACHE_KEY] ?? null;
         memAnalyzeLoaded = true;
         return memAnalyzeCache;
@@ -396,10 +398,28 @@ async function persistAnalyzeCache(entries: { id: string; closureSig: string; an
             if (ids.length > 1000) for (const id of ids.slice(0, ids.length - 1000)) delete cached[id];
             memAnalyzeCache = cached;
             memAnalyzeLoaded = true;
-            await chrome.storage.session.set({ [ANALYZE_CACHE_KEY]: cached });
+            await chrome.storage.local.set({ [ANALYZE_CACHE_KEY]: cached });
+            // drop any legacy copy left in session storage
+            void chrome.storage.session?.remove(ANALYZE_CACHE_KEY)?.catch?.(() => {});
         } catch (e: any) {
             dlogLevel("compile", "warn", `analyze cache write failed: ${e?.message || e}`);
         }
+    });
+    persistChain = next.catch(() => {});
+    return next;
+}
+
+/** Drop the in-memory and persistent analyze cache (rebuilds lazily on the next compile). */
+export async function clearAnalyzeCache(): Promise<void> {
+    const next = persistChain.then(async () => {
+        memAnalyzeCache = null;
+        memAnalyzeLoaded = true;
+        try {
+            await chrome.storage.local?.remove(ANALYZE_CACHE_KEY);
+        } catch {}
+        try {
+            await chrome.storage.session?.remove(ANALYZE_CACHE_KEY);
+        } catch {}
     });
     persistChain = next.catch(() => {});
     return next;

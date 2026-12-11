@@ -23,7 +23,7 @@ import { bundleOf, dataReader, scriptRoles } from "../../shared/tweakBundle";
 import { layerOf } from "../../shared/packageMetadata";
 import { loadPackages, packagesSig, packagesSnapshot, requestPackages } from "./packageImports";
 import { isUrlSpec, packageClosure, type PackageModules } from "../../shared/packageImports";
-import { packageUnit, scriptUnit, siteKey } from "../../shared/siteCode";
+import { packageUnits, scriptUnit, siteKey } from "../../shared/siteCode";
 import { dlog, dlogLevel } from "../../shared/debugLog";
 import { isThenable, moduleSideEffectProblems, rulesProblems, siteProblems, syntaxErrorOf, toastEveryProblems, toRunnableJs } from "../../shared/compile";
 import "../../shared/transpile";
@@ -33,10 +33,12 @@ import { prepareStores, storeOwner } from "./stores";
 import { needsReact } from "../../shared/builtins";
 import { missedLine } from "../../shared/netTypes";
 import { binaryOptedOut, debuggerMissedLine, frameHasHook as pingHook, isLoopbackUrl, missedReason, missedWhat, routeProblem, MISSED_SKIP_TYPES } from "../../shared/missedTap";
+import { perf } from "../perfMonitor";
 import { resolveParamValues } from "../../shared/scriptDef";
 import type { ShippedLib } from "../../shared/scriptImports";
 import { autoLayerLabel, isLayer, type ScriptLayers } from "../../shared/route";
-import { effectiveStrategy, hookCanSee, indexRoutes, isDebuggerSafeOverlay, isNetKind, isShadowOverlay, isSiteRoute, pageWorld, routeLabel, routeMatches, routeMayMatch, takesBinary, type RouteMeta, type Strategy } from "../../shared/route";
+import { effectiveStrategy, hookCanSee, indexRoutes, isDebuggerSafeOverlay, isNetKind, isShadowOverlay, isSiteRoute, pageWorld, routeLabel, routeMatches, routeMayMatch, routePatterns, takesBinary, type RouteMeta, type Strategy } from "../../shared/route";
+import { originMatchAny } from "../../shared/matcher";
 import { SiteRulesManager } from "./siteRules";
 import { analyzeScripts, type Analyzed } from "../compileHost";
 import { scriptGraph } from "../../shared/moduleGraph";
@@ -52,7 +54,7 @@ import { DEBUGGER_OVERLAYS_KEY } from "../../shared/settingsJson";
 import { getTextTypes, setTextTypes } from "../../shared/bodyKind";
 import { packBytes, unpackBytes } from "../../shared/bytesPack";
 import type { RequestBody } from "../../shared/requestBody";
-import { pushBundleUpdate } from "./bridgePorts";
+import { hasBridgeLink, pushBundleUpdate } from "./bridgePorts";
 import { importFiles } from "./importFiles";
 import { installPages } from "./pages";
 import { pushIsoUpdate, pushPreviewUpdate, revalidateOverlayLinks, setupOverlayLinks, type IsoRun, type OverlayRun } from "./overlayLinks";
@@ -182,10 +184,12 @@ export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, 
         if (!s.enabled || !a || a.error || !a.meta.active) continue;
         if (!a.meta.routes.some((r) => r.kind === "onDocument" && pageWorld(r) !== "isolated")) continue;
         const units = [scriptUnit(s.meta.name, toRunnableJs(s.code), a.syntaxError)];
+        const pkgMods: { url: string; js: string }[] = [];
         for (const l of libsOf(new Set(a.deps))) {
             if (l.src !== undefined) units.push(scriptUnit(l.name, l.src, l.syntaxError));
-            else if (l.pkg) units.push(packageUnit(l.name, l.pkg.js));
+            else if (l.pkg) pkgMods.push({ url: l.name, js: l.pkg.js });
         }
+        if (pkgMods.length) units.push(packageUnits(pkgMods));
         out.push({ id: s.id, units });
     }
     return out;
@@ -197,12 +201,14 @@ export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, 
  */
 export function bundleSiteUnits(bundle: { domHandlers: { name: string; src: string; fk?: string; syntaxError?: string }[]; libs: ShippedLib[] }, keys: Set<string>): string[] {
     const units: string[] = [];
+    const pkgMods: { url: string; js: string }[] = [];
     for (const h of bundle.domHandlers) if (h.fk && keys.has(h.fk)) units.push(scriptUnit(h.name, h.src, h.syntaxError));
     for (const l of bundle.libs) {
         if (!l.fk || !keys.has(l.fk)) continue;
         if (l.src !== undefined) units.push(scriptUnit(l.name, l.src, l.syntaxError));
-        else if (l.pkg) units.push(packageUnit(l.name, l.pkg.js));
+        else if (l.pkg) pkgMods.push({ url: l.name, js: l.pkg.js });
     }
+    if (pkgMods.length) units.push(packageUnits(pkgMods));
     return units;
 }
 
@@ -270,6 +276,7 @@ export function createPipeline(
     // debugger, the helper is down… Once a matching request completes, warn
     // (attributed to the script) when none of its body handlers ran for it.
     let bodyWatch: BodyWatch[] = [];
+    let bodyWatchIndex = indexRoutes(bodyWatch, (w) => w.route);
     /** debugger/page routes aimed at WebSockets: those strategies never see the handshake */
     let wsBlind: BodyWatch[] = [];
     const wsWarned = new Set<string>();
@@ -279,13 +286,14 @@ export function createPipeline(
     const cdpWarned = new Set<string>();
     const frameHasHook = (tabId: number, frameId?: number) => pingHook(chrome.tabs, () => chrome.runtime.lastError, tabId, frameId);
     const extOrigin = chrome.runtime.getURL("");
-    const watchedFor = (url: string, method?: string, type?: string) => indexRoutes(bodyWatch, (w) => w.route).match(url, method, type);
+    const watchedFor = (url: string, method?: string, type?: string) => bodyWatchIndex.match(url, method, type);
     const ownRequest = (d: any) => d.url.startsWith(extOrigin) || (d.initiator || d.originUrl || "").startsWith(extOrigin.replace(/\/$/, ""));
     // webRequest requestIds for the strategies' log lines, Network rows and the check below
     correlator.attach(chrome.webRequest);
     if (chrome.webRequest?.onBeforeRequest) {
         chrome.webRequest.onBeforeRequest.addListener(
             (d) => {
+                perf.webRequest();
                 // badge: a main-frame navigation starts the tab's active-script set
                 // over, then every request (page + resources) accumulates matches
                 if (d.tabId >= 0 && d.type === "main_frame") {
@@ -492,6 +500,7 @@ export function createPipeline(
             }
         }
         bodyWatch = next;
+        bodyWatchIndex = indexRoutes(next, (w) => w.route);
         wsBlind = blind;
     }
 
@@ -806,11 +815,12 @@ export function createPipeline(
     const BUNDLE_CACHE_MAX = 200;
     let snapshotGen = 0;
     let snapshot: BundleSnapshot | null = null;
+    let snapshotStale = false;
     let snapshotPending: { gen: number; promise: Promise<BundleSnapshot> } | null = null;
 
     function invalidateSnapshot(): void {
         snapshotGen++;
-        snapshot = null;
+        snapshotStale = true;
         snapshotPending = null;
     }
 
@@ -879,7 +889,11 @@ export function createPipeline(
     }
 
     async function getSnapshot(): Promise<BundleSnapshot> {
-        if (snapshot && snapshot.pkgsSig === packagesSig()) return snapshot;
+        if (snapshot && !snapshotStale && snapshot.pkgsSig === packagesSig()) return snapshot;
+        if (reloadInFlight) {
+            await reloadInFlight.catch(() => {});
+            if (snapshot && !snapshotStale && snapshot.pkgsSig === packagesSig()) return snapshot;
+        }
         const gen = snapshotGen;
         if (snapshotPending && snapshotPending.gen === gen) return snapshotPending.promise;
         const p = (async () => {
@@ -894,7 +908,10 @@ export function createPipeline(
             const pkgs = packagesSnapshot();
             const layers = await scriptLayersOf(pageScripts);
             const built = makeBundleSnapshot(pageScripts, paramValues, analyzed, dataFiles, pkgs, layers, usStatus);
-            if (gen === snapshotGen && analyzed.size === pageScripts.length) snapshot = built;
+            if (gen === snapshotGen && analyzed.size === pageScripts.length) {
+                snapshot = built;
+                snapshotStale = false;
+            }
             return built;
         })().finally(() => {
             if (snapshotPending?.promise === p) snapshotPending = null;
@@ -1405,12 +1422,14 @@ export function createPipeline(
         }
         if (msg && msg.type === "getHookBundle") {
             void (async () => {
+                const hb0 = Date.now();
                 const url = msg.url || "";
                 const tabId = sender.tab?.id;
                 const { bundle } = await hookBundle(url, sender.frameId === 0 || sender.frameId === undefined, undefined, undefined, tabId);
-                // proactively push missing onSite units on hot updates, bfcache restores, bootstrapped tabs
-                // and non-HTTP(S) frames (about:blank / srcdoc) that userScripts.register(*://*/*) doesn't match
-                const needPush = msg.pushUnits === true || !/^https?:/i.test(url);
+                perf.hookBundle(Date.now() - hb0, url);
+                // proactively push missing onSite units only when explicitly asked (hot updates, bfcache restores);
+                // initial loads and non-HTTP(S) frames let the hook check what it actually lacks via `units?`
+                const needPush = msg.pushUnits === true;
                 if (needPush && typeof tabId === "number" && tabId >= 0 && bundle.domHandlers.length > 0 && !bundle.siteOff && canRunPanes()) {
                     const have = new Set<string>(Array.isArray(msg.have) ? msg.have.filter((k: unknown): k is string => typeof k === "string") : []);
                     const missing = new Set<string>();
@@ -1420,7 +1439,8 @@ export function createPipeline(
                     if (units.length) {
                         const exec = runSiteUnits(
                             { tabId, frameId: sender.frameId ?? 0, documentId: (sender as any).documentId },
-                            units
+                            units,
+                            !!sender.tab?.active
                         ).catch((e: any) => dlogLevel("userScripts", "debug", `proactive onSite push failed for tab ${tabId}: ${e?.message || e}`));
                         // wait briefly so units land before status; a paused/dialog tab falls back to `units?`
                         await Promise.race([exec, new Promise<void>((r) => setTimeout(r, 250))]);
@@ -1457,7 +1477,7 @@ export function createPipeline(
                         sendResponse({ status: "ok" });
                         return;
                     }
-                    await runSiteUnits({ tabId, frameId: sender.frameId ?? 0, documentId: (sender as any).documentId }, units);
+                    await runSiteUnits({ tabId, frameId: sender.frameId ?? 0, documentId: (sender as any).documentId }, units, !!sender.tab?.active);
                     sendResponse({ status: "ok" });
                 } catch (e: any) {
                     dlogLevel("userScripts", "debug", `onSite code didn't reach tab ${tabId}: ${e?.message || e}`);
@@ -1579,11 +1599,25 @@ export function createPipeline(
     });
 
     // ---- reload plumbing ----
+    interface PageScriptSig {
+        /** page/overlay/isolated-route signature (scoped to `urls` unless `hasPane` is true) */
+        docSig: string;
+        /** page-strategy network route metadata shipped to every page regardless of URL */
+        pageNetSig: string;
+        /** true when this script has any page-strategy network routes (order matters across pages) */
+        hasPageNet: boolean;
+        /** true when this script has toast panes (affects every page on code/pane changes) */
+        hasPane: boolean;
+        /** URL patterns of this script's page/overlay routes */
+        urls: string[];
+        /** only runs in top frames (onOverlay / tweak.site) */
+        topOnly: boolean;
+    }
     let reloadSeq = 0;
+    let reloadInFlight: Promise<void> | null = null;
+    let reloadDirty = false;
     /** the last full reload's browser rules (installed asynchronously) */
     let rulesApplied: Promise<unknown> = Promise.resolve();
-    /** the reloadSeq of the last reload that applied the scripts */
-    let settledSeq = 0;
     /** enabled scripts with onPage or onSite code, which needs user scripts (the Editor's "user scripts are off" banner) */
     let userScriptCount = 0;
     /** last applied subsystem signatures for change-set-scoped reloads */
@@ -1592,28 +1626,86 @@ export function createPipeline(
         siteRulesSig: string;
         userScriptsSig: string;
         isoSigs: Map<string, string>;
-        pageFacingSig: string;
+        pageGlobalSig: string;
+        pageScripts: Map<string, PageScriptSig>;
+        pageOrderIds: string[];
     } | null = null;
     /** reload and wait until the current scripts are fully applied, rules included */
     async function settle(): Promise<void> {
-        for (let i = 0; i < 5; i++) {
-            await reload();
-            // a newer reload superseded ours and hasn't applied yet: go again
-            if (settledSeq === reloadSeq) break;
-        }
+        await reload();
+        while (reloadInFlight || reloadDirty) await reloadInFlight;
         await rulesApplied.catch(() => {});
     }
-    /** reload, showing the busy icon until the rules are in and the open tabs were told */
-    async function reload(): Promise<void> {
-        const end = beginBusy();
-        try {
-            await reloadNow();
-        } finally {
-            void rulesApplied.catch(() => {}).then(end);
+    /** single-flight coalesced reload: concurrent triggers share one pass and run at most one trailing pass */
+    function reload(): Promise<void> {
+        reloadSeq++;
+        reloadDirty = true;
+        if (!reloadInFlight) {
+            const end = beginBusy("pipeline:reload");
+            reloadInFlight = (async () => {
+                try {
+                    while (reloadDirty) {
+                        reloadDirty = false;
+                        await reloadNow(reloadSeq);
+                    }
+                } finally {
+                    reloadInFlight = null;
+                    void rulesApplied.catch(() => {}).then(end);
+                }
+            })();
         }
+        return reloadInFlight;
     }
-    async function reloadNow(): Promise<void> {
-        const seq = ++reloadSeq;
+    function notifyAffectedTabs(broadcastAll: boolean, allFrames: boolean, affectedPatterns: string[]): void {
+        const matchesUrl = (url: string | undefined): boolean => broadcastAll || !url || originMatchAny(affectedPatterns, url);
+        chrome.tabs.query({}, (tabs) => {
+            for (const t of tabs || []) {
+                if (t.id === undefined) continue;
+                const tabId = t.id;
+                if (broadcastAll) {
+                    try {
+                        chrome.tabs.sendMessage(tabId, { type: "bundleUpdate" }, () => void (chrome.runtime as any).lastError);
+                    } catch {}
+                    continue;
+                }
+                if (!allFrames) {
+                    if (!matchesUrl(t.url) || hasBridgeLink(tabId, 0)) continue;
+                    try {
+                        chrome.tabs.sendMessage(tabId, { type: "bundleUpdate" }, { frameId: 0 }, () => void (chrome.runtime as any).lastError);
+                    } catch {}
+                    continue;
+                }
+                const getAllFrames = (chrome as any).webNavigation?.getAllFrames;
+                if (typeof getAllFrames === "function") {
+                    try {
+                        getAllFrames({ tabId }, (frames: chrome.webNavigation.GetAllFrameResultDetails[] | null) => {
+                            void (chrome.runtime as any).lastError;
+                            if (!Array.isArray(frames)) {
+                                if (matchesUrl(t.url)) {
+                                    try {
+                                        chrome.tabs.sendMessage(tabId, { type: "bundleUpdate" }, () => void (chrome.runtime as any).lastError);
+                                    } catch {}
+                                }
+                                return;
+                            }
+                            for (const f of frames) {
+                                if (hasBridgeLink(tabId, f.frameId)) continue;
+                                if (!matchesUrl(f.url)) continue;
+                                try {
+                                    chrome.tabs.sendMessage(tabId, { type: "bundleUpdate" }, { frameId: f.frameId }, () => void (chrome.runtime as any).lastError);
+                                } catch {}
+                            }
+                        });
+                    } catch {}
+                } else if (matchesUrl(t.url)) {
+                    try {
+                        chrome.tabs.sendMessage(tabId, { type: "bundleUpdate" }, () => void (chrome.runtime as any).lastError);
+                    } catch {}
+                }
+            }
+        });
+    }
+    async function reloadNow(seq: number): Promise<void> {
         invalidateSnapshot();
         const snapGen = snapshotGen;
         const t0 = performance.now();
@@ -1645,9 +1737,10 @@ export function createPipeline(
         // onSite code: user scripts in the page's world
         const site = analyzed ? siteScripts(stored, analyzed, packagesSnapshot()) : [];
         const usStatus = isoScripts.length || site.length || debuggerOverlays ? await userScriptsStatus(true) : "ok";
-        if (seq !== reloadSeq) return; // superseded by a newer reload
+        if (reloadDirty || seq !== reloadSeq) return; // coalesced: a newer trigger will apply the latest state
         if (analyzed && analyzed.size === stored.length && snapGen === snapshotGen) {
             snapshot = makeBundleSnapshot(stored, paramValues, analyzed, dataFilesSnapshot(), packagesSnapshot(), layers, usStatus);
+            snapshotStale = false;
         }
         const analyzedDeps = new Map<string, string[]>();
         if (analyzed) for (const [id, a] of analyzed) analyzedDeps.set(id, a.deps);
@@ -1675,32 +1768,84 @@ export function createPipeline(
         const changedIsoIds = new Set<string>();
         for (const [id, sig] of isoSigs) if (!prevReload || prevReload.isoSigs.get(id) !== sig) changedIsoIds.add(id);
         if (prevReload) for (const id of prevReload.isoSigs.keys()) if (!isoSigs.has(id)) changedIsoIds.add(id);
-        const pageFacingSig = JSON.stringify([
-            getTextTypes(),
-            debuggerOverlays,
-            usStatus,
-            scripts
-                .filter((s) => s.enabled && s.meta.active)
-                .flatMap((s) => {
-                    const rs = s.meta.routes || [];
-                    const hasMain = rs.some((r) => r.kind === "onDocument" && pageWorld(r) !== "isolated");
-                    const hasOverlay = rs.some((r) => (r.kind === "onOverlay" && !isShadowOverlay(r, debuggerOverlays)) || isSiteRoute(r));
-                    const hasPageNet = rs.some((r) => isNetKind(r.kind) && effectiveStrategy(r) === "page");
-                    const hasPane = !!(s.meta.toast?.panes?.length);
-                    const isoRoutes = rs.filter((r) => (r.kind === "onDocument" && pageWorld(r) === "isolated") || isShadowOverlay(r, debuggerOverlays));
-                    if (!hasMain && !hasOverlay && !hasPageNet && !hasPane && !isoRoutes.length) return [];
-                    if (hasMain || hasOverlay || hasPageNet || hasPane) {
-                        return [[s.id, s.meta.name, graph.sigs.get(s.id), s.layers ?? null, rs, s.meta.toast?.panes ?? null]];
+        const pageGlobalSig = JSON.stringify([getTextTypes(), debuggerOverlays, usStatus]);
+        const pageScripts = new Map<string, PageScriptSig>();
+        const pageOrderIds: string[] = [];
+        for (const s of scripts) {
+            if (!s.enabled || !s.meta.active) continue;
+            const rs = s.meta.routes || [];
+            const hasMain = rs.some((r) => r.kind === "onDocument" && pageWorld(r) !== "isolated");
+            const hasOverlay = rs.some((r) => (r.kind === "onOverlay" && !isShadowOverlay(r, debuggerOverlays)) || isSiteRoute(r));
+            const pageNetRoutes = rs.filter((r) => isNetKind(r.kind) && r.kind !== "onResponseHeaders" && effectiveStrategy(r) === "page" && hookCanSee(r));
+            const hasPageNet = pageNetRoutes.length > 0;
+            const hasPane = !!(s.meta.toast?.panes?.length);
+            const isoRoutes = rs.filter((r) => (r.kind === "onDocument" && pageWorld(r) === "isolated") || isShadowOverlay(r, debuggerOverlays));
+            if (!hasMain && !hasOverlay && !hasPageNet && !hasPane && !isoRoutes.length) continue;
+            const docRoutes = rs.filter((r) => !isNetKind(r.kind));
+            const docSig =
+                hasMain || hasOverlay || hasPane
+                    ? JSON.stringify([s.meta.name, graph.sigs.get(s.id), s.layers ?? null, docRoutes, s.meta.toast?.panes ?? null])
+                    : isoRoutes.length
+                      ? JSON.stringify([s.meta.name, isoRoutes])
+                      : "";
+            const pageNetSig = JSON.stringify(pageNetRoutes);
+            const urls = docRoutes.flatMap((r) => routePatterns(r.url));
+            const topOnly = !hasPane && !rs.some((r) => r.kind === "onDocument");
+            pageScripts.set(s.id, { docSig, pageNetSig, hasPageNet, hasPane, urls, topOnly });
+            pageOrderIds.push(s.id);
+        }
+        const isBoot = !prevReload;
+        const rulesChanged = isBoot || rulesSig !== prevReload!.rulesSig;
+        const siteRulesChanged = isBoot || siteRulesSig !== prevReload!.siteRulesSig;
+        const userScriptsChanged = isBoot || userScriptsSig !== prevReload!.userScriptsSig;
+        let broadcastAll = !isBoot && pageGlobalSig !== prevReload!.pageGlobalSig;
+        let allFrames = broadcastAll;
+        const affectedPatternSet = new Set<string>();
+        let pageFacingChanged = isBoot || broadcastAll;
+        if (!isBoot) {
+            // Only flag scripts whose relative order among surviving scripts actually changed
+            // (adding/removing/toggling an unrelated script must not shift broad scripts below it).
+            const prevCommon = prevReload!.pageOrderIds.filter((id) => pageScripts.has(id));
+            const nextCommon = pageOrderIds.filter((id) => prevReload!.pageScripts.has(id));
+            const reorderedIds = new Set<string>();
+            for (let i = 0; i < prevCommon.length; i++) {
+                if (prevCommon[i] !== nextCommon[i]) {
+                    reorderedIds.add(prevCommon[i]);
+                    reorderedIds.add(nextCommon[i]);
+                }
+            }
+            const ids = new Set([...prevReload!.pageScripts.keys(), ...pageScripts.keys()]);
+            for (const id of ids) {
+                const before = prevReload!.pageScripts.get(id);
+                const after = pageScripts.get(id);
+                const reordered = reorderedIds.has(id);
+                const pageNetChanged =
+                    (before?.pageNetSig ?? "[]") !== (after?.pageNetSig ?? "[]") ||
+                    (reordered && (!!before?.hasPageNet || !!after?.hasPageNet));
+                const docChanged =
+                    (before?.docSig ?? "") !== (after?.docSig ?? "") ||
+                    (reordered && !!(before?.docSig || after?.docSig));
+                if (!pageNetChanged && !docChanged) continue;
+                pageFacingChanged = true;
+                if (pageNetChanged) {
+                    broadcastAll = true;
+                    allFrames = true;
+                }
+                if (docChanged) {
+                    for (const entry of [before, after]) {
+                        if (!entry) continue;
+                        if (entry.hasPane) {
+                            broadcastAll = true;
+                            allFrames = true;
+                        }
+                        if (!entry.topOnly) allFrames = true;
+                        for (const u of entry.urls) affectedPatternSet.add(u);
                     }
-                    // onPage-only: bridge.ts only tracks isoHandlers metadata; code reloads via scoped pushIsoUpdate
-                    return [[s.id, s.meta.name, isoRoutes]];
-                }),
-        ]);
-        const rulesChanged = !prevReload || rulesSig !== prevReload.rulesSig;
-        const siteRulesChanged = !prevReload || siteRulesSig !== prevReload.siteRulesSig;
-        const userScriptsChanged = !prevReload || userScriptsSig !== prevReload.userScriptsSig;
-        const pageFacingChanged = !prevReload || pageFacingSig !== prevReload.pageFacingSig;
-        prevReload = { rulesSig, siteRulesSig, userScriptsSig, isoSigs, pageFacingSig };
+                }
+            }
+        }
+        const affectedPatterns = [...affectedPatternSet];
+        prevReload = { rulesSig, siteRulesSig, userScriptsSig, isoSigs, pageGlobalSig, pageScripts, pageOrderIds };
 
         dlog("pipeline", "reload", { total: scripts.length, enabled: scripts.filter((x) => x.enabled).map((x) => x.meta.name) });
         const t2 = performance.now();
@@ -1713,7 +1858,6 @@ export function createPipeline(
             rulesChanged ? rulesStrategy.reload(scripts, paramValues) : prevRulesApplied,
             siteRulesChanged ? siteRules.reload(scripts) : Promise.resolve(),
         ]);
-        settledSeq = seq;
         // toasts of tweaks turned off or deleted go; the others take a changed toastStyle
         const wasOn = [...toastScripts.values()].filter((x) => x.enabled).map((x) => x.id);
         toastScripts = new Map(scripts.map((x) => [x.id, x]));
@@ -1734,19 +1878,17 @@ export function createPipeline(
             pushIsoUpdate(changedIsoIds);
         }
 
-        // HOT RELOAD: push the new bundle to open tabs only when page-facing state changed.
-        // Bridges with an open L2 port get `bundle.update` and ignore the one-shot message.
-        if (pageFacingChanged) {
-            pushBundleUpdate(scripts.filter((x) => x.enabled).map((x) => ({ s: x.id, codeHash: contentHash(x.code) })));
+        // HOT RELOAD: push the new bundle only to tabs/frames whose URL matches the changed scripts
+        // (on boot, startup bootstrapping waits for pipeline.ready and fetches fresh bundles).
+        if (pageFacingChanged && !isBoot) {
+            pushBundleUpdate(
+                scripts.filter((x) => x.enabled).map((x) => ({ s: x.id, codeHash: contentHash(x.code) })),
+                broadcastAll
+                    ? undefined
+                    : (link) => (allFrames || link.frameId === 0) && (!link.port.sender?.url || originMatchAny(affectedPatterns, link.port.sender.url))
+            );
             revalidateOverlayLinks();
-            chrome.tabs.query({}, (tabs) => {
-                for (const t of tabs) {
-                    if (t.id === undefined) continue;
-                    try {
-                        chrome.tabs.sendMessage(t.id, { type: "bundleUpdate" }, () => void (chrome.runtime as any).lastError);
-                    } catch {}
-                }
-            });
+            notifyAffectedTabs(broadcastAll, allFrames, affectedPatterns);
         }
         pushPreviewUpdate(scripts.map((x) => ({ s: x.id, codeHash: contentHash(x.code) })));
     }

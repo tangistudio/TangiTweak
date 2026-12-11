@@ -3,6 +3,7 @@ import type { Script } from "./engine/scriptStore";
 
 type NetRoute = { id: string; route: RouteMeta };
 const netIndexes = new WeakMap<readonly Script[], RouteIndex<NetRoute>>();
+const byIdCache = new WeakMap<readonly Script[], { len: number; map: Map<string, Script> }>();
 
 /** the network routes of the enabled scripts (onPage code counts once it ran on the tab, not when its URL matches) */
 function netRoutes(scripts: readonly Script[]): RouteIndex<NetRoute> {
@@ -12,6 +13,18 @@ function netRoutes(scripts: readonly Script[]): RouteIndex<NetRoute> {
         netIndexes.set(scripts, (index = new RouteIndex(routes, (r) => r.route)));
     }
     return index;
+}
+
+function isLive(scripts: readonly Script[], id: string): boolean {
+    let cached = byIdCache.get(scripts);
+    if (!cached || cached.len !== scripts.length) {
+        const map = new Map<string, Script>();
+        for (const s of scripts) map.set(s.id, s);
+        cached = { len: scripts.length, map };
+        byIdCache.set(scripts, cached);
+    }
+    const s = cached.map.get(id);
+    return !!s && s.enabled && s.meta.active;
 }
 
 /** Badge colors: scripts active and fine / some with warnings / some with errors. */
@@ -53,7 +66,6 @@ export function withToastDot(badge: { text: string; color: string; title: string
  */
 export function createBadgeCounter(scripts: () => readonly Script[]) {
     const tabs = new Map<number, Set<string>>();
-    const live = () => new Set(scripts().filter((s) => s.enabled && s.meta.active).map((s) => s.id));
     const setOf = (tabId: number) => {
         let set = tabs.get(tabId);
         if (!set) tabs.set(tabId, (set = new Set()));
@@ -64,13 +76,16 @@ export function createBadgeCounter(scripts: () => readonly Script[]) {
         note(tabId: number, url: string | undefined, newPage = false): number {
             if (newPage) tabs.delete(tabId);
             if (!url || !/^https?:/i.test(url)) return newPage ? 0 : this.count(tabId);
-            const set = setOf(tabId);
-            for (const { id } of netRoutes(scripts()).match(url)) set.add(id);
+            const matches = netRoutes(scripts()).match(url);
+            if (matches.length) {
+                const set = setOf(tabId);
+                for (const { id } of matches) set.add(id);
+            }
             return this.count(tabId);
         },
         /** The script's page code ran (or tried to) on the tab. Returns the active count. */
         ran(tabId: number, scriptId: string): number {
-            if (live().has(scriptId)) setOf(tabId).add(scriptId);
+            if (isLive(scripts(), scriptId)) setOf(tabId).add(scriptId);
             return this.count(tabId);
         },
         /** Active count without recording anything. */
@@ -80,9 +95,9 @@ export function createBadgeCounter(scripts: () => readonly Script[]) {
         /** Ids of the scripts the count is made of (the popup marks them). */
         ids(tabId: number): string[] {
             const set = tabs.get(tabId);
-            if (!set) return [];
-            const on = live();
-            for (const id of set) if (!on.has(id)) set.delete(id);
+            if (!set || !set.size) return [];
+            const list = scripts();
+            for (const id of set) if (!isLive(list, id)) set.delete(id);
             return [...set];
         },
         forget(tabId: number): void {

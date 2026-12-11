@@ -173,6 +173,33 @@ describe("onSite units an open page lacks", () => {
         expect(bundleSiteUnits(bundle, new Set())).toEqual([]);
     });
 
+    it("batches multiple package modules into a single runnable unit while keeping script units separate", () => {
+        const k1 = siteKey("https://unpkg.com/a@1/a.js", "module.exports = 1; // trailing comment");
+        const k2 = siteKey("https://unpkg.com/a@1/b.js", "module.exports = 2;");
+        const ks = siteKey("app/index", "exports.ok = true;");
+        const units = bundleSiteUnits(
+            {
+                domHandlers: [{ name: "app/index", src: "exports.ok = true;", fk: ks }],
+                libs: [
+                    { name: "https://unpkg.com/a@1/a.js", pkg: { js: "module.exports = 1; // trailing comment" } as any, fk: k1 },
+                    { name: "https://unpkg.com/a@1/b.js", pkg: { js: "module.exports = 2;" } as any, fk: k2 },
+                ],
+            },
+            new Set([ks, k1, k2])
+        );
+        expect(units).toHaveLength(2);
+        expect(units[0]).toBe(scriptUnit("app/index", "exports.ok = true;"));
+        const g: any = {};
+        run(units[1], g);
+        const queued: [string, Function][] = g[Symbol.for(SITE_QUEUE)];
+        expect(queued.map(([k]) => k)).toEqual([k1, k2]);
+        const m1: any = { exports: {} };
+        const m2: any = { exports: {} };
+        queued[0][1](null, m1, m1.exports, {}, g, () => {});
+        queued[1][1](null, m2, m2.exports, {}, g, () => {});
+        expect([m1.exports, m2.exports]).toEqual([1, 2]);
+    });
+
     it("a script unit with a syntax error still registers under its siteKey and throws SyntaxError when run", () => {
         const broken = "export function f( {";
         const u = scriptUnit("bonsai/shared/ui/top-layer", broken, "SyntaxError: Unexpected token (line 1)");

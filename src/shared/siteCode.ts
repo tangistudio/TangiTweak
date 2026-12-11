@@ -98,6 +98,24 @@ export function packageUnit(url: string, js: string): string {
 }
 
 /**
+ * Multiple package modules combined into one MAIN-world source string so
+ * Chrome compiles a single script instead of hundreds of separate entries.
+ * Single-module batches keep their individual `//# sourceURL`.
+ */
+export function packageUnits(
+    mods: {
+        /** The module's final URL (its name). */
+        url: string;
+        /** The module's runnable JavaScript. */
+        js: string;
+    }[]
+): string {
+    if (mods.length === 1) return packageUnit(mods[0].url, mods[0].js);
+    const body = mods.map(({ url, js }) => `${push(siteKey(url, js), "require, module, exports, process, global, __ttStyle")}\n${js}\n}]);`).join("\n");
+    return `${body}\n//# sourceURL=tangitweak://packages`;
+}
+
+/**
  * The hook's side: takes the units that arrived and replaces the queue on
  * `g` with one that takes those that arrive later. The first unit with a key
  * wins; malformed entries are ignored. The replacement is non-writable and

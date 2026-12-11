@@ -149,10 +149,13 @@ describe("saveScript name handling", () => {
             },
         };
         const { saveScript, setEnabled, getScript } = await import("../src/background/engine/scriptStore");
-        await saveScript({ id: "s1", code: `import { tweak } from "tangitweak"; tweak.onRequest({ url: "*", strategy: "helper" }, () => {});`, name: "redwood" });
+        const saved = await saveScript({ id: "s1", code: `import { tweak } from "tangitweak"; tweak.onRequest({ url: "*", strategy: "helper" }, () => {});`, name: "redwood" });
         expect((await getScript("s1"))!.meta.name).toBe("redwood");
         await setEnabled("s1", false);
-        expect((await getScript("s1"))!.meta.name).toBe("redwood");
-        expect((await getScript("s1"))!.enabled).toBe(false);
+        const after = (await getScript("s1"))!;
+        expect(after.meta.name).toBe("redwood");
+        expect(after.enabled).toBe(false);
+        // toggling enabled leaves code updatedAt intact so compileHost's analyze cache stays hot
+        expect(after.updatedAt).toBe(saved.updatedAt);
     });
 });

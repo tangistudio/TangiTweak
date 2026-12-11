@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { addBridgePort, bridgeLinks, pushBundleUpdate, onBridgeConnect } from "../src/background/engine/bridgePorts";
+import { addBridgePort, bridgeLinks, hasBridgeLink, pushBundleUpdate, onBridgeConnect } from "../src/background/engine/bridgePorts";
 import { packBytes } from "../src/shared/bytesPack";
 
 function fakePort(name: string, sender: any) {
@@ -50,13 +50,20 @@ describe("L2 tt-bridge ports", () => {
         expect(seen).toEqual([5, 5, 5]);
     });
 
-    it("pushes bundle.update to every open bridge", () => {
+    it("pushes bundle.update to every open bridge or only matching bridges, and tracks hasBridgeLink", () => {
         vi.useFakeTimers();
-        const p = fakePort("tt-bridge", { id: "ext", tab: { id: 9 }, frameId: 0 });
-        addBridgePort(p);
-        expect(pushBundleUpdate([{ s: "s1", codeHash: "h" }])).toBe(1);
+        const jira = fakePort("tt-bridge", { id: "ext", tab: { id: 9 }, frameId: 0, url: "https://jira.mongodb.org/browse/ABC-1" });
+        const atlas = fakePort("tt-bridge", { id: "ext", tab: { id: 10 }, frameId: 0, url: "https://cloud.mongodb.com/" });
+        addBridgePort(jira);
+        addBridgePort(atlas);
+        expect(hasBridgeLink(9, 0)).toBe(true);
+        expect(hasBridgeLink(9, 1)).toBe(false);
+        expect(hasBridgeLink(10, 0)).toBe(true);
+
+        expect(pushBundleUpdate([{ s: "s1", codeHash: "h" }], (l) => !!l.port.sender?.url?.includes("jira"))).toBe(1);
         vi.advanceTimersByTime(20); // pushes are batched
         vi.useRealTimers();
-        expect(p.sent).toEqual([packBytes({ v: 1, t: "push", op: "bundle.update", a: { scripts: [{ s: "s1", codeHash: "h" }] } })]);
+        expect(jira.sent).toEqual([packBytes({ v: 1, t: "push", op: "bundle.update", a: { scripts: [{ s: "s1", codeHash: "h" }] } })]);
+        expect(atlas.sent).toEqual([]);
     });
 });

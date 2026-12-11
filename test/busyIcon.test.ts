@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { createBusyIndicator } from "../src/background/busyIcon";
 import { beginBusy, onBusyChange, whileBusy } from "../src/background/engine/busy";
+import { clearDebugBuffer, getDebugBuffer } from "../src/shared/debugLog";
 
 afterEach(() => vi.useRealTimers());
 
@@ -20,6 +21,32 @@ describe("busy state", () => {
         await expect(whileBusy(async () => Promise.reject(new Error("x")))).rejects.toThrow("x");
         expect(seen[seen.length - 1]).toBe(false);
         off();
+    });
+
+    it("notifies a late subscriber immediately when work is already in flight", () => {
+        const end = beginBusy();
+        const seen: boolean[] = [];
+        const off = onBusyChange((b) => seen.push(b));
+        expect(seen).toEqual([true]);
+        end();
+        expect(seen).toEqual([true, false]);
+        off();
+    });
+
+    it("logs labeled work only when it stays busy for at least 300 ms", () => {
+        vi.useFakeTimers();
+        clearDebugBuffer();
+        const fast = beginBusy("op:fast");
+        vi.advanceTimersByTime(100);
+        fast();
+        expect(getDebugBuffer().filter((e) => e.src === "busy")).toEqual([]);
+
+        const slow = beginBusy("op:slow");
+        vi.advanceTimersByTime(450);
+        slow();
+        const entries = getDebugBuffer().filter((e) => e.src === "busy");
+        expect(entries).toHaveLength(1);
+        expect(entries[0]).toMatchObject({ level: "debug", msg: "op:slow — 450 ms" });
     });
 });
 

@@ -234,6 +234,158 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         await expect(runIsoScriptsInTab(7)).resolves.toBeUndefined();
     });
 
+    it("userScriptsStatus probes with an id filter instead of fetching all registered scripts", async () => {
+        const m = mockChrome();
+        expect(await userScriptsStatus(true)).toBe("ok");
+        expect(m.us.getScripts).toHaveBeenCalledWith({ ids: ["__tt_probe__"] });
+    });
+
+    it("syncUserScripts holds busy state until registration settles", async () => {
+        const m = mockChrome();
+        let finishRegister!: () => void;
+        m.us.register = vi.fn(() => new Promise<void>((r) => (finishRegister = r)));
+        const { onBusyChange } = await import("../src/background/engine/busy");
+        const seen: boolean[] = [];
+        const off = onBusyChange((b) => seen.push(b));
+        const p = syncUserScripts([{ id: "s1", routes: [route("https://a.example/*")] }], []);
+        expect(seen).toEqual([true]);
+        await new Promise((r) => setTimeout(r, 10));
+        expect(seen).toEqual([true]);
+        finishRegister();
+        await p;
+        expect(seen).toEqual([true, false]);
+        off();
+    });
+
+    it("runSiteUnits bounds concurrent execute calls and releases slots when a tab stalls", async () => {
+        const m = mockChrome();
+        let active = 0;
+        let maxActive = 0;
+        const release: (() => void)[] = [];
+        m.us.execute = vi.fn(
+            () =>
+                new Promise<void>((r) => {
+                    active++;
+                    maxActive = Math.max(maxActive, active);
+                    release.push(() => {
+                        active--;
+                        r();
+                    });
+                })
+        );
+        const jobs = Array.from({ length: 8 }, (_, i) => runSiteUnits({ tabId: i + 1, frameId: 0, documentId: `d${i}` }, [`/*u${i}*/`]));
+        await Promise.resolve();
+        expect(maxActive).toBe(4);
+        expect(m.us.execute).toHaveBeenCalledTimes(4);
+        // drain first batch; next batch starts and never exceeds 4
+        while (release.length) release.shift()!();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(m.us.execute).toHaveBeenCalledTimes(8);
+        expect(maxActive).toBe(4);
+        while (release.length) release.shift()!();
+        await Promise.all(jobs);
+    });
+
+    it("runSiteUnits runs priority (active-tab) requests ahead of queued background tabs", async () => {
+        const m = mockChrome();
+        const order: number[] = [];
+        const release: (() => void)[] = [];
+        m.us.execute = vi.fn(
+            (args: any) =>
+                new Promise<void>((r) => {
+                    order.push(args.target.tabId);
+                    release.push(r);
+                })
+        );
+        // fill all 4 slots with tabs 1..4
+        const initial = [1, 2, 3, 4].map((tabId) => runSiteUnits({ tabId, frameId: 0, documentId: `d${tabId}` }, [`/*${tabId}*/`]));
+        await Promise.resolve();
+        // queue background tab 5, then priority active tab 99
+        const bg = runSiteUnits({ tabId: 5, frameId: 0, documentId: "d5" }, ["/*5*/"], false);
+        const active = runSiteUnits({ tabId: 99, frameId: 0, documentId: "d99" }, ["/*99*/"], true);
+        // finish one slot: active tab 99 should run before background tab 5
+        release.shift()!();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(order).toEqual([1, 2, 3, 4, 99]);
+        while (release.length) release.shift()!();
+        await Promise.resolve();
+        await Promise.resolve();
+        while (release.length) release.shift()!();
+        await Promise.all([...initial, bg, active]);
+        expect(order).toEqual([1, 2, 3, 4, 99, 5]);
+    });
+
+    it("incremental syncs skip full getScripts() and redundant configureWorld() calls, and self-heal on drift", async () => {
+        const m = mockChrome();
+        const s1 = { id: "s1", routes: [route("https://a.example/*")] };
+        const s2 = { id: "s2", routes: [route("https://b.example/*")] };
+        const site1 = { id: "s1", units: ["u1"] };
+        await syncUserScripts([s1, s2], [site1]);
+        expect(m.us.getScripts.mock.calls.filter((c: any[]) => c.length === 0)).toHaveLength(1);
+        expect(m.us.configureWorld).toHaveBeenCalledTimes(2);
+
+        m.us.getScripts.mockClear();
+        m.us.configureWorld.mockClear();
+        m.calls.length = 0;
+
+        // Disabling s2 uses the in-memory mirror: no full getScripts(), no configureWorld() for s1
+        await syncUserScripts([s1], [site1]);
+        expect(m.us.getScripts.mock.calls.filter((c: any[]) => c.length === 0)).toHaveLength(0);
+        expect(m.us.configureWorld).not.toHaveBeenCalled();
+        expect(m.calls).toEqual(["unregister tt-iso-s2", "reset s2"]);
+
+        // Re-enabling s2 configures only s2's world (s1 stays cached)
+        m.calls.length = 0;
+        await syncUserScripts([s1, s2], [site1]);
+        expect(m.us.configureWorld).toHaveBeenCalledTimes(1);
+        expect(m.us.configureWorld).toHaveBeenCalledWith({ worldId: "s2", csp: ISO_WORLD_CSP, messaging: true });
+        expect(m.calls).toEqual(["register tt-iso-s2"]);
+
+        // If a cached update throws (external drift), doSync clears cache and retries via full getScripts()
+        m.us.update.mockRejectedValueOnce(new Error("drifted"));
+        await syncUserScripts([{ id: "s1", routes: [route("https://c.example/*")] }, s2], [site1]);
+        expect(m.us.getScripts.mock.calls.filter((c: any[]) => c.length === 0)).toHaveLength(1);
+        expect(m.registered.get("tt-iso-s1").js[0].code).toContain("https://c.example/*");
+    });
+
+    it("runSiteUnits deduplicates overlapping unit subsets per document and falls back to frameId when documentId is absent", async () => {
+        const m = mockChrome();
+        const release: (() => void)[] = [];
+        m.us.execute = vi.fn(
+            () =>
+                new Promise<void>((r) => {
+                    release.push(r);
+                })
+        );
+
+        // First call sends u1 + u2 for tab 10 doc d1
+        const p1 = runSiteUnits({ tabId: 10, frameId: 0, documentId: "d1" }, ["/*u1*/", "/*u2*/"]);
+        await Promise.resolve();
+        expect(m.us.execute).toHaveBeenCalledTimes(1);
+
+        // Overlapping subset [u1] is completely skipped while p1 is in flight
+        const p2 = runSiteUnits({ tabId: 10, frameId: 0, documentId: "d1" }, ["/*u1*/"]);
+        await Promise.resolve();
+        expect(m.us.execute).toHaveBeenCalledTimes(1);
+
+        // Superset [u1, u3] executes ONLY u3 while p1 is still in flight
+        const p3 = runSiteUnits({ tabId: 10, frameId: 0, documentId: "d1" }, ["/*u1*/", "/*u3*/"]);
+        await Promise.resolve();
+        expect(m.us.execute).toHaveBeenCalledTimes(2);
+        expect(m.us.execute.mock.calls[1][0].js).toEqual([{ code: "/*u3*/" }]);
+
+        // Without documentId, frameId fallback still deduplicates in-flight units
+        const p4 = runSiteUnits({ tabId: 11, frameId: 7 }, ["/*u1*/", "/*u2*/"]);
+        const p5 = runSiteUnits({ tabId: 11, frameId: 7 }, ["/*u2*/"]);
+        await Promise.resolve();
+        expect(m.us.execute).toHaveBeenCalledTimes(3);
+
+        while (release.length) release.shift()!();
+        await Promise.all([p1, p2, p3, p4, p5]);
+    });
+
     it("the Problems text says how to turn them on", () => {
         const p = userScriptsProblem("onPage #1", "no-permission", "abc");
         expect(p).toContain(USER_SCRIPTS_PROBLEM);

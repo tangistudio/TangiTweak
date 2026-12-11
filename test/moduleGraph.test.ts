@@ -189,7 +189,7 @@ describe("compileHost analyze cache priming & partial analyze", () => {
         vi.unstubAllGlobals();
     });
 
-    it("primes analyzeScripts from compileManyForStorage for store-free scripts and requests only store scripts", async () => {
+    it("primes analyzeScripts from compileManyForStorage for both plain and store-using scripts", async () => {
         const sessionStore: Record<string, any> = {};
         vi.stubGlobal("chrome", {
             storage: {
@@ -270,8 +270,8 @@ describe("compileHost analyze cache priming & partial analyze", () => {
         const analyzed = await analyzeScripts([plain, stateful] as any, {});
         expect(analyzed.has("s1")).toBe(true);
         expect(analyzed.has("s2")).toBe(true);
-        // s1 was primed by compileManyForStorage; only s2 needed sandbox analyze
-        expect(rpcCalls).toEqual([{ op: "analyze", ids: ["s2"] }]);
+        // Both s1 and store-using s2 were primed by compileManyForStorage -> 0 sandbox RPCs on reload
+        expect(rpcCalls).toEqual([]);
 
         // Second analyzeScripts with no changes hits in-memory cache (0 sandbox RPCs, 0 session reads)
         rpcCalls.length = 0;
