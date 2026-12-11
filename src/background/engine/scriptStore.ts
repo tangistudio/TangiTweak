@@ -719,21 +719,38 @@ export async function scriptStorageAll(scriptId: string): Promise<Record<string,
     return obj[SCRIPT_STORE_PREFIX + scriptId] || {};
 }
 
-export async function scriptStorageSet(scriptId: string, key: string, value: any): Promise<void> {
-    const storeKey = SCRIPT_STORE_PREFIX + scriptId;
-    const obj = await storageGet(storeKey);
-    const data = obj[storeKey] || {};
-    data[key] = value;
-    await storageSet({ [storeKey]: data });
+// A script's keys share one object, changed by read → edit → write: two writes at once
+// (two stores saving, tweak.storage.set during a save) would each drop the other's key.
+const storageWrites = new Map<string, Promise<unknown>>();
+function oneStorageWrite(scriptId: string, fn: () => Promise<void>): Promise<void> {
+    const run = (storageWrites.get(scriptId) ?? Promise.resolve()).then(fn);
+    const tail = run.catch(() => {});
+    storageWrites.set(scriptId, tail);
+    void tail.then(() => {
+        if (storageWrites.get(scriptId) === tail) storageWrites.delete(scriptId);
+    });
+    return run;
 }
 
-export async function scriptStorageDelete(scriptId: string, key: string): Promise<void> {
-    const storeKey = SCRIPT_STORE_PREFIX + scriptId;
-    const obj = await storageGet(storeKey);
-    const data = obj[storeKey];
-    if (!data || !(key in data)) return;
-    delete data[key];
-    await storageSet({ [storeKey]: data });
+export function scriptStorageSet(scriptId: string, key: string, value: any): Promise<void> {
+    return oneStorageWrite(scriptId, async () => {
+        const storeKey = SCRIPT_STORE_PREFIX + scriptId;
+        const obj = await storageGet(storeKey);
+        const data = obj[storeKey] || {};
+        data[key] = value;
+        await storageSet({ [storeKey]: data });
+    });
+}
+
+export function scriptStorageDelete(scriptId: string, key: string): Promise<void> {
+    return oneStorageWrite(scriptId, async () => {
+        const storeKey = SCRIPT_STORE_PREFIX + scriptId;
+        const obj = await storageGet(storeKey);
+        const data = obj[storeKey];
+        if (!data || !(key in data)) return;
+        delete data[key];
+        await storageSet({ [storeKey]: data });
+    });
 }
 
 // ---- per-script layer set by the user (popup, Editor, .tweak/settings.json) ----

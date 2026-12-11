@@ -31,7 +31,7 @@ vi.mock("../src/background/compileHost", () => ({
     SANDBOX_COMPILE_FAILED: "sandbox compile failed",
 }));
 
-import { saveScript, saveScriptsBatch, newId } from "../src/background/engine/scriptStore";
+import { saveScript, saveScriptsBatch, newId, scriptStorageAll, scriptStorageDelete, scriptStorageSet } from "../src/background/engine/scriptStore";
 import { recordScriptError, getScriptProblems, clearScriptErrors } from "../src/background/engine/logs";
 import { defaultMeta } from "../src/shared/metaParser";
 
@@ -126,5 +126,16 @@ describe("saveScript sandbox-failure resilience", () => {
         const t0 = performance.now();
         await saveScriptsBatch(batch);
         expect(performance.now() - t0).toBeLessThan(2000);
+    });
+});
+
+describe("per-script storage", () => {
+    it("writes at the same time to one script's storage keep every key", async () => {
+        // e.g. two stores' persist timers firing together, or tweak.storage.set during a store save
+        const id = newId();
+        await Promise.all([scriptStorageSet(id, "a", 1), scriptStorageSet(id, "b", 2), scriptStorageSet(id, "c", 3)]);
+        expect(await scriptStorageAll(id)).toEqual({ a: 1, b: 2, c: 3 });
+        await Promise.all([scriptStorageSet(id, "d", 4), scriptStorageDelete(id, "a")]);
+        expect(await scriptStorageAll(id)).toEqual({ b: 2, c: 3, d: 4 });
     });
 });
