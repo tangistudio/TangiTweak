@@ -22,22 +22,18 @@ import { resolveWorkspaceIcons } from "../../shared/packageModel";
 import { bundleOf, dataReader, scriptRoles } from "../../shared/tweakBundle";
 import { layerOf } from "../../shared/packageMetadata";
 import { loadPackages, packagesSig, packagesSnapshot, requestPackages } from "./packageImports";
-import { isUrlSpec, packageClosure, type PackageModules } from "../../shared/packageImports";
-import { packageUnits, scriptUnit, siteKey } from "../../shared/siteCode";
 import { dlog, dlogLevel } from "../../shared/debugLog";
-import { isThenable, moduleSideEffectProblems, rulesProblems, siteProblems, syntaxErrorOf, toastEveryProblems, toRunnableJs } from "../../shared/compile";
+import { isThenable, moduleSideEffectProblems, rulesProblems, siteProblems, toastEveryProblems } from "../../shared/compile";
 import "../../shared/transpile";
 import { log, noteRan, getScriptErrors, getScriptTypeErrors, getScriptRuleErrors, getScriptRouteWarnings, setScriptRouteWarnings, bodyObservedSince, bodySkipSince, noteBodySkip } from "./logs";
 import { bypassed } from "./bypass";
 import { prepareStores, storeOwner } from "./stores";
-import { needsReact } from "../../shared/builtins";
 import { missedLine } from "../../shared/netTypes";
 import { binaryOptedOut, debuggerMissedLine, frameHasHook as pingHook, isLoopbackUrl, missedReason, missedWhat, routeProblem, MISSED_SKIP_TYPES } from "../../shared/missedTap";
 import { perf } from "../perfMonitor";
 import { resolveParamValues } from "../../shared/scriptDef";
-import type { ShippedLib } from "../../shared/scriptImports";
-import { autoLayerLabel, isLayer, type ScriptLayers } from "../../shared/route";
-import { effectiveStrategy, hookCanSee, indexRoutes, isDebuggerSafeOverlay, isNetKind, isShadowOverlay, isSiteRoute, pageWorld, routeLabel, routeMatches, routeMayMatch, routePatterns, takesBinary, type RouteMeta, type Strategy } from "../../shared/route";
+import { autoLayerLabel, isLayer } from "../../shared/route";
+import { effectiveStrategy, indexRoutes, isDebuggerSafeOverlay, isNetKind, isShadowOverlay, isSiteRoute, pageWorld, routeLabel, routeMatches, routeMayMatch, takesBinary, type RouteMeta, type Strategy } from "../../shared/route";
 import { originMatchAny } from "../../shared/matcher";
 import { SiteRulesManager } from "./siteRules";
 import { analyzeScripts, type Analyzed } from "../compileHost";
@@ -57,14 +53,19 @@ import type { RequestBody } from "../../shared/requestBody";
 import { hasBridgeLink, pushBundleUpdate } from "./bridgePorts";
 import { importFiles } from "./importFiles";
 import { installPages } from "./pages";
-import { pushIsoUpdate, pushPreviewUpdate, revalidateOverlayLinks, setupOverlayLinks, type IsoRun, type OverlayRun } from "./overlayLinks";
-import { canRunPanes, onUserScriptsStatus, runSiteUnits, syncUserScripts, userScriptsStatus, type IsoScript, type SiteScript } from "../userScripts";
-import { USER_SCRIPTS_OFF, debuggerFriendly, debuggerOverlaysProblem, debuggerPanesProblem, userScriptsProblem, type UserScriptsStatus } from "../../shared/userScriptsStatus";
+import { pushIsoUpdate, pushPreviewUpdate, revalidateOverlayLinks, setupOverlayLinks, type IsoRun } from "./overlayLinks";
+import { canRunPanes, onUserScriptsStatus, runSiteUnits, syncUserScripts, userScriptsStatus, type IsoScript } from "../userScripts";
+import { debuggerFriendly, debuggerOverlaysProblem, debuggerPanesProblem, userScriptsProblem, type UserScriptsStatus } from "../../shared/userScriptsStatus";
 import { contentHash } from "../../shared/folderSync";
 import { reactChunkSource } from "../reactChunk";
 import { createSchedules } from "./schedules";
 import { sandboxRunner } from "./scheduleRunners";
 import { clearToastHistory, dismissToasts, getToastPrefs, muteToasts, restyleToasts, setToastPrefs, showToast, startToastCenter, toastHistory } from "./toastCenter";
+import { buildHookBundle, buildIsoRuns, bundleSiteUnits, makeBundleSnapshot, scriptLayersOf, siteScripts, withAnalyzedMeta, type BundleSnapshot, type HookBundleResult } from "./bundleSnapshot";
+import { reconcileFrameUnits } from "./frameReconciler";
+import { computeReloadSignatures, planReloadDiff, type ReloadSignatures } from "./reloadPlanner";
+
+export { bundleSiteUnits, siteScripts };
 
 const FILTER: chrome.webRequest.RequestFilter = { urls: ["<all_urls>"] };
 
@@ -107,109 +108,6 @@ function loadTextTypes(): Promise<void> {
 /** what "Debugger-friendly overlays" moves into closed shadow roots here: every non-site onOverlay, and toast panes */
 async function debuggerFriendlyHere(): Promise<{ overlays: boolean; panes: boolean }> {
     return debuggerFriendly(debuggerOverlays, await userScriptsStatus(), canRunPanes());
-}
-
-/** stored scripts with their meta replaced by the analyzed one (real params + imports) */
-function withAnalyzedMeta(scripts: Script[], analyzed: Map<string, Analyzed>): Script[] {
-    return scripts.map((s) => {
-        const a = analyzed.get(s.id);
-        return a ? { ...s, meta: { ...a.meta, name: s.meta.name } } : s;
-    });
-}
-
-/** each script's explicit layers: the user's setting and its package.json `tangitweak.layer` (data files must be loaded) */
-async function scriptLayersOf(scripts: Script[]): Promise<Map<string, ScriptLayers>> {
-    const user = await loadScriptLayers();
-    const read = dataReader(dataFilesSnapshot());
-    // a bundle's modules take the setting of its entry (the tweak the user sets)
-    const roles = scriptRoles(scripts, dataFilesSnapshot());
-    const idOf = new Map(scripts.map((s) => [s.meta.name, s.id]));
-    const out = new Map<string, ScriptLayers>();
-    for (const s of scripts) {
-        const l: ScriptLayers = {};
-        const r = roles.get(s.id);
-        const u = user[s.id] ?? (r?.role === "module" && r.entry ? user[idOf.get(r.entry) ?? ""] : undefined);
-        if (u) l.user = u;
-        const pkg = layerOf(bundleOf(s.meta.name, read)?.pkg);
-        if (pkg) l.pkg = pkg;
-        out.set(s.id, l);
-    }
-    return out;
-}
-
-/** `libsOf(deps)`: the library sources, data files and package modules a set of imports ships (transitively) */
-function shippedLibs(pageScripts: Script[], analyzed: Map<string, Analyzed>, dataFiles: { path: string; text: string }[], pkgs: PackageModules, paramValues: { [scriptId: string]: Record<string, any> }): (depNames: Set<string>) => ShippedLib[] {
-    const scriptByName = new Map<string, Script>();
-    for (const s of pageScripts) if (!scriptByName.has(s.meta.name)) scriptByName.set(s.meta.name, s);
-    const dataByPath = new Map<string, { path: string; text: string }>();
-    for (const d of dataFiles) if (!dataByPath.has(d.path)) dataByPath.set(d.path, d);
-    const builtScriptLib = new Map<string, ShippedLib>();
-    return (depNames) => {
-        const libs = new Map<string, ShippedLib>();
-        const urls = [...depNames].filter(isUrlSpec);
-        for (const u of urls) if (pkgs.aliases[u]) libs.set(u, { name: u, alias: pkgs.aliases[u] });
-        for (const u of packageClosure(pkgs, urls)) libs.set(u, { name: u, pkg: pkgs.modules[u] });
-        for (const depName of depNames) {
-            if (isUrlSpec(depName)) continue;
-            const lib = scriptByName.get(depName);
-            const data = !lib ? dataByPath.get(depName) : undefined;
-            if (data && !libs.has(data.path)) libs.set(data.path, { name: data.path, json: data.text });
-            if (!lib || libs.has(lib.meta.name)) continue;
-            let built = builtScriptLib.get(lib.id);
-            if (!built) {
-                const defs = analyzed.get(lib.id)?.paramDefs || {};
-                const src = toRunnableJs(lib.code);
-                const syntaxError = analyzed.get(lib.id)?.syntaxError ?? syntaxErrorOf(lib.code) ?? undefined;
-                built = { id: lib.id, name: lib.meta.name, src, ...(syntaxError ? { syntaxError } : {}), params: resolveParamValues(defs, paramValues[lib.id]) };
-                builtScriptLib.set(lib.id, built);
-            }
-            libs.set(lib.meta.name, built);
-        }
-        return [...libs.values()];
-    };
-}
-
-/** a shipped library or package module with its user-script unit's key (shared/siteCode.ts) */
-const withUnitKey = (l: ShippedLib): ShippedLib => (l.src !== undefined ? { ...l, fk: siteKey(l.name, l.src) } : l.pkg ? { ...l, fk: siteKey(l.name, l.pkg.js) } : l);
-
-/**
- * the user-script registrations of the scripts with onSite handlers
- * (any page's): each script's unit, then its imports' (background/userScripts.ts).
- */
-export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, pkgs: PackageModules): SiteScript[] {
-    const libsOf = shippedLibs(scripts, analyzed, [], pkgs, {});
-    const out: SiteScript[] = [];
-    for (const s of scripts) {
-        const a = analyzed.get(s.id);
-        if (!s.enabled || !a || a.error || !a.meta.active) continue;
-        if (!a.meta.routes.some((r) => r.kind === "onDocument" && pageWorld(r) !== "isolated")) continue;
-        const units = [scriptUnit(s.meta.name, toRunnableJs(s.code), a.syntaxError)];
-        const pkgMods: { url: string; js: string }[] = [];
-        for (const l of libsOf(new Set(a.deps))) {
-            if (l.src !== undefined) units.push(scriptUnit(l.name, l.src, l.syntaxError));
-            else if (l.pkg) pkgMods.push({ url: l.name, js: l.pkg.js });
-        }
-        if (pkgMods.length) units.push(packageUnits(pkgMods));
-        out.push({ id: s.id, units });
-    }
-    return out;
-}
-
-/**
- * the units (shared/siteCode.ts) of a page bundle's onSite code that
- * have one of `keys`: what a hook lacking them asked for.
- */
-export function bundleSiteUnits(bundle: { domHandlers: { name: string; src: string; fk?: string; syntaxError?: string }[]; libs: ShippedLib[] }, keys: Set<string>): string[] {
-    const units: string[] = [];
-    const pkgMods: { url: string; js: string }[] = [];
-    for (const h of bundle.domHandlers) if (h.fk && keys.has(h.fk)) units.push(scriptUnit(h.name, h.src, h.syntaxError));
-    for (const l of bundle.libs) {
-        if (!l.fk || !keys.has(l.fk)) continue;
-        if (l.src !== undefined) units.push(scriptUnit(l.name, l.src, l.syntaxError));
-        else if (l.pkg) pkgMods.push({ url: l.name, js: l.pkg.js });
-    }
-    if (pkgMods.length) units.push(packageUnits(pkgMods));
-    return units;
 }
 
 export interface Pipeline {
@@ -753,66 +651,6 @@ export function createPipeline(
     }
 
     // ---- manager protocol ----
-    type HookBundleResult = {
-        bundle: {
-            count: number;
-            routes: RouteMeta[];
-            textTypes: readonly string[];
-            domHandlers: { scriptId: string; name: string; src: string; params: Record<string, any>; v: string; fk?: string; depFks?: string[]; codeHash?: string; layers?: ScriptLayers }[];
-            isoHandlers: { scriptId: string; name: string; shadowOverlay?: boolean | "all" }[];
-            overlays: { scriptId: string; name: string; routes: RouteMeta[]; codeHash: string; fullPage?: boolean; debuggerSafe?: boolean; react?: boolean }[];
-            libs: ShippedLib[];
-            rev: string;
-            isoOff?: string;
-            siteOff?: string;
-            siteNoExecute?: boolean;
-            site?: { scriptId: string; name: string; debuggerSafe: boolean; cspNonce?: string; exclude: string[] };
-            shadowPanes?: boolean;
-        };
-        overlayRuns: Map<string, OverlayRun>;
-        isoRuns: Map<string, IsoRun>;
-        previewWhy: string;
-    };
-
-    interface CompiledScriptInfo {
-        src: string;
-        params: Record<string, any>;
-        v: string;
-        deps: Set<string>;
-        libs: ShippedLib[];
-        isoCodeHash: string;
-        isoCodeHashAll: string;
-        overlayReact: boolean;
-        overlayCodeHash: string;
-    }
-
-    interface ActiveEntry {
-        s: Script;
-        a: Analyzed;
-        hasIsoCandidate: boolean;
-    }
-
-    interface BundleSnapshot {
-        pkgsSig: string;
-        textTypes: readonly string[];
-        shadowAll: boolean;
-        shadowPanesBase: boolean;
-        usOk: boolean;
-        pageScripts: Script[];
-        scriptById: Map<string, Script>;
-        paramValues: { [scriptId: string]: Record<string, any> };
-        analyzed: Map<string, Analyzed>;
-        pkgs: PackageModules;
-        layers: Map<string, ScriptLayers>;
-        libsOf: (depNames: Set<string>) => ShippedLib[];
-        activeEntries: ActiveEntry[];
-        isoCandidates: ActiveEntry[];
-        compiled: Map<string, CompiledScriptInfo>;
-        bundleCache: Map<string, HookBundleResult>;
-        isoCache: Map<string, Map<string, IsoRun>>;
-    }
-
-    const BUNDLE_CACHE_MAX = 200;
     let snapshotGen = 0;
     let snapshot: BundleSnapshot | null = null;
     let snapshotStale = false;
@@ -822,70 +660,6 @@ export function createPipeline(
         snapshotGen++;
         snapshotStale = true;
         snapshotPending = null;
-    }
-
-    function makeBundleSnapshot(
-        pageScripts: Script[],
-        paramValues: { [scriptId: string]: Record<string, any> },
-        analyzed: Map<string, Analyzed>,
-        dataFiles: { path: string; text: string }[],
-        pkgs: PackageModules,
-        layers: Map<string, ScriptLayers>,
-        usStatus: UserScriptsStatus
-    ): BundleSnapshot {
-        const friendly = debuggerFriendly(debuggerOverlays, usStatus, canRunPanes());
-        const shadowAll = friendly.overlays;
-        const scriptById = new Map<string, Script>();
-        const activeEntries: ActiveEntry[] = [];
-        const isoCandidates: ActiveEntry[] = [];
-        for (const s of pageScripts) {
-            scriptById.set(s.id, s);
-            if (!s.enabled) continue;
-            const a = analyzed.get(s.id);
-            if (!a || a.error || !a.meta.active) continue;
-            const hasIsoCandidate = a.meta.routes.some(
-                (r) => (r.kind === "onDocument" && pageWorld(r) === "isolated") || (r.kind === "onOverlay" && !isSiteRoute(r) && isShadowOverlay(r, shadowAll))
-            );
-            const entry: ActiveEntry = { s, a, hasIsoCandidate };
-            activeEntries.push(entry);
-            if (hasIsoCandidate) isoCandidates.push(entry);
-        }
-        return {
-            pkgsSig: packagesSig(),
-            textTypes: getTextTypes(),
-            shadowAll,
-            shadowPanesBase: friendly.panes,
-            usOk: usStatus === "ok",
-            pageScripts,
-            scriptById,
-            paramValues,
-            analyzed,
-            pkgs,
-            layers,
-            libsOf: shippedLibs(pageScripts, analyzed, dataFiles, pkgs, paramValues),
-            activeEntries,
-            isoCandidates,
-            compiled: new Map(),
-            bundleCache: new Map(),
-            isoCache: new Map(),
-        };
-    }
-
-    function getCompiled(snap: BundleSnapshot, s: Script, a: Analyzed): CompiledScriptInfo {
-        let info = snap.compiled.get(s.id);
-        if (info) return info;
-        const src = toRunnableJs(s.code);
-        const params = resolveParamValues(a.paramDefs || {}, snap.paramValues[s.id]);
-        const v = contentHash(JSON.stringify([src, params]));
-        const deps = new Set(a.deps);
-        const libs = snap.libsOf(deps);
-        const libParts = libs.map((l) => [l.name, l.src ?? l.json ?? l.alias ?? ""]);
-        const isoCodeHash = contentHash(JSON.stringify([src, params, libParts]));
-        const isoCodeHashAll = contentHash(JSON.stringify([src, params, libParts, "all"]));
-        const overlayReact = needsReact([s.code, src, ...libs.map((l) => l.src ?? "")], snap.pkgs);
-        info = { src, params, v, deps, libs, isoCodeHash, isoCodeHashAll, overlayReact, overlayCodeHash: isoCodeHash };
-        snap.compiled.set(s.id, info);
-        return info;
     }
 
     async function getSnapshot(): Promise<BundleSnapshot> {
@@ -907,7 +681,7 @@ export function createPipeline(
             const dataFiles = dataFilesSnapshot();
             const pkgs = packagesSnapshot();
             const layers = await scriptLayersOf(pageScripts);
-            const built = makeBundleSnapshot(pageScripts, paramValues, analyzed, dataFiles, pkgs, layers, usStatus);
+            const built = makeBundleSnapshot(pageScripts, paramValues, analyzed, dataFiles, pkgs, layers, usStatus, debuggerOverlays);
             if (gen === snapshotGen && analyzed.size === pageScripts.length) {
                 snapshot = built;
                 snapshotStale = false;
@@ -922,250 +696,21 @@ export function createPipeline(
 
     /** Fast path for `iso.load` (overlayLinks.ts): skips full bundle assembly and caches per `(top, url)`. */
     async function isoRunsFor(url: string, top: boolean): Promise<Map<string, IsoRun>> {
-        const snap = await getSnapshot();
-        const key = `${top ? 1 : 0}\0${url}`;
-        const hit = snap.isoCache.get(key);
-        if (hit) return hit;
-        const isoRuns = new Map<string, IsoRun>();
-        for (const { s, a } of snap.isoCandidates) {
-            let iso = false;
-            let shadowOver = false;
-            let hasOverlay = false;
-            for (const r of a.meta.routes) {
-                if (r.kind === "onDocument") {
-                    if (pageWorld(r) === "isolated" && routeMayMatch(r, url)) iso = true;
-                } else if (r.kind === "onOverlay" && top && routeMayMatch(r, url) && !isSiteRoute(r)) {
-                    if (isShadowOverlay(r, snap.shadowAll)) {
-                        shadowOver = true;
-                        iso = true;
-                    } else {
-                        hasOverlay = true;
-                    }
-                }
-            }
-            if (!iso) continue;
-            const c = getCompiled(snap, s, a);
-            const shadowOverlay = shadowOver ? (snap.shadowAll ? ("all" as const) : true) : undefined;
-            isoRuns.set(s.id, {
-                name: s.meta.name,
-                src: c.src,
-                siteV: c.v,
-                params: c.params,
-                libs: c.libs,
-                codeHash: shadowOverlay === "all" ? c.isoCodeHashAll : c.isoCodeHash,
-                overlay: hasOverlay,
-                ...(shadowOverlay ? { shadowOverlay } : {}),
-            });
-        }
-        if (snap.isoCache.size >= BUNDLE_CACHE_MAX) snap.isoCache.clear();
-        snap.isoCache.set(key, isoRuns);
-        return isoRuns;
+        return buildIsoRuns(await getSnapshot(), url, top);
     }
 
-    /**
-     * What a page's hook and bridge get (getHookBundle), for `url`. Network
-     * handlers run in the background (the hook is eval-free and immune to
-     * page CSP): the page gets only the ROUTES of hook-owned handlers, so it
-     * touches fetch/XHR to those and leaves everything else native. onPage
-     * handlers need the page's window: their scripts' FULL sources ship
-     * (top-level helpers/closures survive), compiled in the MAIN world when
-     * the page CSP allows, else in the bridge. Overlays (top frame only)
-     * ship as routes and a code hash; their code goes to the overlay frame
-     * over the bridge's port (`overlayRuns`, overlayLinks.ts).
-     *
-     * `preview` (the Editor's Preview tab): only that script's overlay,
-     * with every onOverlay route — matching `url` or not, enabled or not.
-     * `pane`: only that script's overlay run, for its toast panes' frames
-     * (it must be enabled and have a `tweak.toastPane`; onOverlay routes don't matter).
-     */
+    /** What a page's hook and bridge get (getHookBundle), for `url` (see `bundleSnapshot.ts`). */
     async function hookBundle(url: string, top: boolean, preview?: string, pane?: boolean | "preview", tabId?: number): Promise<HookBundleResult> {
-        const t0 = performance.now();
         const activeSite = preview === undefined && !pane && top && typeof tabId === "number" ? (await siteRules.ensureReady(), siteRules.activeForTab(url, tabId)) : null;
-        const snap = await getSnapshot();
-        const cacheKey = preview === undefined && !pane
-            ? `${top ? 1 : 0}\0${activeSite ? `${activeSite.scriptId}:${activeSite.debuggerSafe ? 1 : 0}` : ""}\0${url}`
-            : undefined;
-        if (cacheKey) {
-            const cached = snap.bundleCache.get(cacheKey);
-            if (cached) {
-                dlogLevel("compile", "debug", `timing: page bundle for ${url.slice(0, 80)} — ${Math.round(performance.now() - t0)} ms (cached)`);
-                return cached;
-            }
-        }
-        // onSite scripts (hook.ts; the bridge when CSP blocks eval)
-        // `v`: the onSite code's version — onPage code tags its calls with it, and the hook waits for that version (hook.ts answerCall)
-        // `layers`: the script's explicit layers, for the order of its ctx.patch chains (runLifecycle.ts)
-        const domHandlers: { scriptId: string; name: string; src: string; params: Record<string, any>; v: string; fk?: string; depFks?: string[]; codeHash?: string; layers?: ScriptLayers }[] = [];
-        // onPage scripts (and opt-in debuggerSafe onOverlay scripts): never shipped to the page's own world.
-        // They run in chrome.userScripts worlds that load the code from the owner (`isoRuns`)
-        const isoHandlers: { scriptId: string; name: string; shadowOverlay?: boolean | "all" }[] = [];
-        const isoRuns = new Map<string, IsoRun>();
-        // onOverlay / tweak.site routes only — overlay code never goes through the page
-        const overlays: { scriptId: string; name: string; routes: RouteMeta[]; codeHash: string; fullPage?: boolean; debuggerSafe?: boolean; react?: boolean }[] = [];
-        const overlayRuns = new Map<string, OverlayRun>();
-        const routes: RouteMeta[] = [];
-        const shadowAll = snap.shadowAll;
-        // and the top frame's toast panes in the page, not an overlay.html frame
-        const shadowPanes = snap.shadowPanesBase && top && preview === undefined;
-        const mainDeps = new Set<string>();
-        const mainCompiled = new Map<string, CompiledScriptInfo>();
-        let previewWhy = "no such script";
-
-        if (preview !== undefined || pane) {
-            for (const s of snap.pageScripts) {
-                const a = snap.analyzed.get(s.id);
-                if (preview !== undefined) {
-                    if (s.id !== preview) continue;
-                    previewWhy = !a || a.error ? "the script doesn't compile" : pane ? "the script has no tweak.toastPane" : "the script has no overlay or site handler (tweak.onOverlay / tweak.site)";
-                    if (pane === true && !s.enabled) {
-                        previewWhy = "the script is off";
-                        continue;
-                    }
-                } else if (!s.enabled) continue;
-                if (pane) {
-                    if (a && !a.error && a.meta.toast?.panes?.length) {
-                        const c = getCompiled(snap, s, a);
-                        overlays.push({ scriptId: s.id, name: s.meta.name, routes: [], codeHash: c.overlayCodeHash, ...(c.overlayReact ? { react: true } : {}) });
-                        overlayRuns.set(s.id, { name: s.meta.name, code: c.src, routes: [], params: c.params, libs: c.libs, react: c.overlayReact, codeHash: c.overlayCodeHash, panes: [...a.meta.toast.panes] });
-                    }
-                    continue;
-                }
-                if (!a || a.error || !a.meta.active) continue;
-                const over = a.meta.routes.filter((r) => r.kind === "onOverlay");
-                if (over.length) {
-                    const fullPage = over.some(isSiteRoute);
-                    const c = getCompiled(snap, s, a);
-                    overlays.push({ scriptId: s.id, name: s.meta.name, routes: over, codeHash: c.overlayCodeHash, ...(fullPage ? { fullPage: true } : {}), ...(c.overlayReact ? { react: true } : {}) });
-                    overlayRuns.set(s.id, {
-                        name: s.meta.name,
-                        code: c.src,
-                        routes: over,
-                        params: c.params,
-                        libs: c.libs,
-                        react: c.overlayReact,
-                        codeHash: c.overlayCodeHash,
-                        ...(fullPage ? { fullPage: true } : {}),
-                    });
-                }
-            }
-        } else {
-            for (const { s, a } of snap.activeEntries) {
-                let main = false;
-                let iso = false;
-                let shadowOver = false;
-                const over: RouteMeta[] = [];
-                const siteOver: RouteMeta[] = [];
-                for (const r of a.meta.routes) {
-                    if (r.kind === "onDocument") {
-                        // a route that follows in-place navigation ships wherever its origin matches
-                        if (!routeMayMatch(r, url)) continue;
-                        if (pageWorld(r) === "isolated") iso = true;
-                        else main = true;
-                    } else if (r.kind === "onOverlay") {
-                        if (top && routeMayMatch(r, url)) {
-                            if (isSiteRoute(r)) {
-                                if (activeSite && activeSite.scriptId === s.id) siteOver.push(r);
-                            } else if (isShadowOverlay(r, shadowAll)) {
-                                shadowOver = true;
-                                iso = true;
-                            } else {
-                                over.push(r);
-                            }
-                        }
-                    } else if (r.kind !== "onResponseHeaders" && effectiveStrategy(r) === "page" && hookCanSee(r)) routes.push(r);
-                }
-                const combinedOver = [...over, ...siteOver];
-                const c = combinedOver.length || main || iso ? getCompiled(snap, s, a) : undefined;
-                if (combinedOver.length && c) {
-                    const fullPage = siteOver.length > 0;
-                    const debuggerSafe = fullPage && !!activeSite?.debuggerSafe;
-                    overlays.push({ scriptId: s.id, name: s.meta.name, routes: combinedOver, codeHash: c.overlayCodeHash, ...(fullPage ? { fullPage: true } : {}), ...(debuggerSafe ? { debuggerSafe: true } : {}), ...(c.overlayReact ? { react: true } : {}) });
-                    overlayRuns.set(s.id, {
-                        name: s.meta.name,
-                        code: c.src,
-                        routes: combinedOver,
-                        params: c.params,
-                        libs: c.libs,
-                        react: c.overlayReact,
-                        codeHash: c.overlayCodeHash,
-                        ...(fullPage ? { fullPage: true } : {}),
-                        ...(debuggerSafe ? { debuggerSafe: true } : {}),
-                    });
-                }
-                if ((!main && !iso) || !c) continue;
-                const h = { scriptId: s.id, name: s.meta.name, src: c.src, params: c.params, v: c.v };
-                if (main) {
-                    domHandlers.push(h);
-                    mainCompiled.set(s.id, c);
-                    for (const d of c.deps) mainDeps.add(d);
-                }
-                const shadowOverlay = shadowOver ? (shadowAll ? ("all" as const) : true) : undefined;
-                if (iso) {
-                    isoHandlers.push({ scriptId: s.id, name: s.meta.name, ...(shadowOverlay ? { shadowOverlay } : {}) });
-                    isoRuns.set(s.id, {
-                        name: s.meta.name,
-                        src: c.src,
-                        siteV: c.v,
-                        params: c.params,
-                        libs: c.libs,
-                        codeHash: shadowOverlay === "all" ? c.isoCodeHashAll : c.isoCodeHash,
-                        overlay: !!combinedOver.length,
-                        ...(shadowOverlay ? { shadowOverlay } : {}),
-                    });
-                }
-            }
-        }
-        // the onSite code itself comes as user scripts — the hook finds each unit by its key
-        const libs = mainDeps.size ? snap.libsOf(mainDeps).map(withUnitKey) : [];
-        const libFk = new Map<string, string>();
-        for (const l of libs) if (l.fk) libFk.set(l.name, l.fk);
-        const libRev = (l: ShippedLib) => [l.name, siteKey(l.name, l.src ?? l.pkg?.js ?? l.json ?? l.alias ?? ""), l.params, l.syntaxError ?? ""];
-        if (domHandlers.length) {
-            for (const h of domHandlers) {
-                const l = snap.layers.get(h.scriptId);
-                if (l?.user || l?.pkg) h.layers = l;
-            }
-        }
-        for (const h of domHandlers) {
-            h.fk = siteKey(h.name, h.src);
-            const c = mainCompiled.get(h.scriptId);
-            const depLibs = c ? c.libs : [];
-            if (c) {
-                const fks: string[] = [];
-                for (const l of depLibs) {
-                    const fk = libFk.get(l.name);
-                    if (fk) fks.push(fk);
-                }
-                h.depFks = fks;
-            }
-            // skip re-running untouched onSite scripts on unrelated saves (compare code, params, layers and imported libs)
-            h.codeHash = contentHash(JSON.stringify([h.name, h.src, h.params, h.layers ?? null, depLibs.map(libRev)]));
-        }
-        // without user scripts: the overlay's calls into isolated code say why at once
-        const isoOff = isoRuns.size && !snap.usOk ? USER_SCRIPTS_OFF : undefined;
-        // without user scripts: no onSite code either (the hook answers calls into it with why)
-        const siteOff = domHandlers.length && !snap.usOk ? USER_SCRIPTS_OFF : undefined;
-        // without userScripts.execute (Chrome < 135): missing units can't be pushed into an open page
-        const siteNoExecute = domHandlers.length && !siteOff && !canRunPanes() ? true : undefined;
-        const siteOverlay = activeSite && overlays.find((o) => o.scriptId === activeSite.scriptId && o.fullPage);
-        const siteInfo = siteOverlay && activeSite
-            ? {
-                  scriptId: activeSite.scriptId,
-                  name: activeSite.scriptName,
-                  debuggerSafe: activeSite.debuggerSafe,
-                  ...(activeSite.debuggerSafe ? { cspNonce: await siteRules.getCspNonce() } : {}),
-                  exclude: activeSite.route.exclude || [],
-              }
-            : undefined;
-        // what a frame runs from this bundle (its overlays apart: they carry their own code hash): a page back from the back/forward cache compares it
-        const rev = contentHash(JSON.stringify([routes, snap.textTypes, domHandlers.map((h) => [h.scriptId, h.v]), libs.map(libRev), isoHandlers.map((h) => [h.scriptId, h.shadowOverlay ?? false]), isoOff, siteOff, siteInfo?.scriptId ?? null, !!siteInfo?.debuggerSafe, shadowPanes]));
-        const result: HookBundleResult = { bundle: { count: routes.length, routes, textTypes: snap.textTypes, domHandlers, isoHandlers, overlays, libs, rev, ...(isoOff ? { isoOff } : {}), ...(siteOff ? { siteOff } : {}), ...(siteNoExecute ? { siteNoExecute } : {}), ...(siteInfo ? { site: siteInfo } : {}), ...(shadowPanes ? { shadowPanes } : {}) }, overlayRuns, isoRuns, previewWhy };
-        if (cacheKey) {
-            if (snap.bundleCache.size >= BUNDLE_CACHE_MAX) snap.bundleCache.clear();
-            snap.bundleCache.set(cacheKey, result);
-        }
-        dlogLevel("compile", "debug", `timing: page bundle for ${url.slice(0, 80)} — ${Math.round(performance.now() - t0)} ms`);
-        return result;
+        return buildHookBundle({
+            snap: await getSnapshot(),
+            url,
+            top,
+            preview,
+            pane,
+            activeSite,
+            getCspNonce: () => siteRules.getCspNonce(),
+        });
     }
     installPages();
     // tweak.every and tweak.toast (alarms listen from here on: an alarm can be what woke the service worker)
@@ -1427,24 +972,20 @@ export function createPipeline(
                 const tabId = sender.tab?.id;
                 const { bundle } = await hookBundle(url, sender.frameId === 0 || sender.frameId === undefined, undefined, undefined, tabId);
                 perf.hookBundle(Date.now() - hb0, url);
-                // proactively push missing onSite units only when explicitly asked (hot updates, bfcache restores);
+                // proactively reconcile missing onSite units only when explicitly asked (hot updates, bfcache restores);
                 // initial loads and non-HTTP(S) frames let the hook check what it actually lacks via `units?`
-                const needPush = msg.pushUnits === true;
-                if (needPush && typeof tabId === "number" && tabId >= 0 && bundle.domHandlers.length > 0 && !bundle.siteOff && canRunPanes()) {
-                    const have = new Set<string>(Array.isArray(msg.have) ? msg.have.filter((k: unknown): k is string => typeof k === "string") : []);
-                    const missing = new Set<string>();
-                    for (const d of bundle.domHandlers) if (d.fk && !have.has(d.fk)) missing.add(d.fk);
-                    for (const l of bundle.libs) if (l.fk && !have.has(l.fk)) missing.add(l.fk);
-                    const units = bundleSiteUnits(bundle, missing);
-                    if (units.length) {
-                        const exec = runSiteUnits(
-                            { tabId, frameId: sender.frameId ?? 0, documentId: (sender as any).documentId },
-                            units,
-                            !!sender.tab?.active
-                        ).catch((e: any) => dlogLevel("userScripts", "debug", `proactive onSite push failed for tab ${tabId}: ${e?.message || e}`));
-                        // wait briefly so units land before status; a paused/dialog tab falls back to `units?`
-                        await Promise.race([exec, new Promise<void>((r) => setTimeout(r, 250))]);
-                    }
+                if (msg.pushUnits === true && typeof tabId === "number" && tabId >= 0) {
+                    const have = Array.isArray(msg.have) ? msg.have.filter((k: unknown): k is string => typeof k === "string") : undefined;
+                    await reconcileFrameUnits({
+                        target: { tabId, frameId: sender.frameId ?? 0, documentId: (sender as any).documentId },
+                        bundle,
+                        have,
+                        active: !!sender.tab?.active,
+                        canExecute: canRunPanes(),
+                        runUnits: runSiteUnits,
+                        waitMs: 250,
+                        onError: (e: any) => dlogLevel("userScripts", "debug", `proactive onSite push failed for tab ${tabId}: ${e?.message || e}`),
+                    });
                 }
                 dlogLevel("pipeline", "debug", "getHookBundle responding", { routes: bundle.count, dom: bundle.domHandlers.length, iso: bundle.isoHandlers.length, overlays: bundle.overlays.length, url });
                 sendResponse(bundle);
@@ -1459,7 +1000,7 @@ export function createPipeline(
                 sendResponse({ status: "failed" });
                 return false;
             }
-            const keys = new Set<string>(msg.keys.filter((k: unknown) => typeof k === "string"));
+            const keys = msg.keys.filter((k: unknown): k is string => typeof k === "string");
             const top = sender.frameId === 0 || sender.frameId === undefined;
             void (async () => {
                 try {
@@ -1468,17 +1009,15 @@ export function createPipeline(
                         sendResponse({ status: "refresh", bundle });
                         return;
                     }
-                    if (!canRunPanes()) {
-                        sendResponse({ status: "reload" });
-                        return;
-                    }
-                    const units = bundleSiteUnits(bundle, keys);
-                    if (!units.length) {
-                        sendResponse({ status: "ok" });
-                        return;
-                    }
-                    await runSiteUnits({ tabId, frameId: sender.frameId ?? 0, documentId: (sender as any).documentId }, units, !!sender.tab?.active);
-                    sendResponse({ status: "ok" });
+                    const res = await reconcileFrameUnits({
+                        target: { tabId, frameId: sender.frameId ?? 0, documentId: (sender as any).documentId },
+                        bundle,
+                        requested: keys,
+                        active: !!sender.tab?.active,
+                        canExecute: canRunPanes(),
+                        runUnits: runSiteUnits,
+                    });
+                    sendResponse({ status: res.status });
                 } catch (e: any) {
                     dlogLevel("userScripts", "debug", `onSite code didn't reach tab ${tabId}: ${e?.message || e}`);
                     sendResponse({ status: "failed" });
@@ -1599,20 +1138,6 @@ export function createPipeline(
     });
 
     // ---- reload plumbing ----
-    interface PageScriptSig {
-        /** page/overlay/isolated-route signature (scoped to `urls` unless `hasPane` is true) */
-        docSig: string;
-        /** page-strategy network route metadata shipped to every page regardless of URL */
-        pageNetSig: string;
-        /** true when this script has any page-strategy network routes (order matters across pages) */
-        hasPageNet: boolean;
-        /** true when this script has toast panes (affects every page on code/pane changes) */
-        hasPane: boolean;
-        /** URL patterns of this script's page/overlay routes */
-        urls: string[];
-        /** only runs in top frames (onOverlay / tweak.site) */
-        topOnly: boolean;
-    }
     let reloadSeq = 0;
     let reloadInFlight: Promise<void> | null = null;
     let reloadDirty = false;
@@ -1621,15 +1146,7 @@ export function createPipeline(
     /** enabled scripts with onPage or onSite code, which needs user scripts (the Editor's "user scripts are off" banner) */
     let userScriptCount = 0;
     /** last applied subsystem signatures for change-set-scoped reloads */
-    let prevReload: {
-        rulesSig: string;
-        siteRulesSig: string;
-        userScriptsSig: string;
-        isoSigs: Map<string, string>;
-        pageGlobalSig: string;
-        pageScripts: Map<string, PageScriptSig>;
-        pageOrderIds: string[];
-    } | null = null;
+    let prevReload: ReloadSignatures | null = null;
     /** reload and wait until the current scripts are fully applied, rules included */
     async function settle(): Promise<void> {
         await reload();
@@ -1739,7 +1256,7 @@ export function createPipeline(
         const usStatus = isoScripts.length || site.length || debuggerOverlays ? await userScriptsStatus(true) : "ok";
         if (reloadDirty || seq !== reloadSeq) return; // coalesced: a newer trigger will apply the latest state
         if (analyzed && analyzed.size === stored.length && snapGen === snapshotGen) {
-            snapshot = makeBundleSnapshot(stored, paramValues, analyzed, dataFilesSnapshot(), packagesSnapshot(), layers, usStatus);
+            snapshot = makeBundleSnapshot(stored, paramValues, analyzed, dataFilesSnapshot(), packagesSnapshot(), layers, usStatus, debuggerOverlays);
             snapshotStale = false;
         }
         const analyzedDeps = new Map<string, string[]>();
@@ -1751,101 +1268,17 @@ export function createPipeline(
             packagesSnapshot(),
             analyzedDeps
         );
-        const rulesSig = JSON.stringify(
-            scripts
-                .filter((s) => s.enabled && s.meta.active && ownsAny(s, "rules"))
-                .map((s) => [s.id, s.meta.name, graph.sigs.get(s.id), s.layers ?? null])
-        );
-        const siteRulesSig = JSON.stringify(
-            scripts
-                .filter((s) => s.enabled && s.meta.active)
-                .map((s) => [s.id, s.meta.name, (s.meta.routes || []).filter(isSiteRoute)])
-                .filter(([, , rs]) => (rs as RouteMeta[]).length > 0)
-        );
-        const userScriptsSig = JSON.stringify([usStatus, debuggerOverlays, isoScripts, analyzed ? site : null]);
-        const isoSigs = new Map<string, string>();
-        for (const iso of isoScripts) isoSigs.set(iso.id, JSON.stringify([iso.routes, graph.sigs.get(iso.id), debuggerOverlays]));
-        const changedIsoIds = new Set<string>();
-        for (const [id, sig] of isoSigs) if (!prevReload || prevReload.isoSigs.get(id) !== sig) changedIsoIds.add(id);
-        if (prevReload) for (const id of prevReload.isoSigs.keys()) if (!isoSigs.has(id)) changedIsoIds.add(id);
-        const pageGlobalSig = JSON.stringify([getTextTypes(), debuggerOverlays, usStatus]);
-        const pageScripts = new Map<string, PageScriptSig>();
-        const pageOrderIds: string[] = [];
-        for (const s of scripts) {
-            if (!s.enabled || !s.meta.active) continue;
-            const rs = s.meta.routes || [];
-            const hasMain = rs.some((r) => r.kind === "onDocument" && pageWorld(r) !== "isolated");
-            const hasOverlay = rs.some((r) => (r.kind === "onOverlay" && !isShadowOverlay(r, debuggerOverlays)) || isSiteRoute(r));
-            const pageNetRoutes = rs.filter((r) => isNetKind(r.kind) && r.kind !== "onResponseHeaders" && effectiveStrategy(r) === "page" && hookCanSee(r));
-            const hasPageNet = pageNetRoutes.length > 0;
-            const hasPane = !!(s.meta.toast?.panes?.length);
-            const isoRoutes = rs.filter((r) => (r.kind === "onDocument" && pageWorld(r) === "isolated") || isShadowOverlay(r, debuggerOverlays));
-            if (!hasMain && !hasOverlay && !hasPageNet && !hasPane && !isoRoutes.length) continue;
-            const docRoutes = rs.filter((r) => !isNetKind(r.kind));
-            const docSig =
-                hasMain || hasOverlay || hasPane
-                    ? JSON.stringify([s.meta.name, graph.sigs.get(s.id), s.layers ?? null, docRoutes, s.meta.toast?.panes ?? null])
-                    : isoRoutes.length
-                      ? JSON.stringify([s.meta.name, isoRoutes])
-                      : "";
-            const pageNetSig = JSON.stringify(pageNetRoutes);
-            const urls = docRoutes.flatMap((r) => routePatterns(r.url));
-            const topOnly = !hasPane && !rs.some((r) => r.kind === "onDocument");
-            pageScripts.set(s.id, { docSig, pageNetSig, hasPageNet, hasPane, urls, topOnly });
-            pageOrderIds.push(s.id);
-        }
-        const isBoot = !prevReload;
-        const rulesChanged = isBoot || rulesSig !== prevReload!.rulesSig;
-        const siteRulesChanged = isBoot || siteRulesSig !== prevReload!.siteRulesSig;
-        const userScriptsChanged = isBoot || userScriptsSig !== prevReload!.userScriptsSig;
-        let broadcastAll = !isBoot && pageGlobalSig !== prevReload!.pageGlobalSig;
-        let allFrames = broadcastAll;
-        const affectedPatternSet = new Set<string>();
-        let pageFacingChanged = isBoot || broadcastAll;
-        if (!isBoot) {
-            // Only flag scripts whose relative order among surviving scripts actually changed
-            // (adding/removing/toggling an unrelated script must not shift broad scripts below it).
-            const prevCommon = prevReload!.pageOrderIds.filter((id) => pageScripts.has(id));
-            const nextCommon = pageOrderIds.filter((id) => prevReload!.pageScripts.has(id));
-            const reorderedIds = new Set<string>();
-            for (let i = 0; i < prevCommon.length; i++) {
-                if (prevCommon[i] !== nextCommon[i]) {
-                    reorderedIds.add(prevCommon[i]);
-                    reorderedIds.add(nextCommon[i]);
-                }
-            }
-            const ids = new Set([...prevReload!.pageScripts.keys(), ...pageScripts.keys()]);
-            for (const id of ids) {
-                const before = prevReload!.pageScripts.get(id);
-                const after = pageScripts.get(id);
-                const reordered = reorderedIds.has(id);
-                const pageNetChanged =
-                    (before?.pageNetSig ?? "[]") !== (after?.pageNetSig ?? "[]") ||
-                    (reordered && (!!before?.hasPageNet || !!after?.hasPageNet));
-                const docChanged =
-                    (before?.docSig ?? "") !== (after?.docSig ?? "") ||
-                    (reordered && !!(before?.docSig || after?.docSig));
-                if (!pageNetChanged && !docChanged) continue;
-                pageFacingChanged = true;
-                if (pageNetChanged) {
-                    broadcastAll = true;
-                    allFrames = true;
-                }
-                if (docChanged) {
-                    for (const entry of [before, after]) {
-                        if (!entry) continue;
-                        if (entry.hasPane) {
-                            broadcastAll = true;
-                            allFrames = true;
-                        }
-                        if (!entry.topOnly) allFrames = true;
-                        for (const u of entry.urls) affectedPatternSet.add(u);
-                    }
-                }
-            }
-        }
-        const affectedPatterns = [...affectedPatternSet];
-        prevReload = { rulesSig, siteRulesSig, userScriptsSig, isoSigs, pageGlobalSig, pageScripts, pageOrderIds };
+        const nextReload = computeReloadSignatures({
+            scripts,
+            graphSigs: graph.sigs,
+            isoScripts,
+            site: analyzed ? site : null,
+            usStatus,
+            debuggerOverlays,
+            textTypes: getTextTypes(),
+        });
+        const { isBoot, rulesChanged, siteRulesChanged, userScriptsChanged, changedIsoIds, pageFacingChanged, broadcastAll, allFrames, affectedPatterns } = planReloadDiff(prevReload, nextReload);
+        prevReload = nextReload;
 
         dlog("pipeline", "reload", { total: scripts.length, enabled: scripts.filter((x) => x.enabled).map((x) => x.meta.name) });
         const t2 = performance.now();
