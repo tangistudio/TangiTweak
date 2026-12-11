@@ -167,7 +167,7 @@ function dirtyTargets(scripts: PlainScript[], paramValues: Record<string, any>, 
 function liveApis(sid: string): Pick<ResApiOverrides, "store" | "tabStore" | "pageStore" | "fetch" | "setParam" | "toast"> {
     return {
         setParam: (key, value) => reverseCall({ op: "paramSet", scriptId: sid, key, value }).then(() => undefined),
-        store: (name, initial, persist) => hub.store(sid, name, initial, persist),
+        store: (name, initial, persist, sync) => hub.store(sid, name, initial, persist, sync),
         tabStore: (name, initial) => hub.tabStore(sid, name, initial),
         pageStore: (name, initial) => hub.pageStore(sid, name, initial),
         fetch: (request, bypass) => link.call("fetch", { request, bypass }, sid),

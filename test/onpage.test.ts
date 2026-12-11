@@ -133,15 +133,15 @@ describe("page shim worlds", () => {
     it("isolated code gets the stores it's given (unnamed ones named file#n); the site's world never does", () => {
         const made: string[] = [];
         const stores = {
-            store: (name: string, initial: object, persist: boolean | string[]) => (made.push(`g:${name}:${JSON.stringify(persist)}`), { ...initial }),
+            store: (name: string, initial: object, persist: boolean | string[], sync: boolean) => (made.push(`g:${name}:${JSON.stringify(persist)}:${sync}`), { ...initial }),
             tabStore: (name: string, initial: object) => (made.push(`t:${name}`), { ...initial }),
             pageStore: (name: string, initial: object) => (made.push(`p:${name}`), { ...initial }),
         };
         const iso = makePageShim({ params: {}, log: () => {}, storage: { get: () => undefined, set: () => undefined }, world: "isolated", stores });
-        expect(tw(iso).globalStore("a", { n: 1 }, { persist: ["n"] }).n).toBe(1);
+        expect(tw(iso).globalStore("a", { n: 1 }, { persist: ["n"], sync: false }).n).toBe(1);
         expect(tw(iso).pageStore({ m: 2 }).m).toBe(2);
         expect(tw(iso).tabStore({ k: 3 }).k).toBe(3);
-        expect(made).toEqual(['g:a:["n"]', "p:main.ts#0", "t:main.ts#1"]);
+        expect(made).toEqual(['g:a:["n"]:false', "p:main.ts#0", "t:main.ts#1"]);
         expect(() => tw(iso).globalStore("a", {})).toThrow(/a store ID is used once per tweak/);
         expect(() => tw(iso).globalStore("A", {})).toThrow(/a store's ID is lowercase/);
         expect(() => tw(iso).globalStore("c", [])).toThrow(/initial must be an object/);

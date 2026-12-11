@@ -7,7 +7,9 @@
  * Persistence: a store's persisted fields go to the script's storage under
  * `"$store:<name>"` (write-behind); MV3 also snapshots the full state to
  * IndexedDB (snapshots.ts, kept for one browser session) so a service-worker
- * restart resumes at the same rev.
+ * restart resumes at the same rev. `"$store:"` alone (no store has an empty
+ * name) lists the `{ sync: false }` stores, which `exportPersisted` (the
+ * synced folder) leaves out.
  *
  * `tweak.pageStore`: a declare with `scope: "page"` sets the template; each
  * page's copy is made from it when a context first uses it on that page
@@ -19,6 +21,8 @@ import { STORE_MAX_BYTES, applyOps, badPath, badValue, cloneJson, isPlainObject,
 import { STORAGE_KEYS } from "../storageRegistry";
 
 export const STORE_KEY_PREFIX = "$store:";
+/** the script's `{ sync: false }` store names, saved with its stores (no store has an empty name) */
+const LOCAL_KEY = STORE_KEY_PREFIX;
 const SESSION_PREFIX = STORAGE_KEYS.SESSION_STORES_PREFIX;
 const RING = 256;
 const page = (p: unknown): string | undefined => (typeof p === "string" && p ? p : undefined);
@@ -105,6 +109,8 @@ interface ScriptState {
     removedSession: Set<string>;
     /** true when the script's session key list changed (add/drop/delete) */
     sessionManifestDirty: boolean;
+    /** `{ sync: false }` stores: kept in this browser profile, left out of `exportPersisted` (the synced folder) */
+    local: Set<string>;
     /** the last session write failed (warned once until one succeeds) */
     sessionFailed?: boolean;
     chain: Promise<unknown>;
@@ -132,7 +138,7 @@ export class StoreOwner {
             this.broadcast.delete(ep);
             for (const st of this.scripts.values()) for (const e of st.stores.values()) e.subs.delete(ep);
         });
-        ep.on("store.declare", (a, s) => s && void this.run(s, () => (a.scope === "page" || a.scope === "tab" ? this.declarePage(s, a.name, a.initial) : this.declare(s, a.name, a.initial, a.persist))));
+        ep.on("store.declare", (a, s) => s && void this.run(s, () => (a.scope === "page" || a.scope === "tab" ? this.declarePage(s, a.name, a.initial) : this.declare(s, a.name, a.initial, a.persist, a.sync))));
         ep.on("store.set", (a, s) => s && void this.run(s, () => this.set(ep, s, a.name, a.op, a.ops, page(a.page))));
         ep.handle("store.sub", (a, s) => {
             if (!s) throw new Error("store.sub: no script");
@@ -406,7 +412,7 @@ export class StoreOwner {
                     const stores: Record<string, Json> = {};
                     for (const [key, e] of st.stores) {
                         const { name, page: pg } = splitStoreKey(key);
-                        if (pg || e.persist === false) continue;
+                        if (pg || e.persist === false || st.local.has(name)) continue;
                         const part = persistedPart(e.data, e.persist ?? true);
                         const inStorage = Object.prototype.hasOwnProperty.call(saved, STORE_KEY_PREFIX + name);
                         if (isPlainObject(part) && (Object.keys(part).length > 0 || inStorage)) {
@@ -424,6 +430,16 @@ export class StoreOwner {
         return out;
     }
 
+    /** `name` is a `{ sync: false }` store: it stays out of the synced folder, both ways */
+    isLocal(s: string, name: string): Promise<boolean> {
+        return this.run(s, () => this.isLocalNow(s, name));
+    }
+
+    /** `isLocal` without waiting: right once the script's stores are loaded (in an `onChange` listener) */
+    isLocalNow(s: string, name: string): boolean {
+        return !!this.scripts.get(s)?.local.has(name);
+    }
+
     // ---- ops (serialized per script) ----
 
     private state(s: string): ScriptState {
@@ -436,6 +452,7 @@ export class StoreOwner {
                 dirtySession: new Set(),
                 removedSession: new Set(),
                 sessionManifestDirty: false,
+                local: new Set(),
                 chain: Promise.resolve(),
                 loaded: null,
             };
@@ -459,6 +476,7 @@ export class StoreOwner {
             const sess = await this.deps.sessionGet?.(SESSION_PREFIX + s);
             if (sess && typeof sess === "object") {
                 if (sess.v === 2 && Array.isArray(sess.keys)) {
+                    for (const n of Array.isArray(sess.local) ? sess.local : []) if (typeof n === "string") st.local.add(n);
                     const aliveKeys: string[] = [];
                     const deadKeys: string[] = [];
                     for (const key of sess.keys) {
@@ -505,6 +523,7 @@ export class StoreOwner {
                 return;
             }
             const all = (await this.deps.storageAll(s)) ?? {};
+            for (const n of Array.isArray(all[LOCAL_KEY]) ? all[LOCAL_KEY] : []) if (typeof n === "string") st.local.add(n);
             for (const [k, v] of Object.entries(all))
                 if (k.startsWith(STORE_KEY_PREFIX) && isPlainObject(v) && !st.stores.has(k.slice(STORE_KEY_PREFIX.length)))
                     st.stores.set(k.slice(STORE_KEY_PREFIX.length), { rev: 0, data: v, persist: undefined, ring: [], subs: new Set(), opsSinceMeasure: 0 });
@@ -549,10 +568,11 @@ export class StoreOwner {
         }
     }
 
-    private declare(s: string, name: string, initial: Json, persist: StorePersist): void {
+    private declare(s: string, name: string, initial: Json, persist: StorePersist, sync?: boolean): void {
         if (typeof name !== "string" || !name) return;
         const st = this.state(s);
         const e = this.entry(s, name);
+        if (st.local.has(name) !== (sync === false)) this.setLocal(s, st, name, sync === false);
         const persistChanged = JSON.stringify(e.persist) !== JSON.stringify(persist);
         e.persist = persist;
         if (badValue(initial) || !isPlainObject(e.data)) return;
@@ -567,6 +587,18 @@ export class StoreOwner {
             e.opsSinceMeasure = 0;
             this.commit(s, name, e, ops);
         } else if (persistChanged) this.schedulePersist(s, name);
+    }
+
+    /** `{ sync: false }` added or dropped: saved now, so a restart's export leaves the store out before the tweak declares it again */
+    private setLocal(s: string, st: ScriptState, name: string, local: boolean): void {
+        if (local) st.local.add(name);
+        else st.local.delete(name);
+        const names = [...st.local];
+        void (names.length ? this.deps.storageSet(s, LOCAL_KEY, names) : this.deps.storageDelete?.(s, LOCAL_KEY))?.catch((err: any) =>
+            this.deps.log?.(s, `stores: couldn't save which stores stay in this browser: ${err?.message || err}`, "warn")
+        );
+        st.sessionManifestDirty = true;
+        this.scheduleSession(s);
     }
 
     private set(from: Endpoint, s: string, name: string, op: string, ops: StoreOp[], page?: string): void {
@@ -694,7 +726,7 @@ export class StoreOwner {
             bytes += e.bytes ?? 0;
         }
         if (manifestDirty) {
-            items[SESSION_PREFIX + s] = { v: 2, keys: [...st.stores.keys()] };
+            items[SESSION_PREFIX + s] = { v: 2, keys: [...st.stores.keys()], ...(st.local.size ? { local: [...st.local] } : {}) };
         }
         try {
             const writeKeys = Object.keys(items);

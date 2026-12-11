@@ -1156,7 +1156,8 @@ declare namespace TangiTweak {
      * one.
      *
      * Keys starting with `$store:` hold the saved copies of
-     * {@link Tweak.globalStore}s (`"$store:<name>"`); `set` on one logs a
+     * {@link Tweak.globalStore}s (`"$store:<name>"`, and `"$store:"` lists
+     * the `{ sync: false }` ones); `set` on one logs a
      * warning, since the store overwrites it on its next save.
      */
     interface Storage {
@@ -1190,6 +1191,16 @@ declare namespace TangiTweak {
          * or a list of top-level fields.
          */
         persist?: boolean | (keyof T & string)[];
+        /**
+         * `false` keeps the store in this browser profile. It isn't saved to
+         * `.tweak/stores/<id>.json`, so it stays out of the synced folder, the
+         * Editor's data files and **Export…**, and each profile syncing the
+         * same folder keeps its own copy. Use it for values that only mean
+         * something in one browser, such as tab IDs or session tokens. A
+         * `stores/<id>.json` saved before stays in the folder unused: delete
+         * it. Default `true`.
+         */
+        sync?: boolean;
     }
 
     /**
@@ -2140,7 +2151,8 @@ declare namespace TangiTweak {
          * - **Lifetime:** One copy across all tabs and pages. Survives reloads,
          *   navigations, closing tabs and script saves; by default (`persist: true`
          *   or `persist: ["field"]`) also browser restarts (saved in the tweak's `.tweak/stores/<id>.json`).
-         *   With `{ persist: false }`, resets when the browser quits.
+         *   With `{ persist: false }`, resets when the browser quits. With
+         *   `{ sync: false }`, kept per browser profile, out of the synced folder.
          * - **Handlers:** All network handlers (`rules`, `page`, `debugger`,
          *   `extension`, `helper`, sync and after `await`), `tweak.onPage`,
          *   `tweak.onOverlay`, and top-level/timer code. **Throws in `tweak.onSite`**

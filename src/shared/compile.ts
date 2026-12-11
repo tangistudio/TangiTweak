@@ -44,7 +44,7 @@ import { builtinModule } from "./builtins";
 import { builtinSpec } from "./builtinSpecs";
 import { proxy } from "valtio/vanilla";
 import { ReplicaHub } from "./storeReplica";
-import { claimStoreName, storePersist } from "./storeOps";
+import { claimStoreName, storePersist, storeSync } from "./storeOps";
 import { analyzeScript, lintLineWarning, rulesMessage, scriptLint, type LintAnalysis, type NetAnalysis } from "./scriptLint";
 import { extractToastUsage } from "./scriptSource";
 import type { StorePersist, WireRequest, WireResponse } from "./wire";
@@ -208,7 +208,7 @@ export interface ResApiOverrides {
      */
     wrapHost?: (host: unknown) => unknown;
     /** `tweak.globalStore`: the script's replicated store. Default: a plain valtio proxy local to this instance. */
-    store?: (name: string, initial: object, persist: StorePersist) => object;
+    store?: (name: string, initial: object, persist: StorePersist, sync: boolean) => object;
     /** `tweak.tabStore`: the script's per-tab store. Default: per-tab copies local to this instance. */
     tabStore?: (name: string, initial: object) => object;
     /** `tweak.pageStore`: the script's per-page store. Default: per-page copies local to this instance. */
@@ -1103,7 +1103,8 @@ function makeStores(overrides?: ResApiOverrides): NamedStores {
             if (isStub(name) || isStub(initial) || isStub(opts)) return makeStubModule();
             claimStoreName(names, "tweak.globalStore", name, initial);
             const persist = storePersist(name, opts, "tweak.globalStore");
-            const out = overrides?.store ? overrides.store(name, initial, persist) : proxy(initial);
+            const sync = storeSync(name, opts, "tweak.globalStore");
+            const out = overrides?.store ? overrides.store(name, initial, persist, sync) : proxy(initial);
             const top = collectors[collectors.length - 1];
             if (top) (top as ScriptHandlers & { hasGlobalStore?: boolean }).hasGlobalStore = true;
             names.set(name, "tweak.globalStore");

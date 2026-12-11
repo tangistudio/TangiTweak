@@ -377,6 +377,59 @@ describe("tweak.globalStore across compiled instances", () => {
     });
 });
 
+describe("tweak.globalStore { sync: false }: kept per browser profile", () => {
+    const scripts = [{ id: "s1", name: "b/index" }];
+
+    async function declared(over: Partial<StoreOwnerDeps> = {}) {
+        const t = setup(over);
+        const A = t.hub("bg");
+        const tabs = A.hub.store("s1", "tabs", { ids: [] as number[] }, true, false);
+        const prefs = A.hub.store("s1", "prefs", { theme: "dark" });
+        tabs.ids.push(4);
+        prefs.theme = "light";
+        await settle();
+        await t.owner.flush();
+        return { t, A };
+    }
+
+    it("is saved in this profile but left out of the export (the synced folder)", async () => {
+        const { t } = await declared();
+        expect(await t.owner.exportPersisted(scripts)).toEqual({ "b/index": { prefs: { theme: "light" } } });
+        expect(await t.owner.isLocal("s1", "tabs")).toBe(true);
+        expect(await t.owner.isLocal("s1", "prefs")).toBe(false);
+        expect(t.storage.get("s1")).toMatchObject({ "$store:tabs": { ids: [4] }, "$store:": ["tabs"] });
+    });
+
+    it("declared again without it, syncs again", async () => {
+        const { t, A } = await declared();
+        A.hub.store("s1", "tabs", { ids: [] as number[] }); // the tweak was edited and recompiled
+        await settle();
+        await t.owner.flush();
+        expect(await t.owner.isLocal("s1", "tabs")).toBe(false);
+        expect(await t.owner.exportPersisted(scripts)).toEqual({ "b/index": { prefs: { theme: "light" }, tabs: { ids: [4] } } });
+        expect("$store:" in t.storage.get("s1")!).toBe(false);
+    });
+
+    it("stays per profile after a browser restart, before the tweak declares it", async () => {
+        const { t } = await declared({ sessionGet: undefined, sessionSet: undefined });
+        const owner2 = new StoreOwner(t.deps);
+        expect(await owner2.isLocal("s1", "tabs")).toBe(true);
+        expect(await owner2.exportPersisted(scripts)).toEqual({ "b/index": { prefs: { theme: "light" } } });
+    });
+
+    it("stays per profile after a service-worker restart (from the session copy)", async () => {
+        const { t } = await declared();
+        const owner2 = new StoreOwner({ ...t.deps, storageAll: async () => ({}) }); // proves the session copy is used
+        expect(await owner2.isLocal("s1", "tabs")).toBe(true);
+        expect(await owner2.exportPersisted(scripts)).toEqual({ "b/index": { prefs: { theme: "light" } } });
+    });
+
+    it("takes only true or false", () => {
+        expect(String(compileScript(`import { tweak } from "tangitweak"; tweak.globalStore("x", {}, { sync: 1 });`).error)).toMatch(/sync must be true or false/);
+        expect(compileScript(`import { tweak } from "tangitweak"; tweak.globalStore("x", {}, { sync: false, persist: ["a"] });`).error).toBeNull();
+    });
+});
+
 describe("tweak.globalStore convergence", () => {
     it("converges with concurrent nested edits on both sides", async () => {
         const t = setup();

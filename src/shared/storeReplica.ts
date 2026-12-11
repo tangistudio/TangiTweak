@@ -34,6 +34,8 @@ interface Replica {
     /** the proxy's target: local (function/accessor) fields live there */
     base: Record<string, any>;
     persist: StorePersist;
+    /** false: `{ sync: false }`, kept out of the synced folder (absent: true) */
+    sync?: boolean;
     /** the owner's confirmed state; rev -1 = not synced yet */
     rev: number;
     data: Json;
@@ -147,7 +149,7 @@ export class ReplicaHub {
     }
 
     /** `tweak.globalStore(name, initial, opts)` for script `s` */
-    store<T extends object>(s: string, name: string, initial: T, persist: StorePersist = true): T {
+    store<T extends object>(s: string, name: string, initial: T, persist: StorePersist = true, sync = true): T {
         if (typeof name !== "string" || !name) throw new TypeError("tweak.globalStore: the first argument must be the store's name (a non-empty string)");
         if (!initial || typeof initial !== "object" || Array.isArray(initial)) throw new TypeError(`tweak.globalStore("${name}"): initial must be an object`);
         const { json, local } = splitInitial(name, initial);
@@ -156,6 +158,7 @@ export class ReplicaHub {
         if (old) {
             // the script recompiled: same proxy, its new fields merged in
             old.persist = persist;
+            old.sync = sync;
             old.fill = json;
             for (const [k, d] of local) Object.defineProperty(old.base, k, d);
             this.declare(old);
@@ -165,6 +168,7 @@ export class ReplicaHub {
         }
         const primed = this.primed.get(s)?.[name];
         const rep = this.create(s, name, undefined, { json, local }, primed, persist);
+        rep.sync = sync;
         this.declare(rep);
         this.resync(rep, false);
         return rep.proxy as T;
@@ -392,7 +396,7 @@ export class ReplicaHub {
     private declare(rep: Replica): void {
         if (rep.page) return; // the template is declared
         rep.declareGen++;
-        this.ep?.push("store.declare", { name: rep.name, initial: rep.fill ?? {}, persist: rep.persist }, rep.s);
+        this.ep?.push("store.declare", { name: rep.name, initial: rep.fill ?? {}, persist: rep.persist, ...(rep.sync === false ? { sync: false } : {}) }, rep.s);
     }
 
     private resync(rep: Replica, resend: boolean): void {

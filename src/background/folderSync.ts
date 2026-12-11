@@ -36,7 +36,7 @@ import { progressReporter, type ProgressReporter } from "./engine/progress";
 import { beginBusy, whileBusy } from "./engine/busy";
 import type { DataFile } from "./engine/dataFiles";
 import { getSettingsText, applySettingsText, settingsTextParses } from "./settingsFile";
-import { applyTweakDataFile, getDataFolder, invalidateTweakTargets, tweakDataFiles, tweakSettingsTexts, tweakTargets, type TweakTarget } from "./tweakDataFiles";
+import { applyTweakDataFile, getDataFolder, invalidateTweakTargets, isLocalStoreFile, tweakDataFiles, tweakSettingsTexts, tweakTargets, type TweakTarget } from "./tweakDataFiles";
 import { perf } from "./perfMonitor";
 import { sandboxLink } from "./sandboxLink";
 import { DATA_FOLDER_KEY, STORES_DIR, TWEAK_SETTINGS_FILE } from "../shared/tweakData";
@@ -1104,8 +1104,9 @@ async function scanDataFolders(roots: readonly string[]): Promise<Map<string, Fi
     return out;
 }
 
-/** apply a data folder file read from disk (null: deleted there) */
+/** apply a data folder file read from disk (null: deleted there); a `{ sync: false }` store's never applies */
 async function applyDiskData(path: string, text: string | null): Promise<boolean> {
+    if (await isLocalStoreFile(path)) return false;
     applyingDiskData = true;
     let error: string | undefined;
     try {
@@ -1258,6 +1259,8 @@ async function exportTweakDataNow(force = false, only?: TweakTarget[]): Promise<
         const dirs = new Set<string>();
         for (const [path, tracked] of [...dataSigs]) {
             if (!inScope(path) || want.has(path)) continue;
+            // a store made `{ sync: false }` keeps its file: profiles still syncing it would take its removal as a reset
+            if (await isLocalStoreFile(path)) continue;
             if (sameSig(await statFile(path), tracked)) await removeFile(path);
             dataSigs.delete(path);
             dataHashes.delete(path);
@@ -1979,8 +1982,8 @@ async function startWork(handle: FileSystemDirectoryHandle, opts: { fresh?: bool
     if (!settingsHooked) {
         settingsHooked = true;
         onScriptsChanged(scheduleReconcile);
-        storeOwner.onChange((scriptId, _name, page) => {
-            if (!page) scheduleDataExport(scriptId);
+        storeOwner.onChange((scriptId, name, page) => {
+            if (!page && !storeOwner.isLocalNow(scriptId, name)) scheduleDataExport(scriptId);
         });
         chrome.storage.local.onChanged.addListener((c) => {
             if (c.resLogLevel || c.resLogCap || c.resTextTypes || c.resBodyCap || c.resDebuggerOverlays || c[DATA_FOLDER_KEY]) scheduleReconcile();

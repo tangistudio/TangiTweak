@@ -627,7 +627,9 @@ atlas/
   store, named by its ID. It updates live as the tweak changes the store;
   editing and saving it updates open tabs and overlays without reloading.
   Deleting it deletes the store, so pages go back to its `initial` value.
-  `tweak.storage` has no file.
+  `tweak.storage` has no file, and neither has a store declared with
+  `{ sync: false }`: it stays in this browser profile
+  ([per browser profile](scripting.md#tweakglobalstore)).
 
 The Explorer lists these files right inside the tweak's folder, with the
 stores under one `.tweak/stores` row that stays closed until you open it. You can open,

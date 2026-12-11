@@ -63,13 +63,16 @@ describe("tweak.globalStore / tweak.fetch in the background shim", () => {
         expect(compileScript(`import { tweak } from "tangitweak"; tweak.globalStore("a", {}); tweak.globalStore("b", {});`).error).toBeNull();
     });
 
-    it("the store override gets name, initial and persist", () => {
+    it("the store override gets name, initial, persist and sync", () => {
         const seen: any[] = [];
-        const c = compileScript(`import { tweak } from "tangitweak"; export const s = tweak.globalStore("ui", { n: 1 }, { persist: false });`, {
-            store: (name, initial, persist) => (seen.push([name, initial, persist]), { from: "owner" }),
+        const c = compileScript(`import { tweak } from "tangitweak"; export const s = tweak.globalStore("ui", { n: 1 }, { persist: false }); tweak.globalStore("tabs", {}, { sync: false });`, {
+            store: (name, initial, persist, sync) => (seen.push([name, initial, persist, sync]), { from: "owner" }),
         });
         expect(c.error).toBeNull();
-        expect(seen).toEqual([["ui", { n: 1 }, false]]);
+        expect(seen).toEqual([
+            ["ui", { n: 1 }, false, true],
+            ["tabs", {}, true, false],
+        ]);
         expect(c.exports.s).toEqual({ from: "owner" });
     });
 

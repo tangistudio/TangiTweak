@@ -267,7 +267,7 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
         },
         setParam: async (key, value) => void (await ep.call("param.set", { key, value })),
         logSink: (level, source, text) => log(level, scriptLogLine(init.name, `overlay ${source}`, text)),
-        store: (name, initial, persist) => hub.store(s, name, initial, persist),
+        store: (name, initial, persist, sync) => hub.store(s, name, initial, persist, sync),
         tabStore: (name, initial) => hub.tabStore(s, name, initial, tabScopeOfPage(init.page)),
         // the overlay's own page's copy
         pageStore: (name, initial) => hub.pageStore(s, name, initial, init.page),
@@ -324,7 +324,7 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
                     ...common,
                     name: lib.name,
                     paramValues: lib.params,
-                    store: (name, initial, persist) => hub.store(libId, name, initial, persist),
+                    store: (name, initial, persist, sync) => hub.store(libId, name, initial, persist, sync),
                     tabStore: (name, initial) => hub.tabStore(libId, name, initial, tabScopeOfPage(init.page)),
                     pageStore: (name, initial) => hub.pageStore(libId, name, initial, init.page),
                     siteStore: undefined,

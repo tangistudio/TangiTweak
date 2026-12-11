@@ -2,8 +2,9 @@
  * Tweak data folders ⇄ storage (shared/tweakData.ts). The files are
  * rendered from storage, never stored: each bundle's entry owns its
  * folder's settings.json (enable switch, layer setting, non-default params) and one
- * stores/<id>.json per persisted global store. A file edited in the Editor
- * or on disk applies only when all of it is valid.
+ * stores/<id>.json per persisted global store, except `{ sync: false }` ones
+ * (kept in this browser). A file edited in the Editor or on disk applies only
+ * when all of it is valid.
  */
 import { listDataFiles, listFolders, listScripts, loadAllParamValues, loadScriptLayers, onScriptsChanged, setEnabled, setParamValue, setScriptLayer, type Script } from "./engine/scriptStore";
 import { storeOwner } from "./engine/stores";
@@ -112,6 +113,15 @@ export async function tweakDataFiles(only?: TweakTarget[]): Promise<TweakDataFil
 export async function tweakSettingsTexts(): Promise<Map<string, string>> {
     const [df, targets, values, layers] = await Promise.all([getDataFolder(), tweakTargets(), loadAllParamValues(), loadScriptLayers()]);
     return new Map(targets.map(({ root, script }) => [root, `${df}\0${script.id}\0${renderTweakSettings(script.enabled, script.paramDefs, values[script.id], layers[script.id])}`]));
+}
+
+/** `path` is the file a `{ sync: false }` store would have: Folder Sync neither applies nor removes it (another browser's, or from before) */
+export async function isLocalStoreFile(path: string): Promise<boolean> {
+    const [df, targets] = await Promise.all([getDataFolder(), tweakTargets()]);
+    const where = dataFileTarget(path, df, targets.map((t) => t.root));
+    if (!where || !("store" in where)) return false;
+    const target = targets.find((t) => t.root === where.root);
+    return !!target && storeOwner.isLocal(target.script.id, where.store);
 }
 
 /**

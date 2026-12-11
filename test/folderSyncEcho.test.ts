@@ -85,6 +85,19 @@ beforeEach(async () => {
 });
 
 const names = async () => (await (await ss()).listScripts()).map((s) => s.meta.name).sort();
+
+/** w/index declares `tabs` with { sync: false } and a synced `prefs`, as its compiled code would */
+async function perProfileStore() {
+    const id = (await (await ss()).listScripts()).find((s) => s.meta.name === "w/index")!.id;
+    const { storeOwner } = await import("../src/background/engine/stores");
+    const { endpointPair } = await import("../src/shared/wire");
+    const { ReplicaHub } = await import("../src/shared/storeReplica");
+    const [a, b] = endpointPair();
+    storeOwner.attach(a, { all: true });
+    const hub = new ReplicaHub({ ctx: "t" });
+    hub.attach(b);
+    return { id, storeOwner, tabs: hub.store(id, "tabs", { ids: [] as number[] }, true, false), prefs: hub.store(id, "prefs", { theme: "dark" }) };
+}
 const scriptOps = () => ops.filter((o) => o.endsWith(".ts"));
 
 describe("folder sync: received changes are not echoed back", () => {
@@ -191,4 +204,38 @@ describe("folder sync: received changes are not echoed back", () => {
         expect(ops).toEqual(["delete w/.tweak/settings.json", "delete w/.tweak", "delete w/index.ts"]);
         await sync.stop();
     });
+});
+
+describe("folder sync: a { sync: false } store stays in its browser", () => {
+    it("its changes don't touch the folder", async () => {
+        const sync = await setup();
+        const { tabs, prefs } = await perProfileStore();
+        tabs.ids.push(4);
+        prefs.theme = "light";
+        await settled(sync);
+        expect(JSON.parse(files.get("w/.tweak/stores/prefs.json")!.text)).toEqual({ theme: "light" });
+        expect(files.has("w/.tweak/stores/tabs.json")).toBe(false);
+        const exported = vi.spyOn((await import("../src/background/perfMonitor")).perf, "exportTweakData");
+        tabs.ids.push(5);
+        await settled(sync);
+        expect(exported).not.toHaveBeenCalled(); // not even a check of the folder
+        await sync.stop();
+    }, 15_000);
+
+    it("its file in the folder (another browser's, or from before) is never applied or deleted", async () => {
+        const sync = await setup();
+        const { id, tabs, prefs, storeOwner } = await perProfileStore();
+        tabs.ids.push(4);
+        await settled(sync);
+        put("w/.tweak/stores/tabs.json", JSON.stringify({ ids: [9] }));
+        await settled(sync);
+        expect(storeOwner.get(id, "tabs")!.data).toEqual({ ids: [4] });
+        prefs.theme = "light"; // writes the data folder: the file isn't this browser's to remove
+        await settled(sync);
+        expect(files.has("w/.tweak/stores/tabs.json")).toBe(true);
+        files.delete("w/.tweak/stores/tabs.json");
+        await settled(sync);
+        expect(storeOwner.get(id, "tabs")!.data).toEqual({ ids: [4] });
+        await sync.stop();
+    }, 15_000);
 });

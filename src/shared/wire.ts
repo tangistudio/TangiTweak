@@ -183,6 +183,8 @@ export interface WireOps {
             persist: StorePersist;
             /** `"page"` for `tweak.pageStore`, `"tab"` for `tweak.tabStore`, absent for a global store. */
             scope?: "page" | "tab";
+            /** `false`: `tweak.globalStore(…, { sync: false })`, kept in this browser profile, out of the synced folder. Absent: true. */
+            sync?: boolean;
         };
     };
     /**

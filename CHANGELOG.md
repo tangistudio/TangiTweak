@@ -9,6 +9,7 @@ its section below.
 
 ### Added
 
+- **`tweak.globalStore(id, initial, { sync: false })` keeps a store in one browser profile.** It isn't saved to the tweak's `.tweak/stores/<id>.json`, so two profiles syncing the same folder each keep their own copy, and a change to it is no longer written to the folder and applied in the other profile. Use it for tab IDs, session tokens and anything else that only means something in one browser.
 - **Toast panes (`tweak.toastPane`) can open unclipped popups, dropdowns and menus.** Pane iframes now render in a full-viewport transparent frame anchored to the toast card with `clip-path` click-through outside visible elements (matching `tweak.onOverlay`), so menus, tooltips, `position: fixed` portals and HTML `popover` elements overflow the toast card cleanly in both live pages and **Preview → Toasts**. Added `ui.onOutsideClick(fn)` (plus cross-boundary light-dismiss for `popover="auto"`) and lifted card clipping for Debugger-friendly shadow panes so popups escape there too.
 - **The log survives browser crashes and extension restarts.** The background now saves its Log and debug lines (the newest 5000) as they happen. The diagnostics report has a new **Saved log** section with the lines from before the extension last restarted or the browser crashed. Clearing the Log clears it too. On Chrome this also keeps the lines that used to vanish when the background went idle.
 

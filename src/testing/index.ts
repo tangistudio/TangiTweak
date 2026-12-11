@@ -1404,7 +1404,7 @@ export async function loadTweak(source: TweakSource, options: LoadTweakOptions =
                 },
             },
             logSink: (level: ScriptLogLevel, src: string, text: string) => logSink(s.name, level, src, text),
-            store: (name: string, initial: object, persist: boolean | string[]) => bgHub.store(s.id, name, initial, persist),
+            store: (name: string, initial: object, persist: boolean | string[], sync: boolean) => bgHub.store(s.id, name, initial, persist, sync),
             tabStore: (name: string, initial: object) => bgHub.tabStore(s.id, name, initial),
             pageStore: (name: string, initial: object) => bgHub.pageStore(s.id, name, initial),
             fetch: bgWireFetch,
@@ -2142,7 +2142,7 @@ export async function loadTweak(source: TweakSource, options: LoadTweakOptions =
                             world: "isolated",
                             lib: mine ? undefined : name,
                             stores: {
-                                store: (n, initial, persist) => isoHub.store(storeOwnerId, n, initial, persist),
+                                store: (n, initial, persist, sync) => isoHub.store(storeOwnerId, n, initial, persist, sync),
                                 tabStore: (n, initial) => isoHub.tabStore(storeOwnerId, n, initial, tabScopeOfPage(pageId)),
                                 pageStore: (n, initial) => isoHub.pageStore(storeOwnerId, n, initial, pageId),
                             },

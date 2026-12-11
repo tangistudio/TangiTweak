@@ -26,7 +26,7 @@ import { isParamDef, isParamGroup, type ParamTree } from "./scriptDef";
 import { libBodyRunning } from "./scriptImports";
 import { paramsProxy, PARAM_AT_TOP, PARAM_NOT_HERE, PARAM_ON_SITE } from "./paramsProxy";
 import { scriptEnv } from "./scriptEnv";
-import { claimStoreName, storePersist } from "./storeOps";
+import { claimStoreName, storePersist, storeSync } from "./storeOps";
 import { toastCaller, TOAST_AT_TOP, type ToastResult, type ToastSpec } from "./toast";
 import { removedReplaceResponse, storeRun, tweakHost, tweakStores, type NamedStores, type StoreRun, type TweakHost } from "./tweakApi";
 
@@ -96,7 +96,7 @@ type Register = (api: PlaceApi) => (route: unknown, fn: unknown, lib?: string) =
 let running: { register: Register; run: StoreRun } | null = null;
 
 export interface PageStores {
-    store(name: string, initial: object, persist: boolean | string[]): object;
+    store(name: string, initial: object, persist: boolean | string[], sync: boolean): object;
     tabStore(name: string, initial: object): object;
     pageStore(name: string, initial: object): object;
 }
@@ -165,7 +165,7 @@ export function makePageShim(o: PageShimOptions): PageShim {
             if (!stores) return noStore;
             claimStoreName(names, `tweak.globalStore`, name, initial);
             names.set(name, `tweak.globalStore`);
-            return stores.store(name, initial, storePersist(name, opts, `tweak.globalStore`));
+            return stores.store(name, initial, storePersist(name, opts, `tweak.globalStore`), storeSync(name, opts, `tweak.globalStore`));
         },
         tabStore: (name, initial) => {
             if (!stores) return noStore;

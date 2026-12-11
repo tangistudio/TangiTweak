@@ -208,6 +208,13 @@ export function storePersist(name: string, opts: unknown, api = "tweak.globalSto
     throw new TypeError(`${api}("${name}"): persist must be true, false or a list of top-level field names`);
 }
 
+/** `tweak.globalStore`'s (`api`'s) `sync` option, checked: false keeps the store in this browser profile, out of the synced folder */
+export function storeSync(name: string, opts: unknown, api = "tweak.globalStore"): boolean {
+    const sync = (opts as { sync?: unknown } | null | undefined)?.sync;
+    if (sync === undefined || typeof sync === "boolean") return sync !== false;
+    throw new TypeError(`${api}("${name}"): sync must be true or false`);
+}
+
 /** a store's name and initial value, checked; `names` (name → the API that took it) holds each name once per tweak */
 export function claimStoreName(names: Map<string, string>, api: string, name: unknown, initial: unknown): asserts name is string {
     if (typeof name !== "string" || !name) throw new TypeError(`${api}: the first argument must be the store's name (a non-empty string)`);

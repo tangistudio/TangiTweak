@@ -652,7 +652,7 @@ read or write goes in `tweak.siteStore`; everything else goes in the other three
 
 | Store | Scope (one copy per) | Page reload / navigation | Tab closed | Browser restart | Saved in `.tweak/stores/<id>.json` | Site JS can read/forge? |
 |---|---|---|---|---|---|---|
-| `tweak.globalStore` | Entire browser (all tabs) | **Kept** | **Kept** | **Kept** (`persist: false` resets) | **Yes** (when persisted) | No |
+| `tweak.globalStore` | Entire browser (all tabs) | **Kept** | **Kept** | **Kept** (`persist: false` resets) | **Yes** (when persisted, not with `sync: false`) | No |
 | `tweak.tabStore` | Browser tab (`tabId`) | **Kept** | Dropped | Dropped | No | No |
 | `tweak.pageStore` | Top-frame document load | **Resets** (SPA route changes kept) | Dropped | Dropped | No | No |
 | `tweak.siteStore` | Page's JS world | **Resets** (SPA route changes kept) | Dropped | Dropped | No | **Yes** (untrusted page data) |
@@ -690,6 +690,18 @@ tweak.onRequest({ url: "*://api.example.com/*", strategy: "helper" }, (ctx) => {
   (default) or `{ persist: ["mocking"] }` — browser restarts (editable in the tweak's
   [`.tweak/stores/<id>.json`](editor.md#a-tweaks-data-folder)). With `{ persist: false }`, kept in memory/session until
   the browser quits.
+- **Per browser profile.** `{ sync: false }` keeps the store out of
+  `.tweak/stores/<id>.json`, so two browser profiles syncing the same
+  folder each keep their own copy. Use it for values that only mean
+  something in one browser, such as tab IDs or session tokens:
+
+  ```ts
+  const signedIn = tweak.globalStore("signed-in-tabs", { ids: [] as number[] }, { sync: false });
+  ```
+
+  It's still saved in the profile, and `persist` works as usual. A
+  `stores/<id>.json` saved before you added it stays in the folder unused;
+  delete it yourself.
 - **Handlers.** Every network handler (`rules`, `page`, `debugger`,
   `extension`, `helper` — both before and after `await`), `tweak.onPage`,
   `tweak.onOverlay`, and top-level/timer code. Throws in `tweak.onSite`.

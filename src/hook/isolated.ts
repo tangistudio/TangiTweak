@@ -341,7 +341,7 @@ import { instrumentIsolatedWorld, PageMetricsTracker } from "../shared/pageMetri
                 params: init.params || {},
                 world: "isolated",
                 debuggerSafeOverlays: shadowMode,
-                stores: { store: (n, initial, persist) => stores().store(s, n, initial, persist), tabStore: (n, initial) => stores().tabStore(s, n, initial, tabScopeOfPage(page)), pageStore: (n, initial) => stores().pageStore(s, n, initial, page) },
+                stores: { store: (n, initial, persist, sync) => stores().store(s, n, initial, persist, sync), tabStore: (n, initial) => stores().tabStore(s, n, initial, tabScopeOfPage(page)), pageStore: (n, initial) => stores().pageStore(s, n, initial, page) },
                 siteStore: (n, initial) => siteStores().store(s, n, initial),
                 exposer,
                 call: handle(gen),
