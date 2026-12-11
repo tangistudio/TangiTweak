@@ -50,6 +50,16 @@ describe("perfMonitor", () => {
         }
     });
 
+    it("names writes to a turned-off script's stores once per store, and slow session writes with their stores", () => {
+        perf.storeWriteWhileOff("TangiRay", "frame-events#0", "1.1.a");
+        perf.storeWriteWhileOff("TangiRay", "frame-events#0", "2.1.b");
+        perf.sessionWrite("TangiRay", { stores: ["frame-events#0\u00001.1.a", "frame-events#0\u00002.1.b", "state#1"], bytes: 2_200_000, syncMs: 180, ms: 450 });
+        expect(getDebugBuffer().filter((e) => e.src === "perf").map((e) => e.msg)).toEqual([
+            '"TangiRay" is off, but its store "frame-events#0" still gets writes (page 1.1.a)',
+            'slow storeOwner:sessionWrite — 450 ms ("TangiRay" 2148 KB, 180 ms blocking: frame-events#0 ×2, state#1)',
+        ]);
+    });
+
     it("flushes a compact 60s summary opportunistically when busy, and stays silent when quiet", () => {
         perf.listScripts(5, 10);
         vi.advanceTimersByTime(SUMMARY_WINDOW_MS + 10);

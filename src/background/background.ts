@@ -91,9 +91,11 @@ chrome.runtime.onMessage.addListener((msg: any, _s, sendResponse) => {
 });
 
 // ---- synced folder ----
-storeOwner.onChange((scriptId, name, _page, bytes) => {
+storeOwner.onChange((scriptId, name, page, bytes) => {
     const s = cachedScripts.find((x) => x.id === scriptId);
     perf.storeWrite(s?.meta.name || scriptId, name, bytes);
+    // bytes: a context's write (or an Editor edit), not a closed page's copies being dropped
+    if (s && !s.enabled && bytes !== undefined) perf.storeWriteWhileOff(s.meta.name || scriptId, name, page);
 });
 void folderSync.initFromStorage();
 chrome.runtime.onMessage.addListener((msg: any, _s, sendResponse) => {

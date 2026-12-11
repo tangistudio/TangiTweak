@@ -707,6 +707,33 @@ describe("per-store session snapshots & fast-path size guard", () => {
         expect(init3.legacy[k1]?.data).toEqual({ count: 77 });
     });
 
+    it("warns once while session snapshots fail, and reports the stores each save wrote", async () => {
+        let fail = true;
+        const warned: string[] = [];
+        const wrote: string[][] = [];
+        const t = setup({
+            sessionSet: async () => {
+                if (fail) throw new Error("Session storage quota bytes exceeded");
+            },
+            log: (_s, msg, level) => void (level === "warn" && warned.push(msg)),
+            onSessionWrite: (_s, w) => void wrote.push(w.stores),
+        });
+        const s = t.hub("bg").hub.store("s1", "state", { n: 0 });
+        for (let i = 1; i <= 3; i++) {
+            s.n = i;
+            await settle();
+            await new Promise((r) => setTimeout(r, 5));
+        }
+        expect(warned).toEqual(["couldn't save store state for a background restart: Session storage quota bytes exceeded"]);
+        expect(wrote).toEqual([]);
+
+        fail = false;
+        s.n = 4;
+        await settle();
+        await new Promise((r) => setTimeout(r, 5));
+        expect(wrote).toEqual([["state"]]);
+    });
+
     it("enforces STORE_MAX_BYTES and rolls back on overflow while using the fast path under cap", async () => {
         const t = setup();
         const bg = t.hub("bg");

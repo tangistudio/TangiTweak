@@ -45,6 +45,8 @@ export interface StoreOwnerDeps {
     sessionSetMany?(items: Record<string, unknown>): Promise<void>;
     sessionRemove?(keys: string | string[]): Promise<void>;
     log?(scriptId: string, msg: string, level: "info" | "warn" | "error"): void;
+    /** a script's changed stores went to chrome.storage.session: `syncMs` blocked the thread, `ms` until saved */
+    onSessionWrite?(scriptId: string, w: { stores: string[]; bytes: number; syncMs: number; ms: number }): void;
     /** a page still shows (src/background/engine/pages.ts); absent: every page does */
     pageAlive?(page: string): boolean;
     /** awaited before the first op (the pages restored) */
@@ -103,6 +105,8 @@ interface ScriptState {
     removedSession: Set<string>;
     /** true when the script's session key list changed (add/drop/delete) */
     sessionManifestDirty: boolean;
+    /** the last session write failed (warned once until one succeeds) */
+    sessionFailed?: boolean;
     chain: Promise<unknown>;
     loaded: Promise<void> | null;
 }
@@ -678,10 +682,16 @@ export class StoreOwner {
         st.dirtySession.clear();
         st.removedSession.clear();
         st.sessionManifestDirty = false;
+        const t0 = Date.now();
         const items: Record<string, unknown> = {};
+        const written: string[] = [];
+        let bytes = 0;
         for (const key of dirty) {
             const e = st.stores.get(key);
-            if (e) items[sessionEntryKey(s, key)] = { rev: e.rev, persist: e.persist, data: e.data };
+            if (!e) continue;
+            items[sessionEntryKey(s, key)] = { rev: e.rev, persist: e.persist, data: e.data };
+            written.push(key);
+            bytes += e.bytes ?? 0;
         }
         if (manifestDirty) {
             items[SESSION_PREFIX + s] = { v: 2, keys: [...st.stores.keys()] };
@@ -689,12 +699,23 @@ export class StoreOwner {
         try {
             const writeKeys = Object.keys(items);
             if (writeKeys.length) {
-                if (this.deps.sessionSetMany) await this.deps.sessionSetMany(items);
-                else if (this.deps.sessionSet) await Promise.all(writeKeys.map((k) => this.deps.sessionSet!(k, items[k])));
+                // the call serializes `items` before it returns: that part blocks the thread
+                const saved = this.deps.sessionSetMany
+                    ? this.deps.sessionSetMany(items)
+                    : Promise.all(writeKeys.map((k) => this.deps.sessionSet!(k, items[k])));
+                const syncMs = Date.now() - t0;
+                await saved;
+                if (written.length) this.deps.onSessionWrite?.(s, { stores: written, bytes, syncMs, ms: Date.now() - t0 });
             }
             if (removed.length && this.deps.sessionRemove) {
                 await this.deps.sessionRemove(removed.map((k) => sessionEntryKey(s, k)));
             }
-        } catch {}
+            st.sessionFailed = false;
+        } catch (err: any) {
+            if (!st.sessionFailed) {
+                st.sessionFailed = true;
+                this.deps.log?.(s, `couldn't save store state for a background restart: ${err?.message || err}`, "warn");
+            }
+        }
     }
 }

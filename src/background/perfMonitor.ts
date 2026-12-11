@@ -57,6 +57,10 @@ interface WindowStats {
     everySlow: number;
     lagMax: number;
     lagTotal: number;
+    sessionWrites: number;
+    sessionBytes: number;
+    sessionMs: number;
+    offWriteWarned: Set<string>;
 }
 
 function emptyWindow(now: number): WindowStats {
@@ -81,6 +85,10 @@ function emptyWindow(now: number): WindowStats {
         everySlow: 0,
         lagMax: 0,
         lagTotal: 0,
+        sessionWrites: 0,
+        sessionBytes: 0,
+        sessionMs: 0,
+        offWriteWarned: new Set(),
     };
 }
 
@@ -104,7 +112,8 @@ function maybeFlush(now = Date.now(), force = false): string | null {
         win.listScripts >= 10 ||
         win.storeWrites >= 20 ||
         win.webRequests >= 200 ||
-        win.lagTotal >= 1000;
+        win.lagTotal >= 1000 ||
+        win.sessionMs >= 200;
     let line: string | null = null;
     if (busy) {
         const parts: string[] = [];
@@ -116,6 +125,7 @@ function maybeFlush(now = Date.now(), force = false): string | null {
             const top = topEntry(win.storeCounts);
             parts.push(`storeWrites ${win.storeWrites}${top ? ` [top: ${top[0]} ${top[1]}x]` : ""}`);
         }
+        if (win.sessionWrites) parts.push(`sessionWrites ${win.sessionWrites} (${kb(win.sessionBytes)} KB, ${Math.round(win.sessionMs)} ms)`);
         if (win.everySlow) parts.push(`slowEvery ${win.everySlow}`);
         if (win.webRequests) parts.push(`webReq ${win.webRequests}`);
         if (win.lagTotal) parts.push(`loopLag max ${Math.round(win.lagMax)} ms (total ${Math.round(win.lagTotal)} ms)`);
@@ -124,6 +134,18 @@ function maybeFlush(now = Date.now(), force = false): string | null {
     }
     win = emptyWindow(now);
     return line;
+}
+
+const kb = (bytes: number): number => Math.round(bytes / 1024);
+
+/** `["frame-events#0\0page1", "frame-events#0\0page2", "state#1"]` → `frame-events#0 ×2, state#1` */
+function storeList(keys: string[]): string {
+    const counts = new Map<string, number>();
+    for (const k of keys) {
+        const name = k.split("\u0000")[0];
+        counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    return [...counts].map(([name, n]) => (n > 1 ? `${name} ×${n}` : name)).join(", ");
 }
 
 /** busy work in flight, e.g. `["userScripts:sync (register) 12s"]` */
@@ -233,6 +255,27 @@ export const perf = {
         }
         maybeFlush();
     },
+    /** a turned-off script's store got a write: usually its code from before is still running in a page (once per store per 60s) */
+    storeWriteWhileOff(scriptName: string, storeName: string, page?: string): void {
+        const key = `${scriptName}/${storeName}`;
+        if (win.offWriteWarned.has(key)) return;
+        win.offWriteWarned.add(key);
+        dlogLevel("perf", "warn", `"${scriptName}" is off, but its store "${storeName}" still gets writes${page ? ` (page ${page})` : ""}`);
+    },
+    /** the store owner saved a script's changed stores to chrome.storage.session (survives a service-worker restart) */
+    sessionWrite(scriptName: string, w: { stores: string[]; bytes: number; syncMs: number; ms: number }): void {
+        win.sessionWrites++;
+        win.sessionBytes += w.bytes;
+        win.sessionMs += w.ms;
+        if (w.ms >= SLOW_OP_MS) {
+            recordSlow(
+                "storeOwner:sessionWrite",
+                w.ms,
+                `"${scriptName}" ${kb(w.bytes)} KB, ${Math.round(w.syncMs)} ms blocking: ${storeList(w.stores)}`
+            );
+        }
+        maybeFlush();
+    },
     scriptLog(scriptId: string, label: string): void {
         const now = Date.now();
         let b = win.logBurst.get(scriptId);
@@ -277,6 +320,9 @@ export const perf = {
             storeWrites: win.storeWrites,
             ...(top ? { topStoreWriter: { store: top[0], writes: top[1] } } : {}),
             slowEveryRuns: win.everySlow,
+            sessionWrites: win.sessionWrites,
+            sessionWriteKB: kb(win.sessionBytes),
+            sessionWriteMs: Math.round(win.sessionMs),
             loopLagMaxMs: Math.round(win.lagMax),
             loopLagTotalMs: Math.round(win.lagTotal),
             busyNow: busyParts(Date.now()),

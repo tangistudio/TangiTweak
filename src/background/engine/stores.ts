@@ -16,6 +16,7 @@ import { bundleOf, dataReader } from "../../shared/tweakBundle";
 import { connectAllows, connectOf } from "../../shared/packageMetadata";
 import { pages, pagesReady } from "./pages";
 import { showToast } from "./toastCenter";
+import { perf } from "../perfMonitor";
 
 const ownerLog = (s: string, msg: string, level: "info" | "warn" | "error") => log(-1, msg, level, s);
 
@@ -34,6 +35,7 @@ export const storeOwner = new StoreOwner({
           }
         : {}),
     log: ownerLog,
+    onSessionWrite: (s, w) => void nameOf(s).then((name) => perf.sessionWrite(name, w)),
     pageAlive: (p) => pages.isAlive(p),
     ready: () => pagesReady,
 });
