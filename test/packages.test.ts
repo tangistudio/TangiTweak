@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 
 const store: Record<string, any> = {};
+const changed = new Set<(c: Record<string, unknown>, area: string) => void>();
 (globalThis as any).chrome = {
     storage: {
         local: {
@@ -15,7 +16,7 @@ const store: Record<string, any> = {};
                 return cb ? cb() : Promise.resolve();
             },
         },
-        onChanged: { addListener: () => {} },
+        onChanged: { addListener: (fn: any) => changed.add(fn) },
     },
     runtime: { lastError: undefined, sendMessage: () => {} },
 };
@@ -34,7 +35,9 @@ const files = (e: string, lib = LIB, m: Record<string, any> = {}) => ({ "package
 const fetched = async (f: Record<string, string>, source = SRC) => ({ source, entries: ["index.ts"], files: f, revision: await filesHash(f) });
 
 beforeEach(() => {
+    const gone = Object.fromEntries(Object.keys(store).map((k) => [k, {}]));
     for (const k of Object.keys(store)) delete store[k];
+    changed.forEach((fn) => fn(gone, "local"));
 });
 
 describe("installed packages", () => {

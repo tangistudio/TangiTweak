@@ -38,12 +38,46 @@ const META_VERSION_KEY = STORAGE_KEYS.META_VERSION;
 const storageGet = localGet;
 
 function storageSet(items: Record<string, any>): Promise<void> {
+    const touchesList = LIST_KEYS.some((k) => k in items);
+    if (touchesList) dropListCache();
     return new Promise((resolve) => {
         chrome.storage.local.set(items, () => {
             void chrome.runtime.lastError;
+            if (touchesList) dropListCache();
             resolve();
         });
     });
+}
+
+// resScripts is ~1.5 MB: reading it on every listScripts() (popup polls, folder sync,
+// diagnostics) stalled the worker for seconds under load. Cache the sorted list; every
+// write here (and any outside change) drops it, so a read that overlaps a write isn't kept.
+const LIST_KEYS = [STORE_KEY, ORDER_KEY, FOLDERS_KEY];
+let listCache: Promise<{ list: Script[]; byId: Record<string, Script> }> | null = null;
+function dropListCache(): void {
+    listCache = null;
+}
+try {
+    chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === "local" && LIST_KEYS.some((k) => k in changes)) dropListCache();
+    });
+} catch {}
+
+function readList(): Promise<{ list: Script[]; byId: Record<string, Script> }> {
+    if (listCache) return listCache;
+    const t0 = Date.now();
+    const p = storageGet(LIST_KEYS).then((obj) => {
+        const byId: Record<string, Script> = obj[STORE_KEY] || {};
+        const order: string[] = obj[ORDER_KEY] || Object.keys(byId);
+        const list = stackingOrder(
+            order.filter((id) => byId[id]).map((id) => byId[id]),
+            (s) => s.meta.name,
+            obj[FOLDERS_KEY] || []
+        );
+        perf.listScripts(Date.now() - t0, list.length);
+        return { list, byId };
+    });
+    return (listCache = p);
 }
 
 const listeners = new Set<() => void>();
@@ -92,23 +126,13 @@ export async function holdingChanges<T>(work: () => Promise<T>): Promise<T> {
 }
 
 /** every script in stacking order (= explorer order: depth-first, subfolders before a folder's scripts) */
+/** shared, cached objects: treat as read-only */
 export async function listScripts(): Promise<Script[]> {
-    const t0 = Date.now();
-    const obj = await storageGet([STORE_KEY, ORDER_KEY, FOLDERS_KEY]);
-    const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
-    const order: string[] = obj[ORDER_KEY] || Object.keys(byId);
-    const list = stackingOrder(
-        order.filter((id) => byId[id]).map((id) => byId[id]),
-        (s) => s.meta.name,
-        obj[FOLDERS_KEY] || []
-    );
-    perf.listScripts(Date.now() - t0, list.length);
-    return list;
+    return [...(await readList()).list];
 }
 
 export async function getScript(id: string): Promise<Script | undefined> {
-    const obj = await storageGet(STORE_KEY);
-    return (obj[STORE_KEY] || {})[id];
+    return (await readList()).byId[id];
 }
 
 // ponytail: single FIFO write queue for resScripts/resScriptOrder/resDataFiles/resFolders;
