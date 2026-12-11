@@ -665,6 +665,9 @@ export function createPipeline(
     async function getSnapshot(): Promise<BundleSnapshot> {
         if (snapshot && !snapshotStale && snapshot.pkgsSig === packagesSig()) return snapshot;
         if (reloadInFlight) {
+            // a reload takes seconds: pages keep getting the last whole snapshot meanwhile, and its hot update when it lands
+            const last = snapshot;
+            if (last) return last;
             await reloadInFlight.catch(() => {});
             if (snapshot && !snapshotStale && snapshot.pkgsSig === packagesSig()) return snapshot;
         }

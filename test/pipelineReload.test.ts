@@ -10,6 +10,7 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
     let analyzeGate: Promise<void> | null;
     let tabsState: { id: number; url: string; active?: boolean; frames: { frameId: number; url: string }[] }[];
     let onActivated: ((info: { tabId: number }) => void) | null;
+    let msgListeners: ((msg: any, sender: any, reply: (r: any) => void) => any)[];
     let sentMessages: { tabId: number; msg: any; frameId?: number }[];
     let bridgeLinksState: { tabId: number; frameId: number; url?: string }[];
     let pushedTo: { tabId: number; frameId: number }[];
@@ -45,6 +46,7 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         analyzeGate = null;
         tabsState = [];
         onActivated = null;
+        msgListeners = [];
         sentMessages = [];
         bridgeLinksState = [];
         pushedTo = [];
@@ -57,7 +59,7 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
                 id: "ext",
                 lastError: undefined,
                 getURL: (p: string) => "chrome-extension://ext/" + p,
-                onMessage: { addListener: () => {}, removeListener: () => {} },
+                onMessage: { addListener: (fn: any) => msgListeners.push(fn), removeListener: () => {} },
                 sendMessage: () => {},
             },
             storage: {
@@ -371,5 +373,26 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         pushedTo = [];
         onActivated!({ tabId: 2 });
         expect(pushedTo).toEqual([]);
+    });
+    it("serves pages the last snapshot while a reload is still analyzing", async () => {
+        const route: RouteMeta[] = [{ kind: "onDocument", index: 0, url: ["*://jira.mongodb.org/*"], exclude: [] }];
+        setScripts([makeScript("jira", "jira/index", "v1", route)]);
+        const p = await bootPipeline();
+
+        let release!: () => void;
+        analyzeGate = new Promise<void>((r) => (release = r));
+        setScripts([makeScript("jira", "jira/index", "v2", route)]);
+        const reloading = p.reload();
+
+        const reply = new Promise<any>((r) => {
+            for (const l of msgListeners) l({ type: "getHookBundle", url: "https://jira.mongodb.org/a" }, { frameId: 0 }, r);
+        });
+        const got = await Promise.race([reply, new Promise((r) => setTimeout(() => r("blocked"), 200))]);
+        expect(got).not.toBe("blocked");
+        expect(got.error).toBeUndefined();
+
+        analyzeGate = null;
+        release();
+        await reloading;
     });
 });
