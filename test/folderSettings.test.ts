@@ -269,6 +269,42 @@ describe("a tweak's data folder in the synced folder", () => {
         spy.mockRestore();
         await sync.stop();
     }, 20000);
+    it("turning a tweak off re-reads only its settings.json on disk, not its unchanged store files", async () => {
+        // watched, not polled: the export is the only thing reading the data folder
+        (globalThis as any).FileSystemObserver = class {
+            async observe() {}
+            disconnect() {}
+        };
+        try {
+            const sync = await import("../src/background/folderSync");
+            const ss = await import("../src/background/engine/scriptStore");
+            const { storeOwner } = await import("../src/background/engine/stores");
+            const { perf } = await import("../src/background/perfMonitor");
+            await seedBundle("kit");
+            const id = ss.newId();
+            await ss.saveScript({ id, name: "kit/index", code: "// ok" });
+            storeOwner.forget(id);
+            await sync.startFromStoredHandle({ fresh: true });
+            await storeOwner.replace(id, "flags", { beta: true });
+            await storeOwner.replace(id, "cart", { n: 2 });
+            await sync.flush();
+            expect(json("kit/.tweak/stores/cart.json")).toEqual({ n: 2 });
+
+            const read = new Set<string>();
+            fsOpts.onGetFile = (p) => void (p.includes("/.tweak/") && read.add(p));
+            const exported = new Promise<void>((r) => vi.spyOn(perf, "exportTweakData").mockImplementationOnce(() => r()));
+            await ss.setEnabled(id, false);
+            await exported;
+            fsOpts.onGetFile = undefined;
+            expect(json("kit/.tweak/settings.json")).toEqual({ enabled: false });
+            expect([...read]).toEqual(["kit/.tweak/settings.json"]);
+            await sync.stop();
+        } finally {
+            fsOpts.onGetFile = undefined;
+            vi.restoreAllMocks();
+            delete (globalThis as any).FileSystemObserver;
+        }
+    }, 20000);
     it("turning a tweak back on after the folder turned it off writes it, so the folder doesn't keep it off", async () => {
         const sync = await import("../src/background/folderSync");
         const ss = await import("../src/background/engine/scriptStore");

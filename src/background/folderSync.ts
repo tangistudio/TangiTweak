@@ -1219,15 +1219,16 @@ async function exportTweakDataNow(force = false, only?: TweakTarget[]): Promise<
         const scopeRoots = only ? only.map((t) => `${t.root}${dataFolder}/`) : null;
         const inScope = (p: string) => !scopeRoots || scopeRoots.some((r) => p.startsWith(r));
         await runPool([...want], SUPPORT_CONCURRENCY, async ([path, text]) => {
+            const hash = contentHash(text);
+            // what we last wrote or verified there, or left alone: no disk access (a toggle's export touches its one changed
+            // file, not all its tweak's); an edit or a deletion made on disk since is the poll's to apply
+            if (!force && (dataHashes.get(path) === hash || dataBroken.has(path))) return;
             // signature and content from one snapshot: another browser's newer write can't pass for the tracked file and be overwritten
             const file = await fileHandleAt(path)
                 .then((h: any) => h.getFile())
                 .catch(() => null);
             const sig: FileSig | null = file && { lastModified: file.lastModified, size: file.size };
-            const tracked = dataSigs.get(path);
-            if (!force && ((sig && !sameSig(sig, tracked)) || dataBroken.has(path))) return;
-            const hash = contentHash(text);
-            if (!force && sig && sameSig(sig, tracked) && dataHashes.get(path) === hash) return;
+            if (!force && sig && !sameSig(sig, dataSigs.get(path))) return;
             let disk: string | null = null;
             if (file) {
                 try {
