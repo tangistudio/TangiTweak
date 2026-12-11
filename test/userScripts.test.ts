@@ -189,6 +189,23 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         expect(m.us.execute).not.toHaveBeenCalled();
     });
 
+    it("isolated and onSite registrations change in one Chrome call per kind (each call re-sends every registered script to every renderer)", async () => {
+        const m = mockChrome();
+        m.registered.set("wt-main-old", { id: "wt-main-old" });
+        await syncUserScripts([{ id: "s1", routes: [route("https://a.example/*")] }], [{ id: "s1", units: ["u1"], routes: anyHost }]);
+        expect(m.calls).toEqual(["unregister wt-main-old", "register tt-iso-s1,tt-main-s1"]);
+        m.calls.length = 0;
+        await syncUserScripts(
+            [{ id: "s1", routes: [route("https://b.example/*")] }, { id: "s2", routes: [route("https://a.example/*")] }],
+            [{ id: "s1", units: ["u2"], routes: anyHost }, { id: "s2", units: ["v1"], routes: anyHost }]
+        );
+        expect(m.calls).toEqual(["update tt-iso-s1,tt-main-s1", "register tt-iso-s2,tt-main-s2"]);
+        m.calls.length = 0;
+        resetUserScripts(); // a restarted worker: removals go at once
+        await syncUserScripts([], []);
+        expect(m.calls).toEqual(["unregister tt-iso-s1,tt-main-s1,tt-iso-s2,tt-main-s2", "reset s1", "reset s2"]);
+    });
+
     it("registrations inject only on their routes' hosts (any-host routes: every page); an older version's every-page registration is narrowed once", async () => {
         const m = mockChrome();
         const iso = [
@@ -206,7 +223,7 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         resetUserScripts(); // a restarted worker reads Chrome's list
         m.calls.length = 0;
         await syncUserScripts(iso, site);
-        expect(m.calls).toEqual(["update tt-iso-s1", "update tt-main-s3"]);
+        expect(m.calls).toEqual(["update tt-iso-s1,tt-main-s3"]);
         expect(m.registered.get("tt-iso-s1").matches).toEqual(["*://*.a.example/*", "*://b.example/*"]);
         // Chrome keeps matches in a sorted set: listed in another order, the registration still counts as current
         m.registered.get("tt-iso-s1").matches.reverse();
