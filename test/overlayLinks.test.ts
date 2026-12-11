@@ -4,10 +4,14 @@ const fetched: any[] = [];
 const bypasses: any[] = [];
 const rules: any[] = [];
 const attached: any[] = [];
+let initGate: Promise<void> | null = null;
 vi.mock("../src/background/engine/stores", () => ({
     fetchFor: async (s: string, request: any, bypass: boolean) => (fetched.push({ s, request, bypass }), { status: 200, statusText: "", headers: [], body: "ok", url: request.url }),
     storeOwner: {
-        init: async (ids: string[]) => Object.fromEntries(ids.map((s) => [s, { n: { value: 1, persist: false } }])),
+        init: async (ids: string[]) => {
+            await initGate;
+            return Object.fromEntries(ids.map((s) => [s, { n: { value: 1, persist: false } }]));
+        },
         attach: (ep: any, o: any) => {
             attached.push(o);
             ep.handle("store.sub", (a: any, s: any) => ({ sub: a, s }));
@@ -129,7 +133,8 @@ describe("overlay links (L2 per-script grants)", () => {
 });
 
 describe("the L6 ⇄ L2 relay (MV3 isolated world ⇄ overlay)", () => {
-    const isoRun = (name: string): IsoRun => ({ name, src: "src", codeHash: "c", siteV: "", params: {}, libs: [], overlay: true });
+    let isoHash = "c";
+    const isoRun = (name: string): IsoRun => ({ name, src: "src", codeHash: isoHash, siteV: "", params: {}, libs: [], overlay: true });
     let isoRunsFor: Record<string, string[]> = {};
     let off = false;
     const logs: any[] = [];
@@ -158,6 +163,8 @@ describe("the L6 ⇄ L2 relay (MV3 isolated world ⇄ overlay)", () => {
         resetOverlayLinks();
         runs = { [PAGE]: ["s1"] };
         isoRunsFor = { [PAGE]: ["s1", "s2"] };
+        isoHash = "c";
+        initGate = null;
         off = false;
         logs.length = 0;
         storage.clear();
@@ -412,5 +419,21 @@ describe("the L6 ⇄ L2 relay (MV3 isolated world ⇄ overlay)", () => {
         await tick();
         expect(u1).toHaveLength(1);
         expect(u2).toHaveLength(1);
+    });
+
+    it("a first load still waiting on its stores when its script is saved or turned off gets the latest, not the code from before", async () => {
+        let release!: () => void;
+        initGate = new Promise<void>((r) => (release = r));
+        const turnedOff = iso().call("iso.load", { url: PAGE }, "s1");
+        const saved = iso().call("iso.load", { url: PAGE }, "s2");
+        await tick();
+        // neither link is bound yet, so this push can't reach them
+        isoRunsFor = { [PAGE]: ["s2"] };
+        isoHash = "c2";
+        pushIsoUpdate(new Set(["s1", "s2"]));
+        initGate = null;
+        release();
+        await expect(turnedOff).rejects.toThrow(/no isolated onPage code/);
+        expect(await saved).toMatchObject({ s: "s2", codeHash: "c2" });
     });
 });

@@ -536,25 +536,31 @@ export function serveIsoLink(link: IsoLink): void {
         // Chrome may one day say which world the port came from
         const world = (link.port.sender as any)?.userScriptWorldId;
         if (typeof world === "string" && world && world !== s) throw new Error("iso.load: refused");
-        const run = (await deps.isoRuns?.(url, frameId === 0))?.get(s);
-        if (!run) throw new Error("iso.load: this script has no isolated onPage code here");
-        const page = link.page ?? (await pageOfFrame(tabId, frameId, link.port));
-        const libs = new Set(shippedLibIds(run.libs));
-        const initAll = await storeOwner.init([s, ...libs], { page });
-        if (ep.closed) throw new Error("iso.load: closed");
-        link.page = page;
-        link.libs = libs;
-        link.shadowOverlay = !!run.shadowOverlay;
-        if (link.s === null) {
-            link.s = s;
-            const key = isoKey(tabId, frameId, s);
-            const old = isoLinks.get(key);
-            isoLinks.set(key, link);
-            if (old && old !== link) old.ep.close("replaced by a new link");
-            linksChanged();
+        for (;;) {
+            // a save or turn-off pushed while this waits (stores take seconds behind a busy script's writes) misses
+            // a link not bound yet: read again rather than hand over code that's already outdated or turned off
+            const pushes = isoPushesFor(s);
+            const run = (await deps.isoRuns?.(url, frameId === 0))?.get(s);
+            if (!run) throw new Error("iso.load: this script has no isolated onPage code here");
+            const page = link.page ?? (await pageOfFrame(tabId, frameId, link.port));
+            const libs = new Set(shippedLibIds(run.libs));
+            const initAll = await storeOwner.init([s, ...libs], { page });
+            if (ep.closed) throw new Error("iso.load: closed");
+            if (isoPushesFor(s) !== pushes) continue;
+            link.page = page;
+            link.libs = libs;
+            link.shadowOverlay = !!run.shadowOverlay;
+            if (link.s === null) {
+                link.s = s;
+                const key = isoKey(tabId, frameId, s);
+                const old = isoLinks.get(key);
+                isoLinks.set(key, link);
+                if (old && old !== link) old.ep.close("replaced by a new link");
+                linksChanged();
+            }
+            const libStores = libs.size ? Object.fromEntries([...libs].map((id) => [id, initAll[id] ?? {}])) : undefined;
+            return { s, ...run, stores: initAll[s] ?? {}, ...(libStores ? { libStores } : {}), page };
         }
-        const libStores = libs.size ? Object.fromEntries([...libs].map((id) => [id, initAll[id] ?? {}])) : undefined;
-        return { s, ...run, stores: initAll[s] ?? {}, ...(libStores ? { libStores } : {}), page };
     });
     const isoStoreAllowed = (id: string | undefined): id is string => id !== undefined && link.s !== null && (id === link.s || !!link.libs?.has(id));
     serveStoreOps(ep, (id) => (isoStoreAllowed(id) && link.page !== undefined ? { s: id, page: link.page, link: () => (link.store && !link.store.closed ? link.store : (link.store = ownerLink(ep, (x) => x))) } : undefined));
@@ -753,8 +759,15 @@ export function pushPreviewUpdate(scripts: { s: string; codeHash: string }[]): v
     for (const p of previews) p.ep.push("bundle.update", { scripts });
 }
 
+/** iso.update pushes so far, to every script and per script: an iso.load that waited across one reads again */
+let isoPushesAll = 0;
+const isoPushes = new Map<string, number>();
+const isoPushesFor = (s: string) => isoPushesAll + (isoPushes.get(s) ?? 0);
+
 /** scripts changed: reload open isolated worlds (scoped to `changedIds` when supplied) */
 export function pushIsoUpdate(changedIds?: ReadonlySet<string>): void {
+    if (!changedIds) isoPushesAll++;
+    else for (const s of changedIds) isoPushes.set(s, (isoPushes.get(s) ?? 0) + 1);
     for (const l of isoLinks.values()) {
         if (!changedIds || (l.s && changedIds.has(l.s))) l.ep.push("iso.update", {}, l.s!);
     }
