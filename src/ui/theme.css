@@ -82,8 +82,8 @@
 .tt-tip {
     position: fixed;
     z-index: 2147483000;
-    max-width: min(480px, calc(100vw - 12px));
-    max-height: calc(100vh - 12px);
+    max-width: min(380px, calc(100vw - 12px));
+    max-height: min(200px, 42vh);
     overflow: auto;
     padding: 4px 8px;
     background: var(--bg-panel);

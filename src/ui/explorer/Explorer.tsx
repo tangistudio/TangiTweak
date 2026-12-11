@@ -492,8 +492,10 @@ export function ExplorerTree() {
         editing?.mode === "rename" && editing.id === row.id ? (
             <RenameInput key="rename" row={row} refocusList={editing.refocusList} list={list} />
         ) : (
-            <span className={"script-name" + cls} title={title}>
-                {text}
+            <span className="script-name-wrap">
+                <span className={"script-name" + cls} title={title}>
+                    {text}
+                </span>
             </span>
         );
     const del = (r: TreeRow, title: string) => (
@@ -521,22 +523,22 @@ export function ExplorerTree() {
         const { files, stores } = tweakDataGroups(root);
         const row = ({ id, path }: { id: string; path: string }, store: boolean, d: number, label: string) => {
             const bad = snap.jsonErrorIds.has(id);
+            const tip = [
+                path,
+                store ? "Saved data of a tweak.globalStore — edit and save to update open pages" : "This tweak's enable switch and the params you changed from their defaults",
+                "Your data, not the tweak's code: left out of exports and builds. Delete it to go back to the defaults",
+            ].join("\n");
             return li(
                 id,
                 " tweak-data" + (bad ? " has-error" : ""),
                 d,
                 <>
                     <FileIcon kind={store ? "stores" : "settings"} />
-                    <span className={bad ? "script-name error" : "script-name"}>{label}</span>
+                    <span className="script-name-wrap">
+                        <span className={bad ? "script-name error" : "script-name"} title={tip}>{label}</span>
+                    </span>
                 </>,
-                {
-                    title: [
-                        path,
-                        store ? "Saved data of a tweak.globalStore — edit and save to update open pages" : "This tweak's enable switch and the params you changed from their defaults",
-                        "Your data, not the tweak's code: left out of exports and builds. Delete it to go back to the defaults",
-                    ].join("\n"),
-                    ...click(id, () => open(id)),
-                }
+                { ...click(id, () => open(id)) }
             );
         };
         const out = files.map((f) => row(f, false, depth, f.path.slice(root.length)));
@@ -551,9 +553,11 @@ export function ExplorerTree() {
                 depth,
                 <>
                     <FileIcon kind="stores" />
-                    <span className={bad ? "script-name error" : "script-name"}>.tweak/stores</span>
+                    <span className="script-name-wrap">
+                        <span className={bad ? "script-name error" : "script-name"} title={`${root}.tweak/stores — the saved data of ${plural(stores.length, "store")}`}>.tweak/stores</span>
+                    </span>
                 </>,
-                { title: `${root}.tweak/stores — the saved data of ${plural(stores.length, "store")}`, "aria-expanded": isOpen, ...click(groupId, () => setStoresOpen(root, !isOpen)) },
+                { "aria-expanded": isOpen, ...click(groupId, () => setStoresOpen(root, !isOpen)) },
                 isOpen
             )
         );
@@ -567,9 +571,11 @@ export function ExplorerTree() {
             0,
             <>
                 <FileIcon kind="settings" />
-                <span className="script-name">settings.json</span>
+                <span className="script-name-wrap">
+                    <span className="script-name" title="Settings file — TangiTweak's own settings (each tweak's are in its data folder)">settings.json</span>
+                </span>
             </>,
-            { title: "Settings file — TangiTweak's own settings (each tweak's are in its data folder)", ...click(SETTINGS_ID, () => actions.select(SETTINGS_ID)) }
+            { ...click(SETTINGS_ID, () => actions.select(SETTINGS_ID)) }
         ),
         ...tweakDataRows("", 0),
     ];

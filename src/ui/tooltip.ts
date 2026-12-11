@@ -110,7 +110,7 @@ export function installTooltips(): void {
         watch = setInterval(() => {
             if (anchor && (!anchor.isConnected || anchor.getClientRects().length === 0)) release();
         }, 250);
-        if (show) showTimer = setTimeout(reveal, Date.now() - lastHidden < WARM_MS ? 0 : SHOW_DELAY);
+        if (show) showTimer = setTimeout(reveal, Date.now() - lastHidden < WARM_MS ? 150 : SHOW_DELAY);
     }
 
     function reveal(): void {
@@ -124,20 +124,27 @@ export function installTooltips(): void {
         if (!anchor) return;
         tip.style.left = "0px";
         tip.style.top = "0px";
+        tip.style.maxHeight = "";
         const r = anchor.getBoundingClientRect();
-        const w = tip.offsetWidth;
-        const h = tip.offsetHeight;
         const vw = document.documentElement.clientWidth;
         const vh = document.documentElement.clientHeight;
         // big anchors (rows, panels): follow the pointer rather than the box
         const tall = r.height > 48;
-        const below = tall ? mouse.y + 18 : r.bottom + GAP;
-        const above = tall ? mouse.y - 10 - h : r.top - GAP - h;
-        let top = below + h <= vh - MARGIN ? below : above >= MARGIN ? above : vh - below > r.top ? below : above;
+        const belowTop = tall ? mouse.y + 18 : r.bottom + GAP;
+        const aboveBottom = tall ? mouse.y - 10 : r.top - GAP;
+        const spaceBelow = Math.max(0, vh - MARGIN - belowTop);
+        const spaceAbove = Math.max(0, aboveBottom - MARGIN);
+        const h0 = tip.offsetHeight;
+        const placeBelow = spaceBelow >= h0 || (spaceAbove < h0 && spaceBelow >= spaceAbove);
+        const avail = placeBelow ? spaceBelow : spaceAbove;
+        if (h0 > avail && avail >= 48) tip.style.maxHeight = `${Math.floor(avail)}px`;
+        const w = tip.offsetWidth;
+        const h = tip.offsetHeight;
+        let top = placeBelow ? belowTop : aboveBottom - h;
         top = Math.max(MARGIN, Math.min(top, vh - h - MARGIN));
-        // just right of the pointer, like native tooltips: moving straight
-        // down to the next row passes beside the tooltip instead of into it
-        let left = mouse.x + 12;
+        // right of the pointer when it fits; otherwise anchor to the right edge of the
+        // target so hovering a right-side badge (e.g. ⚠) keeps buttons to its right clear
+        let left = mouse.x + 12 + w <= vw - MARGIN ? mouse.x + 12 : Math.min(r.right, mouse.x + 12) - w;
         left = Math.max(MARGIN, Math.min(left, vw - w - MARGIN));
         tip.style.left = `${Math.round(left)}px`;
         tip.style.top = `${Math.round(top)}px`;

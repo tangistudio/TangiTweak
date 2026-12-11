@@ -9,10 +9,17 @@ export type TabStatus = "ok" | "reload" | "no-access";
 // pages the browser never lets extensions into: nothing to fix there
 const CLOSED = /^https:\/\/(chromewebstore\.google\.com|chrome\.google\.com\/webstore|addons\.mozilla\.org|microsoftedge\.microsoft\.com\/addons)(\/|$)/i;
 
+/** Main frame from `webNavigation.getFrame`: true when the browser is showing an error page. */
+export function isErrorFrame(frame: { errorOccurred?: boolean; url?: string } | null | undefined): boolean {
+    if (!frame) return false;
+    return !!frame.errorOccurred || (!!frame.url && !/^https?:/i.test(frame.url));
+}
+
 export async function tabStatus(
     tab: { url?: string; status?: string } | undefined,
     injected: () => Promise<boolean>,
-    hasAccess: (origin: string) => Promise<boolean>
+    hasAccess: (origin: string) => Promise<boolean>,
+    failed: () => Promise<boolean> = async () => false
 ): Promise<TabStatus> {
     const url = tab?.url;
     if (!url || !/^https?:/i.test(url) || tab.status !== "complete" || CLOSED.test(url)) return "ok";
@@ -20,7 +27,9 @@ export async function tabStatus(
     // Chrome's PDF viewer isn't a page content scripts run in
     if (/\.pdf$/i.test(u.pathname)) return "ok";
     if (!(await hasAccess(u.origin))) return "no-access";
-    return (await injected()) ? "ok" : "reload";
+    if (await injected()) return "ok";
+    if (await failed()) return "ok";
+    return "reload";
 }
 
 export const TAB_NOTICE: Record<Exclude<TabStatus, "ok">, { lines: string[]; action: string }> = {
