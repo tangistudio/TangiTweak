@@ -36,7 +36,7 @@ import { progressReporter, type ProgressReporter } from "./engine/progress";
 import { beginBusy, whileBusy } from "./engine/busy";
 import type { DataFile } from "./engine/dataFiles";
 import { getSettingsText, applySettingsText, settingsTextParses } from "./settingsFile";
-import { applyTweakDataFile, getDataFolder, invalidateTweakTargets, tweakDataFiles, tweakTargets, type TweakTarget } from "./tweakDataFiles";
+import { applyTweakDataFile, getDataFolder, invalidateTweakTargets, tweakDataFiles, tweakSettingsTexts, tweakTargets, type TweakTarget } from "./tweakDataFiles";
 import { perf } from "./perfMonitor";
 import { sandboxLink } from "./sandboxLink";
 import { DATA_FOLDER_KEY, STORES_DIR, TWEAK_SETTINGS_FILE } from "../shared/tweakData";
@@ -1382,6 +1382,22 @@ export function exportSettingsFrom(_text?: string): Promise<void> {
     return serial(() => whileBusy(() => exportSettings(true), "folderSync:exportSettings"));
 }
 
+let exportedSettings: Map<string, string> | null = null;
+/**
+ * A script change: write the data folders of the tweaks whose settings.json
+ * changed. A tweak added, moved or deleted (or the first time) writes them all,
+ * so an old folder's files go. Exporting all of them every save took seconds.
+ */
+async function exportChangedTweakData(): Promise<void> {
+    const now = await tweakSettingsTexts();
+    const prev = exportedSettings;
+    exportedSettings = now;
+    if (!prev || prev.size !== now.size || [...prev.keys()].some((r) => !now.has(r))) return exportTweakDataNow();
+    const roots = new Set([...now].filter(([r, t]) => prev.get(r) !== t).map(([r]) => r));
+    if (!roots.size) return;
+    await exportTweakDataNow(false, (await tweakTargets()).filter((t) => roots.has(t.root)));
+}
+
 function scheduleReconcile(): void {
     if (!dirHandle || applyingDiskData) return;
     markSyncActive();
@@ -1390,7 +1406,7 @@ function scheduleReconcile(): void {
         reconcileTimer = null;
         void serial(() => whileBusy(async () => {
             // first: a tweak deleted or moved takes its data folder files along, so its old folder can go
-            await exportTweakDataNow();
+            await exportChangedTweakData();
             await reconcileToDisk();
             await exportSettings();
         }, "folderSync:reconcile"));
@@ -1927,7 +1943,8 @@ async function startWork(handle: FileSystemDirectoryHandle, opts: { fresh?: bool
     checkCancel();
     const td0 = Date.now();
     await pollTweakData();
-    await exportTweakDataNow();
+    exportedSettings = null;
+    await exportChangedTweakData();
     await persistState();
     const tData = Date.now() - td0;
     checkCancel();

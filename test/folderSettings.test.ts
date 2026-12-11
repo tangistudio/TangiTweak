@@ -248,4 +248,24 @@ describe("a tweak's data folder in the synced folder", () => {
         expect(getDebugBuffer().filter((e) => e.src === "sync" && /s\/\.tweak\/settings\.json changed on disk/.test(e.msg))).toHaveLength(1);
         await sync.stop();
     }, 20000);
+    it("a script change writes only that tweak's data folder, not every tweak's", async () => {
+        const sync = await import("../src/background/folderSync");
+        const ss = await import("../src/background/engine/scriptStore");
+        const { perf } = await import("../src/background/perfMonitor");
+        await seedBundle("a");
+        await seedBundle("b");
+        const a = ss.newId();
+        await ss.saveScript({ id: a, name: "a/index", code: CODE });
+        await ss.saveScript({ id: ss.newId(), name: "b/index", code: CODE });
+        await sync.startFromStoredHandle({ fresh: true });
+        await sleep(600);
+        const spy = vi.spyOn(perf, "exportTweakData");
+
+        await ss.setEnabled(a, false);
+        await sleep(600);
+        expect(json("a/.tweak/settings.json")).toEqual({ enabled: false });
+        expect(spy.mock.calls.map((c) => c[1])).toEqual([1]);
+        spy.mockRestore();
+        await sync.stop();
+    }, 20000);
 });

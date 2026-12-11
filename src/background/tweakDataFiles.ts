@@ -108,6 +108,12 @@ export async function tweakDataFiles(only?: TweakTarget[]): Promise<TweakDataFil
     return out;
 }
 
+/** each bundle's rendered settings.json by folder: what a script change can alter in the data folders */
+export async function tweakSettingsTexts(): Promise<Map<string, string>> {
+    const [df, targets, values, layers] = await Promise.all([getDataFolder(), tweakTargets(), loadAllParamValues(), loadScriptLayers()]);
+    return new Map(targets.map(({ root, script }) => [root, `${df}\0${script.id}\0${renderTweakSettings(script.enabled, script.paramDefs, values[script.id], layers[script.id])}`]));
+}
+
 /**
  * Apply a data folder file's text (null: it was deleted — the setting or
  * store goes back to its default). Nothing applies when it's invalid.
