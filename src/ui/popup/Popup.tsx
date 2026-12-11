@@ -11,6 +11,7 @@ import { IconBell, IconPen } from "../components/icons";
 import type { PopupApi, ScriptInfo, ScriptLayer, ScriptParams, SiteTabState, ToastActivity } from "./api";
 import { TAB_NOTICE, type TabStatus } from "../../shared/tabStatus";
 import { USER_SCRIPTS_NOTICE, type UserScriptsStatus } from "../../shared/userScriptsStatus";
+import { formatMs, type TweakPageMetrics } from "../../shared/pageMetrics";
 
 type Load = { state: "loading" } | { state: "ready"; scripts: ScriptInfo[] } | { state: "error" };
 
@@ -19,7 +20,9 @@ export function Popup({ api }: { api: PopupApi }) {
     // scripts counted in the toolbar badge for the current tab
     const [active, setActive] = useState<ReadonlySet<string>>(new Set());
     const [toasts, setToasts] = useState<Record<string, ToastActivity>>({});
+    const [metrics, setMetrics] = useState<Record<string, TweakPageMetrics>>({});
     const refreshToasts = () => api.toastActivity?.().then(setToasts, () => {});
+    const refreshMetrics = () => api.pageMetrics?.().then(setMetrics, () => {});
     const refreshActive = () =>
         api.activeOnTab().then(
             (ids) => setActive((prev) => (sameIds(prev, ids) ? prev : new Set(ids))),
@@ -29,6 +32,7 @@ export function Popup({ api }: { api: PopupApi }) {
     const refresh = async () => {
         void refreshActive();
         void refreshToasts();
+        void refreshMetrics();
         try {
             setLoad({ state: "ready", scripts: await api.listScripts() });
         } catch {
@@ -58,7 +62,7 @@ export function Popup({ api }: { api: PopupApi }) {
             }, 150);
         });
         // the page keeps making requests while the popup is open
-        const poll = setInterval(() => (refreshActive(), refreshToasts()), 1500);
+        const poll = setInterval(() => (refreshActive(), refreshToasts(), refreshMetrics()), 1500);
         return () => {
             clearTimeout(t);
             clearInterval(poll);
@@ -140,7 +144,7 @@ export function Popup({ api }: { api: PopupApi }) {
             )}
             <ul id="script-list">
                 {visible.map((s) => (
-                    <ScriptRow key={s.id} script={s} api={api} onChanged={refresh} version={version} activeHere={active.has(s.id)} toasts={toasts[s.id]} />
+                    <ScriptRow key={s.id} script={s} api={api} onChanged={refresh} version={version} activeHere={active.has(s.id)} toasts={toasts[s.id]} metrics={metrics[s.id]} />
                 ))}
             </ul>
             {load.state === "error" && <div id="empty">Could not reach the extension — close and reopen the popup.</div>}
@@ -159,13 +163,39 @@ const NET_KINDS = new Set(["onRequest", "onResponseHeaders", "onResponseBody"]);
 /** network handlers run in a layer the user can set */
 const hasLayer = (s: ScriptInfo) => !!s.meta.routes?.some((r) => NET_KINDS.has(r.kind));
 
-function ScriptRow({ script, api, onChanged, version, activeHere, toasts }: { script: ScriptInfo; api: PopupApi; onChanged: () => void; version: number; activeHere: boolean; toasts?: ToastActivity }) {
+function formatMetricsTip(m: TweakPageMetrics): string {
+    const parts = [
+        `This tab — 60s CPU: ${formatMs(m.recentMs)} (${m.recentCalls} calls)`,
+        `Peak call: ${formatMs(m.peakMs)} · Total: ${formatMs(m.totalMs)}`,
+        `DOM: ${m.domNodes} nodes (${m.mounts} mounts, ${m.styles} styles)`,
+        `Active handles: ${m.activeHandles} (${m.timeouts + m.intervals + m.rafs} timers, ${m.observers} observers, ${m.watchers} watchers, ${m.patches} patches)`,
+    ];
+    return parts.join("\n");
+}
+
+function ScriptRow({ script, api, onChanged, version, activeHere, toasts, metrics }: { script: ScriptInfo; api: PopupApi; onChanged: () => void; version: number; activeHere: boolean; toasts?: ToastActivity; metrics?: TweakPageMetrics }) {
     const [open, setOpen] = useState(false);
     const [iconBroken, setIconBroken] = useState(false);
     useEffect(() => setIconBroken(false), [script.iconUrl]);
     const health = scriptHealth(script);
     const icon = script.iconUrl && !iconBroken ? script.iconUrl : undefined;
     const desc = script.bundleDescription;
+    const perfLevel = metrics
+        ? metrics.recentMs >= 250 || metrics.peakMs >= 100
+            ? " err"
+            : metrics.recentMs >= 50 || metrics.peakMs >= 50
+              ? " warn"
+              : ""
+        : "";
+    const perfText = metrics
+        ? metrics.recentMs >= 0.1
+            ? formatMs(metrics.recentMs)
+            : metrics.totalMs >= 0.1
+              ? formatMs(metrics.totalMs)
+              : metrics.domNodes > 0
+                ? `${metrics.domNodes} DOM`
+                : formatMs(0)
+        : "";
     return (
         <>
             <li className={"script-item" + (activeHere ? " active-here" : "")}>
@@ -184,9 +214,16 @@ function ScriptRow({ script, api, onChanged, version, activeHere, toasts }: { sc
                     title={activeHere ? "Active on this tab — matched the page or one of its requests (counted in the badge)" : "Not active on this tab"}
                 />
                 {icon && <img className="script-icon" src={icon} alt="" title={desc} data-tt-icon={icon} onError={() => setIconBroken(true)} />}
-                <span className={health ? "script-name error" : "script-name"} title={desc} data-tt-icon={icon}>
-                    {script.bundleName || script.meta.name}
+                <span className="script-name-wrap">
+                    <span className={health ? "script-name error" : "script-name"} title={desc} data-tt-icon={icon}>
+                        {script.bundleName || script.meta.name}
+                    </span>
                 </span>
+                {metrics && (
+                    <span className={`perf-pill${perfLevel}`} title={formatMetricsTip(metrics)}>
+                        {perfText}
+                    </span>
+                )}
                 {health && (
                     <span
                         className={`err-ind ${health.kind}`}
@@ -347,15 +384,16 @@ function ToastFold({ scriptId, toasts, api, onChanged }: { scriptId: string; toa
                     {history.map((h, i) => {
                         const why = h.open ? "open" : h.status === "dropped" && h.reason ? `not shown: ${h.reason}` : STATUS[h.status];
                         const live = h.open || h.status === "queued";
+                        const tip = h.title && h.message ? h.message : undefined;
                         const text = (
                             <>
                                 <span className={`toast-kind ${h.kind ?? "info"}`} />
-                                <span className="toast-text">{h.title || h.message || h.id}</span>
+                                <span className="toast-text"><span className="toast-text-label" title={tip}>{h.title || h.message || h.id}</span></span>
                                 <span className="toast-when">{`${ago(h.at)}, ${why}`}</span>
                             </>
                         );
                         return (
-                            <li key={`${h.id}:${i}`} className={live ? "live" : "past"} title={h.title && h.message ? h.message : undefined}>
+                            <li key={`${h.id}:${i}`} className={live ? "live" : "past"}>
                                 {h.url ? <a href={h.url} target="_blank" rel="noreferrer">{text}</a> : text}
                             </li>
                         );

@@ -3,6 +3,7 @@ export const DIAG_SECTIONS = [
     { id: "environment", label: "Environment", detail: "browser, OS, extension build, Editor layout" },
     { id: "extensions", label: "Other installed extensions", detail: "asks for the management permission" },
     { id: "state", label: "Engine state", detail: "local helper, folder sync, open tabs' URLs" },
+    { id: "performance", label: "Memory & performance", detail: "storage & memory usage, background perf counters, per-tweak page CPU & DOM activity" },
     { id: "problems", label: "Problems", detail: "the Problems view" },
     { id: "settings", label: "settings.json", detail: "globals and per-script overrides" },
     { id: "stores", label: "Stores", detail: "globalStore and open tabs' tabStore / pageStore data (capped)" },

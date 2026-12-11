@@ -14,6 +14,7 @@ export interface ToastActivity {
     schedules: ScheduleRow[];
 }
 import type { UserScriptsStatus } from "../../shared/userScriptsStatus";
+import type { PageMetricsReport, TweakPageMetrics } from "../../shared/pageMetrics";
 
 export interface ScriptInfo {
     id: string;
@@ -89,6 +90,8 @@ export interface PopupApi {
     clearToasts?(scriptId: string): Promise<void>;
     /** pauses or resumes all of a tweak's schedules */
     pauseSchedules?(scriptId: string, paused: boolean): Promise<void>;
+    /** live per-tweak page overhead on the active tab, keyed by tweak entry script id */
+    pageMetrics?(): Promise<Record<string, TweakPageMetrics>>;
     /** scripts or params changed elsewhere (manager, import, folder sync) — returns an unsubscribe */
     onChange?(fn: () => void): () => void;
 }
@@ -174,6 +177,14 @@ export const chromePopupApi: PopupApi = {
     muteToasts: (scriptId, muted) => toastsApi.mute(scriptId, muted),
     clearToasts: (scriptId) => toastsApi.clearHistory(scriptId),
     pauseSchedules: (scriptId, paused) => toastsApi.pause(scriptId, undefined, paused),
+    pageMetrics: async () => {
+        const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (tab?.id === undefined) return {};
+        const res = await send<{ report?: PageMetricsReport }>({ type: "getPageMetrics", tabId: tab.id });
+        const out: Record<string, TweakPageMetrics> = {};
+        for (const t of res?.report?.tweaks ?? []) out[t.id] = t;
+        return out;
+    },
     onChange(fn) {
         const l = (c: Record<string, chrome.storage.StorageChange>, area: string) => {
             if (area === "local" && (c.resScripts || c.resScriptOrder || c.resParams || c.resScriptLayers || c.resDataFiles || c[PACKAGES_KEY])) fn();

@@ -15,6 +15,8 @@ import { dlog, dlogLevel, getDebugBuffer, pushEntry, clearDebugBuffer, setSink }
 import * as folderSync from "./folderSync";
 import { addNetworkCountsPort, addNetworkPort } from "./network";
 import { collectDiagnostics } from "./diagnostics";
+import { cleanupStorage, collectStorageUsage, type CleanupAction } from "./storageUsage";
+import { collectPageMetrics } from "./pageMetricsCollector";
 import { clearSaved, saveLine } from "./logArchive";
 import { getSettingsText, applySettingsText, applySettingsDoc } from "./settingsFile";
 import { applyTweakDataFile, getDataFolder, setDataFolder, tweakDataFiles } from "./tweakDataFiles";
@@ -22,7 +24,7 @@ import { badgeSetText, badgeSetColor, actionSetTitle, tabsQueryAll, tabsGet } fr
 import { createBadgeCounter, badgeLook, withToastDot, BADGE_WARN } from "./badgeCounter";
 import { onUnreadToastsChanged, unreadToastTabs } from "./engine/toastCenter";
 import { frameHasHook } from "../shared/missedTap";
-import { tabStatus, TAB_NOTICE, type TabStatus } from "../shared/tabStatus";
+import { tabStatus, isErrorFrame, TAB_NOTICE, type TabStatus } from "../shared/tabStatus";
 import { onUserScriptsStatus, runIsoScriptsInTab, userScriptsStatus } from "./userScripts";
 import { USER_SCRIPTS_NOTICE } from "../shared/userScriptsStatus";
 import { actionIconView, createBusyIndicator } from "./busyIcon";
@@ -30,6 +32,8 @@ import { onBusyChange } from "./engine/busy";
 import { addBridgePort } from "./engine/bridgePorts";
 import { addPanePort, addPreviewPort, addUserScriptPort } from "./engine/overlayLinks";
 import { contextTag, SCRIPT_CONTEXTS } from "../shared/scriptLog";
+import { storeOwner } from "./engine/stores";
+import { perf } from "./perfMonitor";
 
 const IS_FIREFOX =
     typeof (globalThis as any).browser !== "undefined" &&
@@ -77,6 +81,10 @@ chrome.runtime.onMessage.addListener((msg: any, _s, sendResponse) => {
 });
 
 // ---- synced folder ----
+storeOwner.onChange((scriptId, name, _page, bytes) => {
+    const s = cachedScripts.find((x) => x.id === scriptId);
+    perf.storeWrite(s?.meta.name || scriptId, name, bytes);
+});
 void folderSync.initFromStorage();
 chrome.runtime.onMessage.addListener((msg: any, _s, sendResponse) => {
     if (msg && msg.type === "getSettingsJson") {
@@ -228,11 +236,15 @@ chrome.runtime.onMessage.addListener((msg: any, sender, sendResponse) => {
         return true;
     }
     if (msg && msg.type === "collectDiagnostics") {
+        const t0 = Date.now();
         void collectDiagnostics({
             ...(msg.extra || {}),
             state: { process: helperStrategy.status(), folderSync: folderSync.getStatus() },
         })
-            .then((report) => sendResponse({ report }))
+            .then((report) => {
+                perf.message("collectDiagnostics", Date.now() - t0);
+                sendResponse({ report });
+            })
             .catch((e) => sendResponse({ error: String(e?.message || e) }));
         return true;
     }
@@ -240,6 +252,36 @@ chrome.runtime.onMessage.addListener((msg: any, sender, sendResponse) => {
         clearDebugBuffer();
         clearLogHistory();
         void clearSaved().then(() => sendResponse({}));
+        return true;
+    }
+    if (msg && msg.type === "getStorageUsage") {
+        const t0 = Date.now();
+        void collectStorageUsage()
+            .then((report) => {
+                perf.message("getStorageUsage", Date.now() - t0);
+                sendResponse({ report });
+            })
+            .catch((e) => sendResponse({ error: String(e?.message || e) }));
+        return true;
+    }
+    if (msg && msg.type === "getPageMetrics") {
+        const t0 = Date.now();
+        void collectPageMetrics(typeof msg.tabId === "number" ? { tabId: msg.tabId } : undefined)
+            .then((report) => {
+                perf.message("getPageMetrics", Date.now() - t0);
+                sendResponse({ report });
+            })
+            .catch((e) => sendResponse({ error: String(e?.message || e) }));
+        return true;
+    }
+    if (msg && msg.type === "cleanupStorage" && (msg.action === "logs" || msg.action === "network" || msg.action === "caches")) {
+        const t0 = Date.now();
+        void cleanupStorage(msg.action as CleanupAction)
+            .then((report) => {
+                perf.message(`cleanupStorage:${msg.action}`, Date.now() - t0);
+                sendResponse({ report });
+            })
+            .catch((e) => sendResponse({ error: String(e?.message || e) }));
         return true;
     }
     return false;
@@ -389,10 +431,23 @@ const hasSiteAccess = (origin: string) =>
         if (!chrome.permissions?.contains) return resolve(true);
         chrome.permissions.contains({ origins: [origin + "/*"] }, (ok) => resolve(!chrome.runtime.lastError && ok !== false));
     });
+const tabLoadFailed = (tabId: number) =>
+    new Promise<boolean>((resolve) => {
+        if (!chrome.webNavigation?.getFrame) return resolve(false);
+        try {
+            chrome.webNavigation.getFrame({ tabId, frameId: 0 }, (frame) => {
+                resolve(!chrome.runtime.lastError && isErrorFrame(frame));
+            });
+        } catch {
+            resolve(false);
+        }
+    });
 async function checkTab(tabId: number, tab: chrome.tabs.Tab | undefined, attach = false): Promise<TabStatus> {
-    let s = await tabStatus(tab, () => frameHasHook(chrome.tabs, () => chrome.runtime.lastError, tabId), hasSiteAccess);
+    const ping = () => frameHasHook(chrome.tabs, () => chrome.runtime.lastError, tabId);
+    const failed = () => tabLoadFailed(tabId);
+    let s = await tabStatus(tab, ping, hasSiteAccess, failed);
     if (s === "reload" && attach && !tab?.discarded && (await bootstrapTab(tabId))) {
-        s = await tabStatus(tab, () => frameHasHook(chrome.tabs, () => chrome.runtime.lastError, tabId), hasSiteAccess);
+        s = await tabStatus(tab, ping, hasSiteAccess, failed);
     }
     if (s === "ok") tabNotices.delete(tabId);
     else tabNotices.set(tabId, s);
@@ -428,12 +483,26 @@ async function updateTabBadge(tabId: number, url: string | undefined): Promise<v
 /** `check`: ping every tab too (at startup: tabs open before TangiTweak started have no bridge) */
 async function updateAllTabs(reread = true, check = false): Promise<void> {
     if (reread) await refreshCache();
-    for (const tab of await tabsQueryAll()) {
-        const id = tab.id;
-        if (id === undefined) continue;
-        if (check) void checkTab(id, tab, true).then(() => updateTabBadge(id, tab.url));
-        else void updateTabBadge(id, tab.url);
+    const tabs = (await tabsQueryAll()).filter((t): t is chrome.tabs.Tab & { id: number } => t.id !== undefined);
+    if (!check) {
+        for (const tab of tabs) void updateTabBadge(tab.id, tab.url);
+        return;
     }
+    // active tabs first so the visible page gets its bridge and scripts immediately;
+    // remaining tabs attach in small batches to avoid saturating Chrome on startup
+    const active = tabs.filter((t) => t.active);
+    const background = tabs.filter((t) => !t.active);
+    const attachOne = (tab: chrome.tabs.Tab & { id: number }) => checkTab(tab.id, tab, true).then(() => updateTabBadge(tab.id, tab.url));
+    await Promise.all(active.map(attachOne));
+    const BOOTSTRAP_CONCURRENCY = 2;
+    let next = 0;
+    const worker = async () => {
+        while (next < background.length) {
+            const tab = background[next++];
+            await attachOne(tab).catch(() => {});
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(BOOTSTRAP_CONCURRENCY, background.length) }, worker));
 }
 
 chrome.tabs.onActivated.addListener(({ tabId }) => {
@@ -458,7 +527,9 @@ onScriptsChanged(() => void updateAllTabs());
 onUnreadToastsChanged(() => void updateAllTabs(false));
 // granted, allowed or taken back: noticed on permission changes and on tab events (the status is re-checked every 2 s at most)
 onUserScriptsStatus(() => void updateAllTabs(false));
-void updateAllTabs(true, true);
+// wait for initial script analysis & snapshot before bootstrapping already-open tabs
+// so they don't race reloadNow() or trigger a second bundle wave
+void pipeline.ready.then(() => updateAllTabs(true, true));
 
 // opening a *.tangitweak.ts URL or any package URL marked with
 // #tangitweak:install offers to install it, like a userscript manager
@@ -468,18 +539,5 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
     chrome.tabs.update(tabId, { url: chrome.runtime.getURL(`install.html?url=${encodeURIComponent(target)}`) }, () => void chrome.runtime.lastError);
 });
 startPackageUpdates();
-
-// ---- warm the analyze cache at start so the first page's getHookBundle
-// is served from storage, not a cold sandbox round-trip ----
-void (async () => {
-    try {
-        const { listScripts } = await import("./engine/scriptStore");
-        const { analyzeScripts } = await import("./compileHost");
-        await analyzeScripts((await listScripts()).map((s) => ({ id: s.id, name: s.meta.name, code: s.code, updatedAt: s.updatedAt })));
-        dlog("bg", "analyze cache warmed");
-    } catch (e: any) {
-        dlogLevel("bg", "warn", `warming the script analyze cache failed (scripts are analyzed on first use instead): ${e?.message || e}`);
-    }
-})();
 
 console.log(`[TangiTweak] background ready (${__FIREFOX__ ? "firefox mv3/webRequest+filterResponseData" : "mv3/sandbox"})`);

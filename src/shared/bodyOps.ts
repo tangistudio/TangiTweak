@@ -38,6 +38,10 @@ import { HeaderStack, mockFlowLine, mixedResultLine, overrideLine, overruledLine
 import { makeMissedThrottle } from "./missedTap";
 import { requestBodyCtx } from "./requestBody";
 
+const SLOW_NET_HANDLER_MS = 150;
+const slowNetThrottle = makeMissedThrottle();
+const perfNow = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+
 /**
  * Which handler chain {@link runOp} runs: `requestDecision` (`onRequest`),
  * `transform` (`onResponseBody`) or `responseHeaders` (`onResponseHeaders`).
@@ -339,6 +343,11 @@ export async function runOp(scripts: OpScript[], op: BodyOp, args: any, env: OpE
         }
     }
     const observed = (s: OpScript, handler: string, why?: string) => env.log(s.id, "debug", observedLine(s.name, handler, url, why), "observed");
+    const noteSlow = (s: OpScript, handler: string, index: number, ms: number) => {
+        if (ms >= SLOW_NET_HANDLER_MS && slowNetThrottle(`${s.id}|${handler}|${index}`)) {
+            env.log(s.id, "warn", `[${s.name}] [perf] slow ${handler} — ${Math.round(ms)} ms on ${method || "GET"} ${url.slice(0, 120)}`);
+        }
+    };
 
     // A mock goes through the response handlers like a network response would, with ctx.replacedBy set.
     const flowMock = async (d: any, handler: string) => {
@@ -372,7 +381,10 @@ export async function runOp(scripts: OpScript[], op: BodyOp, args: any, env: OpE
         for (const { s, h, layer } of list) {
             const who: Who = { scriptId: s.id, scriptName: s.name, kind: "onRequest", index: h.route.index, layer };
             try {
-                const single = singleRequestResult(await withPage(args.page, () => h.fn(base(h)), callTab));
+                const t0 = perfNow();
+                const raw = await withPage(args.page, () => h.fn(base(h)), callTab);
+                noteSlow(s, "onRequest", h.route.index, perfNow() - t0);
+                const single = singleRequestResult(raw);
                 const result: any = single.result;
                 if (!result) {
                     observed(s, "onRequest");
@@ -433,7 +445,9 @@ export async function runOp(scripts: OpScript[], op: BodyOp, args: any, env: OpE
             const who: Who = { scriptId: s.id, scriptName: s.name, kind: "onResponseHeaders", index: h.route.index, layer };
             try {
                 ranOnMock(s, h);
+                const t0 = perfNow();
                 const result = await withPage(args.page, () => h.fn({ ...base(h), status: args.status, statusLine: args.statusLine || "", responseHeaders, ...(replacedBy ? { replacedBy } : {}) }), callTab);
+                noteSlow(s, "onResponseHeaders", h.route.index, perfNow() - t0);
                 if (hasHeaderMods(result?.headers)) {
                     env.log(s.id, "info", `[${s.name}] onResponseHeaders → ${[Object.keys(result.headers.set || {}).length ? `set ${Object.keys(result.headers.set).join(", ")}` : "", result.headers.remove?.length ? `remove ${result.headers.remove.join(", ")}` : ""].filter(Boolean).join("; ")} ${url}`);
                     stackHeaders(stack, result.headers, who, "response", url, env);
@@ -454,7 +468,9 @@ export async function runOp(scripts: OpScript[], op: BodyOp, args: any, env: OpE
                 // A text-only handler only ever sees text.
                 if (out instanceof Uint8Array && !takesBinary(h.route)) out = new TextDecoder().decode(out);
                 ranOnMock(s, h);
+                const t0 = perfNow();
                 const result: any = await withPage(args.page, () => h.fn({ ...base(h), contentType: args.contentType, status: args.status, ...(replacedBy ? { replacedBy } : {}) }, out), callTab);
+                noteSlow(s, "onResponseBody", h.route.index, perfNow() - t0);
                 if (result !== undefined && result !== null) {
                     const before = typeof out === "string" ? out.length : out.byteLength;
                     const next = typeof result === "string" ? result : result instanceof Uint8Array ? result : JSON.stringify(result);

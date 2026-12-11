@@ -41,12 +41,17 @@ import { SiteMirrors } from "../shared/siteStoreMirror";
 import { SITE_DOWN_KINDS } from "../shared/siteStoreHost";
 import { FrameShortcuts } from "../shared/shortcut";
 import { FrameKeyOffers } from "../shared/frameKeys";
+import { instrumentIsolatedWorld, PageMetricsTracker } from "../shared/pageMetrics";
 
 (() => {
     const me = ((globalThis as any).__ttIsoQ as { s: string; routes: RouteMeta[] }[] | undefined)?.shift();
     if (!me || !me.routes.some((r) => routeMayMatch(r, location.href))) return;
     const s = me.s;
     const top = window === window.top;
+    const metrics = new PageMetricsTracker();
+    // Instrument timers and MutationObserver in this script's dedicated USER_SCRIPT world.
+    // Internal runtime timers use rawTimers so extension bookkeeping isn't billed to the tweak.
+    const rawTimers = instrumentIsolatedWorld(metrics);
     /** the script's name (from iso.load), for errors raised before or outside a run */
     let scriptName = s;
     /** the files its current code ran (its entry and the modules it imported): their errors are its own */
@@ -115,9 +120,11 @@ import { FrameKeyOffers } from "../shared/frameKeys";
         doc: document,
         react: () => reactDom(),
         topLayer: (h) => overlayKeys.has(h),
+        log: (level, msg) => log(level, msg),
         onError: (e) => log("error", formatScriptError(scriptName, e, "onPage")),
         // f.shortcut: keys pressed in that iframe
         frameCtx: (doc, signal) => ({ shortcut: (combo: string, fn: () => unknown, opts?: any) => keys.add(s, combo, fn, opts, signal, doc.defaultView!) }),
+        metrics,
     });
     /** handlers with `navigation`, and ctx.onNavigate: in-place URL changes */
     const navs: NavRoutes<PageDocumentHandler> = new NavRoutes(() => watchUrl((url) => navs.nav(url)));
@@ -137,7 +144,7 @@ import { FrameKeyOffers } from "../shared/frameKeys";
         if (stopped) return;
         stopped = true;
         if (timer) {
-            clearTimeout(timer);
+            rawTimers.clearTimeout(timer);
             timer = null;
         }
         try {
@@ -168,6 +175,12 @@ import { FrameKeyOffers } from "../shared/frameKeys";
         // restarted) it loads again. The page can post this too: that only loads the script's own code again
         if (d.source === "res-override-bridge" && d.kind === "iso.wake") {
             if (!stopped && !link) linkUp().catch(() => {});
+            return;
+        }
+        if (d.source === "res-override-bridge" && d.kind === "perf.req" && typeof d.reqId === "string") {
+            if (!stopped && codeHash !== null) {
+                window.postMessage({ source: "res-override-iso", kind: "perf.res", reqId: d.reqId, entry: { scriptId: s, world: "isolated", ...life.metricsSnapshot() } }, "/");
+            }
             return;
         }
         if (d.source !== "res-override-hook") return;
@@ -220,7 +233,7 @@ import { FrameKeyOffers } from "../shared/frameKeys";
                 }
                 // reconnect while the first load is pending, while an overlay may call, and while stores are in use
                 if ((eager || hub || keyHold || (codeHash === null && ++tries < 10)) && !stopped && !timer)
-                    timer = setTimeout(() => {
+                    timer = rawTimers.setTimeout(() => {
                         timer = null;
                         linkUp().catch(() => {});
                     }, backoff);
@@ -232,7 +245,7 @@ import { FrameKeyOffers } from "../shared/frameKeys";
             if (linked++) offers.relink();
             // after load: ops need the link bound to the script
             hub?.attach(ep);
-            setTimeout(() => {
+            rawTimers.setTimeout(() => {
                 if (current === ep) backoff = 50;
             }, 2000);
             return ep;

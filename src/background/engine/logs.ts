@@ -6,6 +6,7 @@ import { HINT_PREFIX, SKIPPED_MARK } from "../../shared/precedence";
 import { outcomeKind, observedLine, RAN_ACTIONS, isRanApi, type OutcomeKind, type NetKind } from "../../shared/netTypes";
 import type { Strategy } from "../../shared/route";
 import { saveLine } from "../logArchive";
+import { perf } from "../perfMonitor";
 
 export interface LogEntry {
     tabId: number;
@@ -77,6 +78,10 @@ export function log(tabId: number, message: string, level: LogEntry["level"] = "
     else {
         pushCapped(tabLogs, entry, MAX_PER_TAB);
         saveLine(level, `tab=${tabId}${scriptId ? ` script=${scriptId}` : ""} ${message}`, entry.at);
+        if (scriptId && !message.includes("[perf]")) {
+            const m = message.match(/^\[([^\]]+)\]/);
+            perf.scriptLog(scriptId, m ? m[1] : scriptId);
+        }
     }
     for (const port of uiPorts) {
         port.postMessage({ type: "log", entry });

@@ -11,6 +11,11 @@ import { getDebugBuffer } from "../shared/debugLog";
 import { savedLines } from "./logArchive";
 import { isRecording, networkSnapshot } from "./network";
 import { getSettingsText } from "./settingsFile";
+import { perf } from "./perfMonitor";
+import { collectStorageUsage } from "./storageUsage";
+import { collectPageMetrics } from "./pageMetricsCollector";
+import { ensureDataFiles, type DataFile } from "./engine/dataFiles";
+import { scriptRoles } from "../shared/tweakBundle";
 import type { NetBody, NetEntry } from "../shared/netTypes";
 import { routeLabel } from "../shared/route";
 import { scriptFileName } from "../shared/scriptName";
@@ -140,6 +145,102 @@ export async function collectDiagnostics(extra: DiagnosticsExtra = {}): Promise<
     const saved = has("saved") ? await savedLines() : [];
     const net = has("network") ? networkSnapshot().slice(-NET_CAP).map(redactEntry) : [];
     const stores = has("stores") ? await listAllStores(scripts) : [];
+    let perfSection: Record<string, unknown> | null = null;
+    if (has("performance")) {
+        const [storageRes, pageRes, dataFiles] = await Promise.all([
+            collectStorageUsage().catch((e) => ({ error: String(e?.message || e) })),
+            collectPageMetrics().catch((e) => ({ error: String(e?.message || e) })),
+            picked ? ensureDataFiles().catch(() => [] as DataFile[]) : Promise.resolve([] as DataFile[]),
+        ]);
+        const allowedTweaks = picked
+            ? (() => {
+                  const roles = scriptRoles(allScripts, dataFiles);
+                  const byName = new Map(allScripts.map((s) => [s.meta.name.toLowerCase(), s.id]));
+                  const set = new Set<string>();
+                  for (const id of picked) {
+                      const r = roles.get(id);
+                      const entryId = r?.role === "module" && r.entry ? byName.get(r.entry.toLowerCase()) : undefined;
+                      set.add(entryId ?? id);
+                  }
+                  return set;
+              })()
+            : null;
+        const storageOut =
+            "error" in storageRes
+                ? storageRes
+                : {
+                      summary: storageRes.summary,
+                      global: storageRes.global.map((g) => ({ id: g.id, label: g.label, kind: g.kind, bytes: g.bytes, detail: g.detail, ...(g.count !== undefined ? { count: g.count } : {}) })),
+                      counts: storageRes.counts,
+                      tweaks: storageRes.tweaks
+                          .filter((t) => !allowedTweaks || allowedTweaks.has(t.id))
+                          .map((t) => ({
+                              id: t.id,
+                              name: t.name,
+                              enabled: t.enabled,
+                              totalBytes: t.totalBytes,
+                              codeBytes: t.codeBytes,
+                              filesBytes: t.filesBytes,
+                              storeDiskBytes: t.storeDiskBytes,
+                              storeMemBytes: t.storeMemBytes,
+                              sessionBytes: t.sessionBytes,
+                              stores: t.stores,
+                          })),
+                  };
+        const pageOut =
+            "error" in pageRes
+                ? pageRes
+                : {
+                      tabCount: pageRes.tabCount,
+                      frameCount: pageRes.frameCount,
+                      tweaks: pageRes.tweaks
+                          .filter((t) => !allowedTweaks || allowedTweaks.has(t.id))
+                          .map((t) => ({
+                              id: t.id,
+                              name: t.name,
+                              enabled: t.enabled,
+                              tabCount: t.tabCount,
+                              frameCount: t.frameCount,
+                              worlds: t.worlds,
+                              recentMs: t.recentMs,
+                              recentCalls: t.recentCalls,
+                              totalMs: t.totalMs,
+                              totalCalls: t.totalCalls,
+                              peakMs: t.peakMs,
+                              byKind: t.byKind,
+                              mounts: t.mounts,
+                              domNodes: t.domNodes,
+                              styles: t.styles,
+                              styleBytes: t.styleBytes,
+                              watchers: t.watchers,
+                              patches: t.patches,
+                              timeouts: t.timeouts,
+                              intervals: t.intervals,
+                              rafs: t.rafs,
+                              observers: t.observers,
+                              activeHandles: t.activeHandles,
+                              ...(has("state")
+                                  ? {
+                                        tabs: t.tabs.slice(0, 10).map((tb) => ({
+                                            tabId: tb.tabId,
+                                            title: tb.title,
+                                            url: tb.url,
+                                            recentMs: tb.recentMs,
+                                            totalMs: tb.totalMs,
+                                            peakMs: tb.peakMs,
+                                            domNodes: tb.domNodes,
+                                            activeHandles: tb.activeHandles,
+                                        })),
+                                    }
+                                  : {}),
+                          })),
+                  };
+        perfSection = {
+            backgroundPerf: perf.snapshot(),
+            storageAndMemory: storageOut,
+            pageActivity: pageOut,
+        };
+    }
     const left = [
         ...DIAG_SECTIONS.filter((x) => !has(x.id)).map((x) => x.label),
         ...(scripts.length < allScripts.length ? [`${allScripts.length - scripts.length} of ${allScripts.length} scripts`] : []),
@@ -192,6 +293,12 @@ export async function collectDiagnostics(extra: DiagnosticsExtra = {}): Promise<
         out.push(`## Engine state`);
         out.push("");
         out.push(fence("json", JSON.stringify({ ...extra.state, networkRecording: isRecording(), openTabs: tabs }, null, 2)));
+        out.push("");
+    }
+    if (perfSection) {
+        out.push(`## Memory & performance`);
+        out.push("");
+        out.push(fence("json", JSON.stringify(perfSection, null, 2)));
         out.push("");
     }
     if (has("problems")) {

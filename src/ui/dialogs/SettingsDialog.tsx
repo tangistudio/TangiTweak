@@ -15,6 +15,9 @@ import { DEFAULT_DATA_FOLDER } from "../../shared/tweakData";
 import { Overlay, useControl, useFlash } from "./controls";
 import { toastsApi, type ToastPrefs, type ToastPrefsPatch } from "../lib/toastsApi";
 import { TOAST_POSITIONS } from "../../shared/toast";
+import { formatBytes } from "../network/netFormat";
+import type { CleanupAction, HeapUsage, StorageUsageReport, TweakUsage, UsageBucket } from "../../background/storageUsage";
+import { formatMs, type PageMetricsReport, type TweakPageMetrics } from "../../shared/pageMetrics";
 
 const SECTIONS: [string, string][] = [
     ["settings-sec-appearance", "Appearance"],
@@ -25,6 +28,7 @@ const SECTIONS: [string, string][] = [
     ["settings-sec-helper", "Local helper"],
     ["settings-sec-logging", "Logging"],
     ["settings-sec-network", "Network"],
+    ["settings-sec-storage", "Storage & memory"],
     ["settings-sec-advanced", "Advanced"],
     ["settings-sec-about", "About"],
 ];
@@ -85,6 +89,7 @@ export function SettingsDialog() {
                         <LocalHelper />
                         <Logging />
                         <Network />
+                        <StorageMemory open={snap.settings} />
                         <Advanced />
                         <About />
                     </div>
@@ -481,6 +486,576 @@ function Network() {
                     <p className="setting-help">How much of each request/response body the Network view keeps (16–16384 kB); longer bodies are cut. Applies to requests captured afterwards. Large values use more memory.</p>
                 </div>
             </div>
+        </section>
+    );
+}
+
+type TweakSort = "total" | "name" | "code" | "files" | "stores" | "memory";
+
+const STORAGE_OVERVIEW_TIPS = {
+    local:
+        "Local storage (chrome.storage.local)\n\n" +
+        "Permanent disk storage saved inside your browser profile. Everything here survives browser restarts, extension reloads and computer reboots.\n\n" +
+        "Includes: all your TangiTweak scripts and helper modules, data files (JSON, markdown, package.json, text assets), persistent tweak stores (global ctx.store), saved params, downloaded npm packages and TypeScript typings, folder sync bookkeeping and extension settings.\n\n" +
+        "If '+ X log archive' appears below the number, that is your saved historical console log stored separately on disk in IndexedDB.",
+    session:
+        "Session storage (chrome.storage.session)\n\n" +
+        "Fast temporary storage held in memory by the browser while it stays open. It is automatically wiped whenever you quit the browser or reload the extension.\n\n" +
+        "Why there is a 10 MB limit: Chrome enforces a hard 10 MB cap for the entire extension's session storage. If it fills up, caching and temporary store snapshots can fail.\n\n" +
+        "Includes: the compiled script analysis cache (speeds up opening the Editor and running tweaks), snapshots of active tab/page stores so they survive when Chrome puts the background worker to sleep, open page tracking, pending toasts and active site-rule state.\n\n" +
+        "Tip: Click 'Prune caches' to clear the compile analysis cache safely at any time.",
+    buffers:
+        "Live buffers (background worker memory)\n\n" +
+        "Active working data currently held in JavaScript memory inside TangiTweak's background service worker. This data resets whenever the background worker restarts or goes to sleep (except items backed up to local or session storage).\n\n" +
+        "Includes:\n" +
+        "• Live tweak stores (global, tab and page scopes) currently loaded in RAM\n" +
+        "• Captured HTTP requests and bodies held for the Network panel\n" +
+        "• Recent runtime console logs and internal debug trace lines\n\n" +
+        "Sizes are estimated from JSON size; actual V8 object memory can be slightly higher. Use 'Clear network' or 'Clear logs' to free these buffers immediately.",
+    heap:
+        "JS heap (JavaScript engine memory)\n\n" +
+        "Total live memory currently used by Chrome's V8 JavaScript engine for TangiTweak's running code and UI, measured via performance.memory.\n\n" +
+        "• Editor: Memory used by this Editor window (Monaco code editor, TypeScript language checker, open tabs and UI state).\n" +
+        "• BG (Background): Memory used by the extension's background service worker (tweak engine, stores, network buffer and folder sync).\n\n" +
+        "Why this is larger than Live buffers: JS heap covers everything running in JavaScript (the editor UI, parsed code, libraries and temporary objects waiting for garbage collection), not just your stored tweak data. It naturally rises and drops as Chrome cleans up unused objects.",
+    origin:
+        "Origin quota (browser disk estimate)\n\n" +
+        "Total disk storage Chrome/Firefox reports for this extension's origin (including IndexedDB and browser caches) out of the total quota allowed by the browser, measured via navigator.storage.estimate(). Shown when per-process JS heap stats (performance.memory) are unavailable in this browser.",
+} as const;
+
+const STORAGE_GROUP_TIPS = {
+    storage:
+        "Persistent storage (on disk)\n\n" +
+        "Everything TangiTweak saves permanently inside your browser profile (chrome.storage.local plus the IndexedDB log archive). Survives browser restarts and extension reloads. Grows as you add scripts, large data files, npm packages, persistent store data or saved logs.",
+    session:
+        "Session cache & state (temporary, 10 MB MV3 quota)\n\n" +
+        "Temporary working data saved in chrome.storage.session so TangiTweak stays fast across Chrome's Manifest V3 background worker sleep/wake cycles. Cleared automatically when the browser closes or the extension reloads. Chrome caps the entire bucket at 10 MB.",
+    memory:
+        "Runtime memory buffers (in RAM)\n\n" +
+        "Live data currently held in JavaScript memory inside the background service worker. Resets if the worker restarts. Can grow temporarily while capturing lots of network bodies, logging heavily or holding large live stores.",
+} as const;
+
+const STORAGE_BUCKET_TIPS: Record<string, string> = {
+    scripts:
+        "Scripts & code (resScripts in local storage)\n\n" +
+        "Every TangiTweak script and helper module you have created or synced, including its source code, parsed metadata header (name, routes, permissions) and timestamps. Saved permanently on disk.",
+    dataFiles:
+        "Data files (resDataFiles in local storage)\n\n" +
+        "All non-script files stored inside TangiTweak, such as package.json, JSON datasets, markdown notes, CSS or text files attached to your tweaks. Saved permanently on disk.",
+    tweakStores:
+        "Tweak stores & KV (resStore.*, resParams, resScriptLayers in local storage)\n\n" +
+        "Persistent data written by your tweaks using global ctx.store keys, plus saved tweak parameter overrides (ctx.params) and overlay/layer settings. Survives restarts; grows when tweaks store large objects or history.",
+    packageModules:
+        "Package cache (resPackageModules in local storage)\n\n" +
+        "Downloaded JavaScript code for npm packages imported by your tweaks (for example from unpkg/esm). Shared across all tweaks so each package version is stored only once.\n\n" +
+        "Safe to clean: 'Prune caches' removes any cached package no longer imported by any script.",
+    packageTypings:
+        "Package typings (resPackageTypings in local storage)\n\n" +
+        "TypeScript .d.ts type-definition files downloaded for imported npm packages so the Editor can give autocomplete and type checking. Shared across tweaks and safely rebuildable.\n\n" +
+        "Safe to clean: 'Prune caches' removes typings for packages no longer imported.",
+    folderSync:
+        "Folder sync state (local storage)\n\n" +
+        "Small bookkeeping records used by Folder Sync to track which files were synced, their content hashes, folder layout and script list order (folderSyncKnown, resFolders, resScriptOrder, resMetaVersion).",
+    settings:
+        "Settings, schedules & UI (local storage)\n\n" +
+        "Your extension preferences (theme, editor options, network body capture cap, toast placement), scheduled tweak job definitions and run status, site rules and recent script error snapshots.",
+    orphans:
+        "Orphaned script storage (leftover resStore.* keys)\n\n" +
+        "Saved store data left behind by scripts that were previously deleted. No existing tweak reads these keys anymore, so they only take up space.\n\n" +
+        "Click 'Prune caches' to delete these leftovers safely without affecting active tweaks.",
+    logArchive:
+        "Saved log archive (IndexedDB: tangitweak-log)\n\n" +
+        "Historical tweak console log lines written to disk in IndexedDB so you can still inspect past logs after the background worker or browser restarts.\n\n" +
+        "Click 'Clear logs' to wipe this archive.",
+    analyzeCache:
+        "Compile analyze cache (resAnalyzeCache in local storage)\n\n" +
+        "Cached results from parsing and analyzing your scripts so TangiTweak does not have to re-analyze unchanged scripts on extension reload or when the background worker wakes up.\n\n" +
+        "Stored in chrome.storage.local and safely rebuildable. Click 'Prune caches' to clear it.",
+    sessionStores:
+        "Live store snapshots (ttStores.* in session storage)\n\n" +
+        "Temporary backups of active tab-scoped and page-scoped ctx.store data mirrored into session storage so they survive when Chrome suspends the background service worker.\n\n" +
+        "Counts toward Chrome's 10 MB session limit and clears automatically when the browser closes.",
+    sessionOther:
+        "Session runtime state (session storage)\n\n" +
+        "Small temporary state tracking currently connected tabs and pages (ttPages), queued and displayed toasts (ttToastQueue, ttToastShown), tab badge counts and active dynamic site-rule state (ttRulesState).",
+    liveStores:
+        "Live stores in memory (RAM)\n\n" +
+        "Active ctx.store objects (global, tab and page scopes) currently loaded in RAM inside the background worker so running tweaks can read and update them instantly.",
+    network:
+        "Network capture buffer (RAM)\n\n" +
+        "Recent HTTP requests, headers and captured request/response bodies held in memory for the Editor's Network panel. Grows with browsing traffic and the 'Body capture' size limit in Network settings.\n\n" +
+        "Click 'Clear network' to free this memory immediately.",
+    logs:
+        "Log & debug buffers (RAM)\n\n" +
+        "Recent tweak console logs (ctx.log) and internal extension diagnostic trace lines kept in memory for the Logs view and diagnostics export.\n\n" +
+        "Click 'Clear logs' to empty these buffers.",
+};
+
+const STORAGE_COLUMN_TIPS = {
+    name:
+        "TangiTweak bundle or standalone script.\n\n" +
+        "A bundle groups an entry script together with its helper modules and folder data files so you can see the whole tweak's footprint in one row. Click any row to expand its detailed breakdown, or click this header to sort alphabetically.",
+    code:
+        "Code size (local storage)\n\n" +
+        "Total size of all scripts and helper modules in this TangiTweak saved on disk in chrome.storage.local (source code plus metadata). Click to sort by code size.",
+    files:
+        "Data files size (local storage)\n\n" +
+        "Total size of non-script files inside this TangiTweak's folder (such as package.json, JSON data, markdown or text assets) saved on disk in chrome.storage.local. Click to sort by file size.",
+    stores:
+        "Persistent stores size (local storage)\n\n" +
+        "Data saved permanently on disk by this TangiTweak: global ctx.store values, saved parameter overrides (ctx.params) and overlay/layer settings. Survives browser restarts. Click to sort by persistent store size.",
+    memory:
+        "Runtime memory & session cache\n\n" +
+        "Combined live footprint for this TangiTweak: its active ctx.store objects in background RAM plus its session store snapshots in Chrome's 10 MB session storage. Click to sort by memory/session usage.",
+    total:
+        "Direct total footprint\n\n" +
+        "Sum of Code + Files + Stores + Mem for this TangiTweak.\n\n" +
+        "Shared npm packages are intentionally excluded from this column so they are not double-counted across multiple tweaks; expand a row to see how much shared npm cache it references. Click to sort by total size.",
+} as const;
+
+const STORAGE_DETAIL_TIPS = {
+    scripts:
+        "Scripts in this TangiTweak (local storage)\n\n" +
+        "Count and total size of the entry script and any helper modules belonging to this tweak, saved permanently in chrome.storage.local.",
+    files:
+        "Data files in this TangiTweak (local storage)\n\n" +
+        "Count and total size of non-script files inside this tweak's folder (package.json, JSON, markdown, CSS, text), saved permanently in chrome.storage.local.",
+    diskStores:
+        "Disk stores, params & cache (local storage)\n\n" +
+        "Permanent data saved on disk for this tweak: global-scoped ctx.store values (resStore.*), saved parameter overrides (resParams), overlay/layer settings (resScriptLayers) and its cached compile analysis (resAnalyzeCache). Survives browser restarts and extension reloads.",
+    liveStores:
+        "Live stores in RAM\n\n" +
+        "Active ctx.store data currently loaded in background worker memory for this tweak, broken down by scope:\n" +
+        "• global: shared across all tabs and saved to disk\n" +
+        "• tab: lives as long as a specific browser tab is open\n" +
+        "• page: lives for a single page load",
+    session:
+        "Session snapshots (chrome.storage.session)\n\n" +
+        "Temporary data kept in Chrome's 10 MB session storage for this tweak: session backups of active tab/page stores (ttStores.*) so they survive worker sleep.",
+    sharedNpm:
+        "Shared npm package cache (referenced, not added to Total)\n\n" +
+        "Combined size of cached npm package code and TypeScript .d.ts typings used by this tweak's imports. Because multiple tweaks can share the same package version, it is counted once globally under Package cache / Package typings rather than added to each tweak's Total.",
+} as const;
+
+const ACTIVITY_COLUMN_TIPS = {
+    name:
+        "TangiTweak running in one or more open tabs.\n\n" +
+        "Collected live on demand across open tabs (no background polling). Click a row to inspect CPU breakdown by work type, active handles and per-tab numbers.",
+    recent:
+        "CPU time in the last 60 seconds (rolling window)\n\n" +
+        "Total synchronous JS time attributed to this tweak across all open tabs over the last minute. Highlights amber above 50 ms and red above 250 ms. Click to sort.",
+    peak:
+        "Peak single synchronous call\n\n" +
+        "Longest single uninterrupted call recorded for this tweak. Calls over 50 ms can cause visible frame drops or input lag on the page. Click to sort.",
+    total:
+        "Total CPU time since the tab loaded\n\n" +
+        "Cumulative synchronous JS time attributed to this tweak across currently open tabs since each frame loaded. Click to sort.",
+    dom:
+        "Injected DOM elements & CSS\n\n" +
+        "Live DOM elements currently inside this tweak's ctx.mount containers across open tabs (plus injected ctx.style sheets when expanded). Click to sort.",
+    handles:
+        "Active page handles\n\n" +
+        "Count of live timers (setTimeout/setInterval/rAF), MutationObservers, ctx.elements/ctx.mount watchers and ctx.patch hooks currently active across open tabs. High or climbing counts can indicate a leak. Click to sort.",
+} as const;
+
+const ACTIVITY_DETAIL_TIPS = {
+    setup: "Time spent running the tweak's onPage/onSite setup and lifecycle callbacks.",
+    dom: "Time spent syncing ctx.elements and ctx.mount selectors and callbacks.",
+    patch: "Exclusive time spent inside ctx.patch wrappers (excluding time spent inside the page's original function).",
+    timer: "Time spent inside setTimeout, setInterval and requestAnimationFrame callbacks (tracked for onPage scripts).",
+    observer: "Time spent inside MutationObserver callbacks (tracked for onPage scripts).",
+    mounts: "Live ctx.mount slots and total DOM elements inside them across open tabs.",
+    styles: "Live ctx.style stylesheets and total CSS bytes across open tabs.",
+    watchers: "Active ctx.elements/ctx.mount watchers and ctx.patch hooks currently attached.",
+    timers: "Live setTimeout, setInterval, requestAnimationFrame and MutationObserver handles (tracked for onPage scripts).",
+} as const;
+
+type ActivitySort = "name" | "recent" | "peak" | "total" | "dom" | "handles";
+
+function readPageHeap(): HeapUsage | null {
+    const m = (performance as any)?.memory;
+    if (!m || typeof m.usedJSHeapSize !== "number") return null;
+    return { used: m.usedJSHeapSize, total: m.totalJSHeapSize, limit: m.jsHeapSizeLimit };
+}
+
+function queryStorageUsage(msg: { type: "getStorageUsage" } | { type: "cleanupStorage"; action: CleanupAction }): Promise<StorageUsageReport> {
+    return new Promise((resolve, reject) => {
+        chrome.runtime.sendMessage(msg, (res) => {
+            if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+            if (!res || res.error) return reject(new Error(res?.error || "Could not read storage usage"));
+            resolve(res.report as StorageUsageReport);
+        });
+    });
+}
+
+function queryPageMetrics(): Promise<PageMetricsReport> {
+    return new Promise((resolve, reject) => {
+        chrome.runtime.sendMessage({ type: "getPageMetrics" }, (res) => {
+            if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+            if (!res || res.error) return reject(new Error(res?.error || "Could not collect page activity"));
+            resolve(res.report as PageMetricsReport);
+        });
+    });
+}
+
+function StorageMemory({ open }: { open: boolean }) {
+    const [report, setReport] = useState<StorageUsageReport | null>(null);
+    const [activity, setActivity] = useState<PageMetricsReport | null>(null);
+    const [uiHeap, setUiHeap] = useState<HeapUsage | null>(null);
+    const [busy, setBusy] = useState<string | null>(null);
+    const [error, setError] = useState("");
+    const [tab, setTab] = useState<"global" | "tweaks" | "activity">("global");
+    const [sort, setSort] = useState<TweakSort>("total");
+    const [actSort, setActSort] = useState<ActivitySort>("recent");
+    const [filter, setFilter] = useState("");
+    const [expanded, setExpanded] = useState<string | null>(null);
+
+    const refresh = () => {
+        setBusy("refresh");
+        setError("");
+        void Promise.all([
+            queryStorageUsage({ type: "getStorageUsage" }),
+            queryPageMetrics().catch(() => null),
+        ])
+            .then(([r, act]) => {
+                setReport(r);
+                if (act) setActivity(act);
+                setUiHeap(readPageHeap());
+            })
+            .catch((e) => setError(String(e?.message || e)))
+            .finally(() => setBusy(null));
+    };
+
+    const runCleanup = (action: CleanupAction) => {
+        setBusy(action);
+        setError("");
+        void queryStorageUsage({ type: "cleanupStorage", action })
+            .then((r) => {
+                setReport(r);
+                setUiHeap(readPageHeap());
+            })
+            .catch((e) => setError(String(e?.message || e)))
+            .finally(() => setBusy(null));
+    };
+
+    useEffect(() => {
+        if (open) refresh();
+    }, [open]);
+
+    const s = report?.summary;
+    const sessionPct = s && s.sessionQuota > 0 ? Math.min(100, (s.sessionBytes / s.sessionQuota) * 100) : 0;
+    const sessionLevel = sessionPct >= 90 ? "err" : sessionPct >= 70 ? "warn" : "";
+
+    const renderGroup = (title: string, groupTip: string, items: UsageBucket[]) => {
+        const total = items.reduce((n, i) => n + i.bytes, 0);
+        const max = Math.max(1, ...items.map((i) => i.bytes));
+        return (
+            <div className="storage-group" key={title}>
+                <div className="storage-group-head">
+                    <span className="storage-tip-label" title={groupTip}>{title}</span>
+                    <span className="mono">{formatBytes(total)}</span>
+                </div>
+                {items.map((item) => {
+                    const pct = item.bytes > 0 ? Math.max(2, Math.round((item.bytes / max) * 100)) : 0;
+                    const tip = STORAGE_BUCKET_TIPS[item.id] ?? item.label;
+                    return (
+                        <div className={`storage-row${item.warn ? " warn" : ""}`} key={item.id}>
+                            <span className="storage-row-name"><span className="storage-tip-label" title={tip}>{item.label}</span></span>
+                            <span className="storage-row-detail muted">{item.detail}</span>
+                            <span className="storage-bar-track" aria-hidden="true">
+                                <span className={`storage-bar-fill${item.warn ? " warn" : ""}`} style={{ width: `${pct}%` }} />
+                            </span>
+                            <span className="storage-row-size mono">{formatBytes(item.bytes)}</span>
+                        </div>
+                    );
+                })}
+            </div>
+        );
+    };
+
+    const q = filter.trim().toLowerCase();
+    const tweaks = (report?.tweaks ?? [])
+        .filter((t) => !q || t.name.toLowerCase().includes(q))
+        .slice()
+        .sort((a, b) => {
+            if (sort === "name") return a.name.localeCompare(b.name);
+            const val = (t: TweakUsage) =>
+                sort === "code" ? t.codeBytes : sort === "files" ? t.filesBytes : sort === "stores" ? t.storeDiskBytes : sort === "memory" ? t.storeMemBytes + t.sessionBytes : t.totalBytes;
+            return val(b) - val(a) || a.name.localeCompare(b.name);
+        });
+    const maxTweak = Math.max(1, ...tweaks.map((t) => t.totalBytes));
+    const actTweaks = (activity?.tweaks ?? [])
+        .filter((t) => !q || t.name.toLowerCase().includes(q))
+        .slice()
+        .sort((a, b) => {
+            if (actSort === "name") return a.name.localeCompare(b.name);
+            const val = (t: TweakPageMetrics) =>
+                actSort === "peak" ? t.peakMs : actSort === "total" ? t.totalMs : actSort === "dom" ? t.domNodes : actSort === "handles" ? t.activeHandles : t.recentMs;
+            return val(b) - val(a) || b.totalMs - a.totalMs || a.name.localeCompare(b.name);
+        });
+    const maxActCpu = Math.max(1, ...actTweaks.map((t) => t.recentMs || t.totalMs));
+
+    return (
+        <section id="settings-sec-storage" className="settings-section">
+            <div className="storage-head">
+                <h3>Storage &amp; memory</h3>
+                <div className="setting-inline">
+                    <button id="btn-storage-refresh" disabled={!!busy} title="Re-measure local storage, session storage, IndexedDB log archive, live background buffers and current JS heap usage right now." onClick={refresh}>{busy === "refresh" ? "Refreshing…" : "Refresh"}</button>
+                    <button id="btn-storage-prune" disabled={!!busy || !report} title="Safely clears rebuildable and leftover data without touching your tweaks or their active stores: removes the compile analyze cache, prunes cached npm packages and typings no longer imported by any script and deletes orphaned storage left behind by deleted scripts." onClick={() => runCleanup("caches")}>
+                        {busy === "caches" ? "Pruning…" : "Prune caches"}
+                    </button>
+                    <button id="btn-storage-clear-logs" disabled={!!busy || !report?.counts.logLines} title="Empties the in-memory runtime log buffer, internal debug trace buffer and saved IndexedDB log archive. Your tweaks and settings are untouched." onClick={() => runCleanup("logs")}>
+                        {busy === "logs" ? "Clearing…" : "Clear logs"}
+                    </button>
+                    <button id="btn-storage-clear-net" disabled={!!busy || !report?.counts.networkEntries} title="Clears all captured HTTP requests and bodies currently held in memory for the Editor's Network panel." onClick={() => runCleanup("network")}>
+                        {busy === "network" ? "Clearing…" : "Clear network"}
+                    </button>
+                </div>
+            </div>
+            {error && <p className="setting-help error">{error}</p>}
+            {!report && !error && <p className="muted">Measuring storage and memory…</p>}
+            {report && s && (
+                <>
+                    <div className="storage-cards" id="storage-overview">
+                        <div className="storage-card">
+                            <span className="storage-card-label storage-tip-label" title={STORAGE_OVERVIEW_TIPS.local}>Local storage</span>
+                            <span className="storage-card-val mono">{formatBytes(s.localBytes)}</span>
+                            <span className="storage-card-sub muted">{s.idbBytes > 0 ? `+ ${formatBytes(s.idbBytes)} log archive` : "chrome.storage.local"}</span>
+                        </div>
+                        <div className="storage-card">
+                            <span className="storage-card-label storage-tip-label" title={STORAGE_OVERVIEW_TIPS.session}>Session storage</span>
+                            <span className="storage-card-val mono">{formatBytes(s.sessionBytes)}</span>
+                            <span className="storage-meter" aria-hidden="true">
+                                <span className={`storage-meter-fill ${sessionLevel}`} style={{ width: `${sessionPct}%` }} />
+                            </span>
+                            <span className="storage-card-sub muted">{Math.round(sessionPct)}% of {formatBytes(s.sessionQuota)} limit</span>
+                        </div>
+                        <div className="storage-card">
+                            <span className="storage-card-label storage-tip-label" title={STORAGE_OVERVIEW_TIPS.buffers}>Live buffers</span>
+                            <span className="storage-card-val mono">{formatBytes(s.memoryBytes)}</span>
+                            <span className="storage-card-sub muted">stores, network &amp; logs</span>
+                        </div>
+                        <div className="storage-card">
+                            <span className="storage-card-label storage-tip-label" title={uiHeap || s.bgHeap ? STORAGE_OVERVIEW_TIPS.heap : STORAGE_OVERVIEW_TIPS.origin}>{uiHeap || s.bgHeap ? "JS heap" : "Origin quota"}</span>
+                            <span className="storage-card-val mono">
+                                {uiHeap || s.bgHeap ? formatBytes((uiHeap?.used ?? 0) + (s.bgHeap?.used ?? 0)) : s.originUsage !== null ? formatBytes(s.originUsage) : "—"}
+                            </span>
+                            <span className="storage-card-sub muted">
+                                {uiHeap && s.bgHeap
+                                    ? `Editor ${formatBytes(uiHeap.used)} · BG ${formatBytes(s.bgHeap.used)}`
+                                    : uiHeap
+                                      ? `Editor (${formatBytes(uiHeap.limit)} limit)`
+                                      : s.bgHeap
+                                        ? `Background (${formatBytes(s.bgHeap.limit)} limit)`
+                                        : s.originQuota !== null
+                                          ? `of ${formatBytes(s.originQuota)}`
+                                          : "unavailable"}
+                            </span>
+                        </div>
+                    </div>
+
+                    <div className="storage-subbar">
+                        <div className="storage-tabs" role="tablist" aria-label="Storage breakdown view">
+                            <button role="tab" aria-selected={tab === "global"} className={tab === "global" ? "active" : undefined} title="Shows storage and memory broken down by system category across the whole extension (all tweaks combined plus shared npm caches, settings, logs and network)." onClick={() => setTab("global")}>
+                                Global
+                            </button>
+                            <button role="tab" aria-selected={tab === "tweaks"} className={tab === "tweaks" ? "active" : undefined} title="Shows how much storage and memory each individual TangiTweak bundle is using so you can spot large code, data files, stores or runtime memory." onClick={() => setTab("tweaks")}>
+                                Per TangiTweak ({report.tweaks.length})
+                            </button>
+                            <button role="tab" aria-selected={tab === "activity"} className={tab === "activity" ? "active" : undefined} title="Shows live per-TangiTweak CPU time, peak jank, injected DOM nodes and active timers/observers across currently open tabs." onClick={() => setTab("activity")}>
+                                Page activity ({activity?.tweaks.length ?? 0})
+                            </button>
+                        </div>
+                        {(tab === "tweaks" || tab === "activity") && (
+                            <input
+                                id="storage-tweak-filter"
+                                className="storage-filter"
+                                type="text"
+                                value={filter}
+                                onChange={(e) => setFilter(e.target.value)}
+                                placeholder="Filter tweaks…"
+                                aria-label="Filter tweaks"
+                            />
+                        )}
+                    </div>
+
+                    {tab === "global" ? (
+                        <div className="storage-global">
+                            {renderGroup("Persistent storage", STORAGE_GROUP_TIPS.storage, report.global.filter((g) => g.kind === "storage"))}
+                            {renderGroup("Session cache & state (10 MB MV3 quota)", STORAGE_GROUP_TIPS.session, report.global.filter((g) => g.kind === "session"))}
+                            {renderGroup("Runtime memory buffers", STORAGE_GROUP_TIPS.memory, report.global.filter((g) => g.kind === "memory"))}
+                        </div>
+                    ) : tab === "activity" ? (
+                        <div className="storage-tweaks">
+                            {!activity ? (
+                                <p className="muted">Collecting live page activity…</p>
+                            ) : !actTweaks.length ? (
+                                <p className="muted">
+                                    {activity.tweaks.length
+                                        ? "No tweaks match that filter."
+                                        : `No active page scripts reporting across ${activity.tabCount} open ${activity.tabCount === 1 ? "tab" : "tabs"}. Open or reload a tab running an onPage/onSite tweak, then click Refresh.`}
+                                </p>
+                            ) : (
+                                <table className="storage-table">
+                                    <thead>
+                                        <tr>
+                                            <th><button className={`storage-sort${actSort === "name" ? " active" : ""}`} title={ACTIVITY_COLUMN_TIPS.name} onClick={() => setActSort("name")}>TangiTweak</button></th>
+                                            <th className="num"><button className={`storage-sort${actSort === "recent" ? " active" : ""}`} title={ACTIVITY_COLUMN_TIPS.recent} onClick={() => setActSort("recent")}>60s CPU</button></th>
+                                            <th className="num"><button className={`storage-sort${actSort === "peak" ? " active" : ""}`} title={ACTIVITY_COLUMN_TIPS.peak} onClick={() => setActSort("peak")}>Peak</button></th>
+                                            <th className="num"><button className={`storage-sort${actSort === "total" ? " active" : ""}`} title={ACTIVITY_COLUMN_TIPS.total} onClick={() => setActSort("total")}>Total CPU</button></th>
+                                            <th className="num"><button className={`storage-sort${actSort === "dom" ? " active" : ""}`} title={ACTIVITY_COLUMN_TIPS.dom} onClick={() => setActSort("dom")}>DOM</button></th>
+                                            <th className="num"><button className={`storage-sort${actSort === "handles" ? " active" : ""}`} title={ACTIVITY_COLUMN_TIPS.handles} onClick={() => setActSort("handles")}>Handles</button></th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {actTweaks.map((t) => {
+                                            const openRow = expanded === `act:${t.id}`;
+                                            const barVal = t.recentMs || t.totalMs;
+                                            const pct = barVal > 0 ? Math.max(2, Math.round((barVal / maxActCpu) * 100)) : 0;
+                                            const cpuLevel = t.recentMs >= 250 ? " err" : t.recentMs >= 50 ? " warn" : "";
+                                            const peakLevel = t.peakMs >= 100 ? " err" : t.peakMs >= 50 ? " warn" : "";
+                                            const rowTip =
+                                                `${t.name}\n\n` +
+                                                `Running on ${t.tabCount} ${t.tabCount === 1 ? "tab" : "tabs"} (${t.frameCount} ${t.frameCount === 1 ? "frame" : "frames"}).\n` +
+                                                `Last 60s CPU: ${formatMs(t.recentMs)} (${t.recentCalls} calls). Peak call: ${formatMs(t.peakMs)}.\n` +
+                                                `Click to expand CPU breakdown and per-tab stats.`;
+                                            return (
+                                                <Fragment key={t.id}>
+                                                    <tr className={`storage-tweak-row${openRow ? " open" : ""}`} onClick={() => setExpanded(openRow ? null : `act:${t.id}`)}>
+                                                        <td className="storage-tweak-name">
+                                                            <div className="storage-tweak-title">
+                                                                <span className="storage-chev">{openRow ? "▾" : "▸"}</span>
+                                                                <span className="storage-tweak-label" title={rowTip}>{t.name}</span>
+                                                                <span className="storage-pill">{t.tabCount} {t.tabCount === 1 ? "tab" : "tabs"}</span>
+                                                            </div>
+                                                            <div className="storage-mini-bar" aria-hidden="true">
+                                                                <span className={cpuLevel.trim() || undefined} style={{ width: `${pct}%` }} />
+                                                            </div>
+                                                        </td>
+                                                        <td className={`num mono strong${cpuLevel}`}>{formatMs(t.recentMs)}</td>
+                                                        <td className={`num mono${peakLevel}`}>{formatMs(t.peakMs)}</td>
+                                                        <td className="num mono">{formatMs(t.totalMs)}</td>
+                                                        <td className="num mono">{t.domNodes}</td>
+                                                        <td className="num mono">{t.activeHandles}</td>
+                                                    </tr>
+                                                    {openRow && (
+                                                        <tr className="storage-detail-row">
+                                                            <td colSpan={6}>
+                                                                <div className="storage-detail-grid">
+                                                                    <span><span className="storage-tip-label" title={ACTIVITY_DETAIL_TIPS.setup}>Setup</span>: <strong>{formatMs(t.byKind.setup)}</strong> ({t.callsByKind.setup} calls)</span>
+                                                                    <span><span className="storage-tip-label" title={ACTIVITY_DETAIL_TIPS.dom}>DOM / mounts</span>: <strong>{formatMs(t.byKind.dom)}</strong> ({t.callsByKind.dom} calls)</span>
+                                                                    <span><span className="storage-tip-label" title={ACTIVITY_DETAIL_TIPS.patch}>ctx.patch</span>: <strong>{formatMs(t.byKind.patch)}</strong> ({t.callsByKind.patch} calls)</span>
+                                                                    <span><span className="storage-tip-label" title={ACTIVITY_DETAIL_TIPS.timer}>Timers / rAF</span>: <strong>{formatMs(t.byKind.timer)}</strong> ({t.callsByKind.timer} calls)</span>
+                                                                    <span><span className="storage-tip-label" title={ACTIVITY_DETAIL_TIPS.observer}>Observers</span>: <strong>{formatMs(t.byKind.observer)}</strong> ({t.callsByKind.observer} calls)</span>
+                                                                    <span><span className="storage-tip-label" title={ACTIVITY_DETAIL_TIPS.mounts}>Mounts</span>: <strong>{t.mounts}</strong> ({t.domNodes} DOM nodes)</span>
+                                                                    <span><span className="storage-tip-label" title={ACTIVITY_DETAIL_TIPS.styles}>Styles</span>: <strong>{t.styles}</strong> ({formatBytes(t.styleBytes)})</span>
+                                                                    <span><span className="storage-tip-label" title={ACTIVITY_DETAIL_TIPS.watchers}>Watchers &amp; patches</span>: <strong>{t.watchers}</strong> watchers · <strong>{t.patches}</strong> patches</span>
+                                                                    <span><span className="storage-tip-label" title={ACTIVITY_DETAIL_TIPS.timers}>Timers &amp; observers</span>: <strong>{t.timeouts + t.intervals + t.rafs}</strong> timers ({t.intervals} interval, {t.rafs} rAF) · <strong>{t.observers}</strong> observers</span>
+                                                                </div>
+                                                                {t.tabs.length > 0 && (
+                                                                    <div className="storage-activity-tabs">
+                                                                        {t.tabs.slice(0, 6).map((tb) => (
+                                                                            <div className="storage-activity-tab" key={tb.tabId}>
+                                                                                <span className="storage-activity-tab-title" title={tb.url || tb.title}>{tb.title}</span>
+                                                                                <span className="mono muted">60s {formatMs(tb.recentMs)} · peak {formatMs(tb.peakMs)} · {tb.domNodes} DOM · {tb.activeHandles} handles</span>
+                                                                            </div>
+                                                                        ))}
+                                                                    </div>
+                                                                )}
+                                                            </td>
+                                                        </tr>
+                                                    )}
+                                                </Fragment>
+                                            );
+                                        })}
+                                    </tbody>
+                                </table>
+                            )}
+                            <p className="setting-help">
+                                Snapshot across {activity?.tabCount ?? 0} open {activity?.tabCount === 1 ? "tab" : "tabs"} ({activity?.frameCount ?? 0} {activity?.frameCount === 1 ? "frame" : "frames"}). Click Refresh to re-measure; nothing is polled in the background.
+                            </p>
+                        </div>
+                    ) : (
+                        <div className="storage-tweaks">
+                            {!tweaks.length ? (
+                                <p className="muted">{report.tweaks.length ? "No tweaks match that filter." : "No tweaks installed yet."}</p>
+                            ) : (
+                                <table className="storage-table">
+                                    <thead>
+                                        <tr>
+                                            <th><button className={`storage-sort${sort === "name" ? " active" : ""}`} title={STORAGE_COLUMN_TIPS.name} onClick={() => setSort("name")}>TangiTweak</button></th>
+                                            <th className="num"><button className={`storage-sort${sort === "code" ? " active" : ""}`} title={STORAGE_COLUMN_TIPS.code} onClick={() => setSort("code")}>Code</button></th>
+                                            <th className="num"><button className={`storage-sort${sort === "files" ? " active" : ""}`} title={STORAGE_COLUMN_TIPS.files} onClick={() => setSort("files")}>Files</button></th>
+                                            <th className="num"><button className={`storage-sort${sort === "stores" ? " active" : ""}`} title={STORAGE_COLUMN_TIPS.stores} onClick={() => setSort("stores")}>Stores</button></th>
+                                            <th className="num"><button className={`storage-sort${sort === "memory" ? " active" : ""}`} title={STORAGE_COLUMN_TIPS.memory} onClick={() => setSort("memory")}>Mem</button></th>
+                                            <th className="num"><button className={`storage-sort${sort === "total" ? " active" : ""}`} title={STORAGE_COLUMN_TIPS.total} onClick={() => setSort("total")}>Total</button></th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {tweaks.map((t) => {
+                                            const mem = t.storeMemBytes + t.sessionBytes;
+                                            const openRow = expanded === t.id;
+                                            const pct = t.totalBytes > 0 ? Math.max(2, Math.round((t.totalBytes / maxTweak) * 100)) : 0;
+                                            const storeSummary = [
+                                                t.stores.global ? `${t.stores.global} global` : "",
+                                                t.stores.tab ? `${t.stores.tab} tab` : "",
+                                                t.stores.page ? `${t.stores.page} page` : "",
+                                            ]
+                                                .filter(Boolean)
+                                                .join(", ");
+                                            const rowTip =
+                                                t.id === "__unbundled__"
+                                                    ? "Unbundled data files\n\nLoose data files saved in chrome.storage.local that do not live inside any TangiTweak bundle folder. Click to see file count and size."
+                                                    : `${t.name}${t.enabled ? "" : " (disabled)"}\n\n` +
+                                                      `Includes ${t.scriptCount} ${t.scriptCount === 1 ? "script" : "scripts"} and ${t.fileCount} data ${t.fileCount === 1 ? "file" : "files"}. ` +
+                                                      `Direct footprint is ${formatBytes(t.totalBytes)} (Code + Files + Disk stores + Runtime memory & session cache).` +
+                                                      (t.sharedPackageCount ? ` Also references ${t.sharedPackageCount} shared npm ${t.sharedPackageCount === 1 ? "package" : "packages"} (${formatBytes(t.sharedPackageBytes)}, counted once under Global).` : "") +
+                                                      "\n\nClick row to expand or collapse details.";
+                                            return (
+                                                <Fragment key={t.id}>
+                                                    <tr className={`storage-tweak-row${openRow ? " open" : ""}${!t.enabled && t.id !== "__unbundled__" ? " off" : ""}`} onClick={() => setExpanded(openRow ? null : t.id)}>
+                                                        <td className="storage-tweak-name">
+                                                            <div className="storage-tweak-title">
+                                                                <span className="storage-chev">{openRow ? "▾" : "▸"}</span>
+                                                                <span className="storage-tweak-label" title={rowTip}>{t.name}</span>
+                                                                {!t.enabled && t.id !== "__unbundled__" && <span className="storage-pill">off</span>}
+                                                            </div>
+                                                            <div className="storage-mini-bar" aria-hidden="true">
+                                                                <span style={{ width: `${pct}%` }} />
+                                                            </div>
+                                                        </td>
+                                                        <td className="num mono">{formatBytes(t.codeBytes)}</td>
+                                                        <td className="num mono">{formatBytes(t.filesBytes)}</td>
+                                                        <td className="num mono">{formatBytes(t.storeDiskBytes)}</td>
+                                                        <td className="num mono">{formatBytes(mem)}</td>
+                                                        <td className="num mono strong">{formatBytes(t.totalBytes)}</td>
+                                                    </tr>
+                                                    {openRow && (
+                                                        <tr className="storage-detail-row">
+                                                            <td colSpan={6}>
+                                                                <div className="storage-detail-grid">
+                                                                    <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.scripts}>Scripts</span>: <strong>{t.scriptCount}</strong> ({formatBytes(t.codeBytes)})</span>
+                                                                    <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.files}>Data files</span>: <strong>{t.fileCount}</strong> ({formatBytes(t.filesBytes)})</span>
+                                                                    <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.diskStores}>Disk stores &amp; params</span>: <strong>{formatBytes(t.storeDiskBytes)}</strong></span>
+                                                                    <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.liveStores}>Live stores</span>: <strong>{formatBytes(t.storeMemBytes)}</strong>{storeSummary ? ` (${storeSummary})` : ""}</span>
+                                                                    <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.session}>Session cache &amp; snapshots</span>: <strong>{formatBytes(t.sessionBytes)}</strong></span>
+                                                                    <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.sharedNpm}>Shared npm cache</span>: <strong>{formatBytes(t.sharedPackageBytes)}</strong>{t.sharedPackageCount ? ` (${t.sharedPackageCount} pkg, shared)` : ""}</span>
+                                                                </div>
+                                                            </td>
+                                                        </tr>
+                                                    )}
+                                                </Fragment>
+                                            );
+                                        })}
+                                    </tbody>
+                                </table>
+                            )}
+                            <p className="setting-help">Hover any underlined label or column header for an explanation. Click a TangiTweak to inspect its breakdown.</p>
+                        </div>
+                    )}
+                    {tab === "global" && <p className="setting-help">Hover any underlined label for a plain-English explanation of what it stores.</p>}
+                </>
+            )}
         </section>
     );
 }

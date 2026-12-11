@@ -1,0 +1,152 @@
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { DATA_FILES_KEY } from "../src/background/engine/dataFiles";
+import { PACKAGE_MODULES_KEY, PACKAGE_TYPINGS_KEY } from "../src/shared/packageImports";
+
+function makeArea(initial: Record<string, any> = {}, quota?: number) {
+    const store: Record<string, any> = { ...initial };
+    return {
+        store,
+        area: {
+            ...(quota ? { QUOTA_BYTES: quota } : {}),
+            get(keys: any, cb?: (d: any) => void) {
+                let out: Record<string, any>;
+                if (keys === null || keys === undefined) out = { ...store };
+                else if (typeof keys === "string") out = keys in store ? { [keys]: store[keys] } : {};
+                else if (Array.isArray(keys)) {
+                    out = {};
+                    for (const k of keys) if (k in store) out[k] = store[k];
+                } else {
+                    out = { ...keys };
+                    for (const k of Object.keys(keys)) if (k in store) out[k] = store[k];
+                }
+                if (cb) {
+                    cb(out);
+                    return;
+                }
+                return Promise.resolve(out);
+            },
+            set(items: Record<string, any>, cb?: () => void) {
+                Object.assign(store, items);
+                if (cb) {
+                    cb();
+                    return;
+                }
+                return Promise.resolve();
+            },
+            remove(keys: string | string[], cb?: () => void) {
+                for (const k of Array.isArray(keys) ? keys : [keys]) delete store[k];
+                if (cb) {
+                    cb();
+                    return;
+                }
+                return Promise.resolve();
+            },
+        },
+    };
+}
+
+describe("storageUsage", () => {
+    let local: ReturnType<typeof makeArea>;
+    let session: ReturnType<typeof makeArea>;
+
+    beforeEach(() => {
+        vi.resetModules();
+        const pkgJson = JSON.stringify({
+            name: "alpha-tweak",
+            dependencies: { tangitweak: "^0.43.0", dayjs: "1.11.13" },
+        });
+        const dayjsUrl = "https://unpkg.com/dayjs@1.11.13";
+        local = makeArea({
+            resScripts: {
+                s1: { id: "s1", code: `import dayjs from "dayjs";\nimport { x } from "./helper";\nexport default x;`, enabled: true, createdAt: 1, updatedAt: 1, error: null, meta: { name: "alpha/index", active: true, routes: [] } },
+                s2: { id: "s2", code: `export const x = "${"a".repeat(400)}";`, enabled: true, createdAt: 1, updatedAt: 1, error: null, meta: { name: "alpha/helper", active: false, routes: [] } },
+                s3: { id: "s3", code: `console.log("standalone");`, enabled: false, createdAt: 1, updatedAt: 1, error: null, meta: { name: "beta", active: false, routes: [] } },
+            },
+            resScriptOrder: ["s1", "s2", "s3"],
+            [DATA_FILES_KEY]: {
+                d1: { id: "d1", path: "alpha/package.json", text: pkgJson, savedAt: 1 },
+                d2: { id: "d2", path: "alpha/data.json", text: JSON.stringify({ payload: "z".repeat(600) }), savedAt: 1 },
+                d3: { id: "d3", path: "loose.json", text: JSON.stringify({ loose: true }), savedAt: 1 },
+            },
+            "resStore.s1": { "$store:prefs": { theme: "dark", items: [1, 2, 3] } },
+            "resStore.deleted-id": { stale: "x".repeat(300) },
+            resParams: { s1: { limit: 10 } },
+            [PACKAGE_MODULES_KEY]: {
+                aliases: { [dayjsUrl]: `${dayjsUrl}/dayjs.min.js` },
+                modules: { [`${dayjsUrl}/dayjs.min.js`]: { js: "module.exports = {};", requires: {} } },
+            },
+            [PACKAGE_TYPINGS_KEY]: {
+                files: { "unpkg.com/dayjs@1.11.13/index.d.ts": "export default function dayjs(): any;" },
+                tops: { [dayjsUrl]: ["unpkg.com/dayjs@1.11.13/index.d.ts"] },
+            },
+            resAnalyzeCache: { s1: { closureSig: "abc", analyzed: { meta: { name: "alpha/index" }, paramDefs: {}, error: null, deps: [] } } },
+        });
+        session = makeArea(
+            {
+                "ttStores.s1": { v: 2, keys: ["prefs", "log@1.1.a"] },
+                "ttStores.s1.prefs": { rev: 1, data: { theme: "dark" } },
+                "ttStores.s1.log@1.1.a": { rev: 2, data: { payload: "y".repeat(500) } },
+                ttPages: { p1: { tabId: 1 } },
+            },
+            10 * 1024 * 1024
+        );
+        (globalThis as any).chrome = {
+            runtime: { lastError: undefined, getURL: (p: string) => `chrome-extension://test/${p}` },
+            storage: {
+                local: local.area,
+                session: session.area,
+                onChanged: { addListener: () => {} },
+            },
+            tabs: { query: (_q: any, cb: any) => cb([]) },
+        };
+    });
+
+    it("collects global and per-tweak storage/memory breakdown with shared package attribution", async () => {
+        const { collectStorageUsage } = await import("../src/background/storageUsage");
+        const report = await collectStorageUsage();
+
+        expect(report.summary.localBytes).toBeGreaterThan(0);
+        expect(report.summary.sessionBytes).toBeGreaterThan(0);
+        expect(report.summary.sessionQuota).toBe(10 * 1024 * 1024);
+        expect(report.counts.orphanStores).toBe(1);
+        expect(report.counts.orphanBytes).toBeGreaterThan(300);
+
+        // Global buckets cover persistent storage, session cache, and live memory
+        const orphanBucket = report.global.find((b) => b.id === "orphans");
+        expect(orphanBucket?.warn).toBe(true);
+        expect(report.global.find((b) => b.id === "analyzeCache")?.count).toBe(1);
+
+        // Per-tweak groups alpha/index + alpha/helper + alpha/*.json under "alpha-tweak"
+        const alpha = report.tweaks.find((t) => t.name === "alpha-tweak");
+        expect(alpha).toBeDefined();
+        expect(alpha!.scriptCount).toBe(2);
+        expect(alpha!.fileCount).toBe(2);
+        expect(alpha!.codeBytes).toBeGreaterThan(400);
+        expect(alpha!.filesBytes).toBeGreaterThan(600);
+        expect(alpha!.storeDiskBytes).toBeGreaterThan(0);
+        expect(alpha!.sessionBytes).toBeGreaterThan(500);
+        expect(alpha!.sharedPackageCount).toBe(1);
+        expect(alpha!.sharedPackageBytes).toBeGreaterThan(0);
+
+        const beta = report.tweaks.find((t) => t.name === "beta");
+        expect(beta).toBeDefined();
+        expect(beta!.enabled).toBe(false);
+
+        const unbundled = report.tweaks.find((t) => t.id === "__unbundled__");
+        expect(unbundled?.fileCount).toBe(1);
+
+        // Sorted largest-first
+        expect(report.tweaks[0].id).toBe(alpha!.id);
+    });
+
+    it("cleanupStorage('caches') clears analyze cache and orphaned script storage without touching active tweaks", async () => {
+        const { cleanupStorage } = await import("../src/background/storageUsage");
+        const after = await cleanupStorage("caches");
+
+        expect(after.counts.orphanStores).toBe(0);
+        expect(local.store["resStore.deleted-id"]).toBeUndefined();
+        expect(local.store["resStore.s1"]).toBeDefined();
+        expect(local.store.resAnalyzeCache).toBeUndefined();
+        expect(after.tweaks.find((t) => t.name === "alpha-tweak")?.storeDiskBytes).toBeGreaterThan(0);
+    });
+});

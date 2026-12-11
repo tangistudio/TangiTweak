@@ -19,6 +19,7 @@ import { hookSignature, notHot } from "./hotRefresh";
 import { HOST_ATTR, checkSelector, findElements, followIframes, type FrameEnd, type Watch, watch } from "./domElements";
 import { handlerLayer, layerRank, type Layer, type RouteMeta, type ScriptLayers } from "./route";
 import { keepOnTop, type TopLayer } from "./topLayer";
+import { PageMetricsTracker, type LiveFootprint, type PageMetricsSnapshot } from "./pageMetrics";
 
 export interface ReactDomClient {
     createRoot(el: Element): { render(node: unknown): void; unmount(): void };
@@ -46,12 +47,14 @@ export interface LifeOptions {
     iframes?: boolean;
     /** the script's place among the tweaks of this frame, for the order of `ctx.patch` chains (see {@link ScriptLife.setPlace}) */
     place?: PatchPlace;
-    /** a line for the script's log (a patch chain shared with other tweaks) */
-    log?: (level: "info" | "debug", msg: string) => void;
+    /** a line for the script's log (a patch chain shared with other tweaks, or a perf warning) */
+    log?: (level: "info" | "debug" | "warn", msg: string) => void;
     /** the life whose `ctx.iframes` made this one: its place is this one's */
     parent?: ScriptLife;
     /** handlers whose floating `ctx.mount` UI goes in the browser's top layer (debugger-safe overlays) */
     topLayer?: (h: string) => boolean;
+    /** shared per-script page metrics tracker (default: parent's tracker or a fresh one) */
+    metrics?: PageMetricsTracker;
 }
 
 /** A script's place among the tweaks of a frame: orders its links in shared `ctx.patch` chains. */
@@ -147,6 +150,8 @@ interface Link {
     life: ScriptLife;
     /** what the handler's last run made of it */
     impl: AnyFn;
+    /** timing trampoline that invokes `impl` and attributes exclusive wrapper time to `life.metrics` */
+    call: AnyFn;
     /** the `orig` its wrap gets: whatever sits below it in the chain when called */
     down: AnyFn;
     route?: PatchRoute;
@@ -174,7 +179,7 @@ function below(l: Link): AnyFn {
     for (const x of l.chain.links) {
         if (x === l) break;
         if (cmpLinks(x, l) >= 0) break;
-        inner = x.impl;
+        inner = x.call;
     }
     return inner;
 }
@@ -210,7 +215,7 @@ function chainAt(obj: any, prop: PropertyKey, name: string): Chain {
     if (typeof orig !== "function") throw new TypeError(`ctx.patch: ${name} isn't a function`);
     const c: Chain = { orig, fn: null as any, links: [], label: labelOf(obj, name) };
     // a Proxy keeps static constants/methods (e.g. WebSocket.OPEN), prototype, instanceof, name and length intact
-    c.fn = forwarder(orig, () => (c.links.length ? c.links[c.links.length - 1].impl : c.orig));
+    c.fn = forwarder(orig, () => (c.links.length ? c.links[c.links.length - 1].call : c.orig));
     obj[prop] = c.fn;
     if (obj[prop] !== c.fn) throw new TypeError(`ctx.patch: ${name} can't be replaced (read-only)`);
     if (!byProp) chains.set(obj, (byProp = new Map()));
@@ -315,7 +320,13 @@ interface ElementsOwner extends Owner {
 }
 /** autoRestore gives up after this many re-insertions in a second */
 const MAX_RESTORES = 20;
+const SLOW_HANDLER_MS = 100;
+const DOM_WINDOW_MS = 10_000;
+const DOM_BURST_CALLS = 200;
+const DOM_BURST_MS = 250;
+const DOM_WARN_COOLDOWN_MS = 30_000;
 
+const perfNow = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 const isAbort = (e: any) => e?.name === "AbortError";
 
 /** FNV-1a, for style keys */
@@ -341,8 +352,14 @@ export class ScriptLife {
     /** ctx.style elements, mirrored into each mount's shadow root */
     private readonly styles = new Map<string, { css: string; els: Element[] }>();
     private readonly slots = new Set<Slot>();
+    private readonly childLives = new Set<ScriptLife>();
+    readonly metrics: PageMetricsTracker;
     /** element targets of ctx.mount: a stable id each, so a mount there keeps its key */
     private readonly targetIds = new WeakMap<object, number>();
+    private domWinStart = 0;
+    private domCalls = 0;
+    private domMs = 0;
+    private domWarnedAt = 0;
     /** overlay anchors made `position: relative`: by how many mounts, and their own inline position */
     private readonly positioned = new WeakMap<Element, { n: number; prev: string }>();
     private nextTargetId = 0;
@@ -350,6 +367,50 @@ export class ScriptLife {
 
     constructor(private readonly o: LifeOptions) {
         this.myPlace = o.place;
+        this.metrics = o.metrics ?? (o.parent ? o.parent.metrics : new PageMetricsTracker());
+    }
+
+    /** True once `stop()` has been called. */
+    isStopped(): boolean {
+        return this.stopped;
+    }
+
+    /** On-demand snapshot of CPU timing and live DOM/CSS/handle footprint. */
+    metricsSnapshot(): PageMetricsSnapshot {
+        return this.metrics.snapshot(this.liveFootprint());
+    }
+
+    private liveFootprint(): LiveFootprint {
+        let mounts = this.slots.size;
+        let domNodes = 0;
+        for (const sl of this.slots) {
+            try {
+                domNodes += sl.container.querySelectorAll("*").length + 1;
+            } catch {}
+        }
+        let styles = this.styles.size;
+        let styleBytes = 0;
+        const enc = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+        for (const entry of this.styles.values()) {
+            styleBytes += enc ? enc.encode(entry.css).byteLength : entry.css.length;
+        }
+        let watchers = 0;
+        let patches = 0;
+        for (const [k, o] of this.owners) {
+            if (k.startsWith("patch:")) patches++;
+            else if (k.startsWith("elements:")) watchers++;
+            else if (k.startsWith("mount:") && (o as MountOwner).watch) watchers++;
+        }
+        for (const child of this.childLives) {
+            const cf = child.liveFootprint();
+            mounts += cf.mounts;
+            domNodes += cf.domNodes;
+            styles += cf.styles;
+            styleBytes += cf.styleBytes;
+            watchers += cf.watchers;
+            patches += cf.patches;
+        }
+        return { mounts, domNodes, styles, styleBytes, watchers, patches };
     }
 
     /** the script's place now (a `ctx.iframes` life: its parent's) */
@@ -406,13 +467,22 @@ export class ScriptLife {
         };
         const run: Run = { h, route, gen: g, ctl: new AbortController(), claims: new Set(), released: false, report: quiet };
         g.runs.add(run);
+        const outer = this.metrics.enter();
+        const t0 = perfNow();
         let out: unknown;
+        let setupMs = 0;
         try {
             out = body(this.ctxFor(run), quiet);
+            setupMs = perfNow() - t0;
+            this.metrics.leave("setup", setupMs, outer);
         } catch (e) {
+            this.metrics.leave("setup", perfNow() - t0, outer);
             this.end(run, "the handler threw");
             this.release(run);
             throw e;
+        }
+        if (setupMs >= SLOW_HANDLER_MS) {
+            this.o.log?.("warn", `[perf] slow ${h} setup — ${Math.round(setupMs)} ms`);
         }
         const old = this.current.get(h);
         this.current.set(h, run);
@@ -568,8 +638,51 @@ export class ScriptLife {
         let l = byProp.get(tk);
         if (!l) {
             const chain = chainAt(obj, prop, name);
-            const link: Link = { chain, life: this, impl: chain.orig, down: null as any, layer: "site", key: [], seq: ++linkSeq };
-            link.down = forwarder(chain.orig, () => below(link));
+            const m = this.metrics;
+            const link: Link = { chain, life: this, impl: chain.orig, call: null as any, down: null as any, layer: "site", key: [], seq: ++linkSeq };
+            const down: AnyFn = new Proxy(chain.orig, {
+                apply: (_t, thisArg, args) => {
+                    const dt0 = m.now();
+                    try {
+                        return Reflect.apply(below(link), thisArg, args);
+                    } finally {
+                        m.excludedMs += m.now() - dt0;
+                    }
+                },
+                construct: (_t, args, newTarget) => {
+                    const dt0 = m.now();
+                    try {
+                        const to = below(link);
+                        return Reflect.construct(to, args, newTarget === down ? to : newTarget);
+                    } finally {
+                        m.excludedMs += m.now() - dt0;
+                    }
+                },
+            });
+            const call: AnyFn = new Proxy(chain.orig, {
+                apply: (_t, thisArg, args) => {
+                    const outer = m.enter();
+                    const t0 = m.now();
+                    const ex0 = m.excludedMs;
+                    try {
+                        return Reflect.apply(link.impl, thisArg, args);
+                    } finally {
+                        m.leave("patch", Math.max(0, m.now() - t0 - (m.excludedMs - ex0)), outer);
+                    }
+                },
+                construct: (_t, args, newTarget) => {
+                    const outer = m.enter();
+                    const t0 = m.now();
+                    const ex0 = m.excludedMs;
+                    try {
+                        return Reflect.construct(link.impl, args, newTarget === call ? link.impl : newTarget);
+                    } finally {
+                        m.leave("patch", Math.max(0, m.now() - t0 - (m.excludedMs - ex0)), outer);
+                    }
+                },
+            });
+            link.down = down;
+            link.call = call;
             byProp.set(tk, (l = link));
         }
         const link = l;
@@ -733,9 +846,11 @@ export class ScriptLife {
                 ({ iframe, document: doc }) => {
                     const s: FrameSlot = { el: iframe, doc, life: new ScriptLife({ doc, react: this.o.react, shadow: this.o.shadow, onError: this.o.onError, frameCtx: this.o.frameCtx, log: this.o.log, parent: this }) };
                     m.frames.add(s);
+                    this.childLives.add(s.life);
                     this.runFrame(m, s);
                     return (why: FrameEnd) => {
                         m.frames.delete(s);
+                        this.childLives.delete(s.life);
                         s.life.stop(why === "stopped" ? "the script stopped" : why);
                     };
                 },
@@ -800,22 +915,45 @@ export class ScriptLife {
                     for (const el of [...m.active.keys()]) this.leave(m, el, "the script stopped");
                 },
             };
-            m.watch = watch(root, { shadow, selectors: [selector] }, () => this.syncElements(m), (e) => m.report(e));
+            m.watch = watch(root, { shadow, selectors: [selector] }, () => this.syncElements(m, true), (e) => m.report(e));
             return m;
         });
         owner.fn = b as ElementsOwner["fn"];
         owner.report = run.report;
         if (!fresh) for (const el of [...owner.active.keys()]) this.leave(owner, el, "the script reloaded");
-        this.syncElements(owner);
+        this.syncElements(owner, false);
         return () => this.unclaim(run, key);
     }
 
-    private syncElements(m: ElementsOwner): void {
-        const cur = m.first ? ([...m.active.keys()][0] ?? null) : null;
-        const want = m.watch.find(m.selector, m.first, cur);
-        const live = new Set(want);
-        for (const el of [...m.active.keys()]) if (!live.has(el)) this.leave(m, el, "the element left");
-        for (const el of want) if (!m.active.has(el)) this.arrive(m, el);
+    private noteDomSync(ms: number): void {
+        if (this.o.parent) return this.o.parent.noteDomSync(ms);
+        this.metrics.record("dom", ms);
+        const now = Date.now();
+        if (!this.domWinStart || now - this.domWinStart >= DOM_WINDOW_MS) {
+            this.domWinStart = now;
+            this.domCalls = 1;
+            this.domMs = ms;
+            return;
+        }
+        this.domCalls++;
+        this.domMs += ms;
+        if ((this.domCalls >= DOM_BURST_CALLS || this.domMs >= DOM_BURST_MS) && now - this.domWarnedAt >= DOM_WARN_COOLDOWN_MS) {
+            this.domWarnedAt = now;
+            this.o.log?.("warn", `[perf] high DOM watch activity: ${this.domCalls} callbacks in 10s (${Math.round(this.domMs)} ms total)`);
+        }
+    }
+
+    private syncElements(m: ElementsOwner, reactive = false): void {
+        const t0 = reactive ? perfNow() : 0;
+        try {
+            const cur = m.first ? ([...m.active.keys()][0] ?? null) : null;
+            const want = m.watch.find(m.selector, m.first, cur);
+            const live = new Set(want);
+            for (const el of [...m.active.keys()]) if (!live.has(el)) this.leave(m, el, "the element left");
+            for (const el of want) if (!m.active.has(el)) this.arrive(m, el);
+        } finally {
+            if (reactive) this.noteDomSync(perfNow() - t0);
+        }
     }
 
     private arrive(m: ElementsOwner, el: Element): void {
@@ -860,6 +998,15 @@ export class ScriptLife {
      * removed goes back only with autoRestore.
      */
     private syncMount(m: MountOwner, rendered: boolean): void {
+        const t0 = rendered ? 0 : perfNow();
+        try {
+            this.syncMountInner(m, rendered);
+        } finally {
+            if (!rendered) this.noteDomSync(perfNow() - t0);
+        }
+    }
+
+    private syncMountInner(m: MountOwner, rendered: boolean): void {
         const doc = this.o.doc;
         if (m.target === undefined) {
             const base = this.o.shadow !== false ? doc.documentElement : doc.body || doc.documentElement;

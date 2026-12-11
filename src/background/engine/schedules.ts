@@ -24,9 +24,12 @@ import type { ToastEvent } from "../../shared/toast";
 import { connectAllows } from "../../shared/packageMetadata";
 import { log } from "./logs";
 import { connectOfScript, setBackgroundFetchGate } from "./stores";
+import { perf } from "../perfMonitor";
 
 export const ALARM_PREFIX = "tt-every:";
 export const SCHEDULES_KEY = "ttSchedules";
+const SLOW_EVERY_MS = 5000;
+const EVERY_PERIOD_RATIO = 0.5;
 
 /** A script as the scheduler sees it. */
 export interface ScheduleScript {
@@ -253,6 +256,11 @@ export function createSchedules(runner: ScheduleRunner): Schedules {
                 now.failures = 0;
                 delete now.lastError;
                 log(-1, `every #${i}: ran in ${out.ms} ms${reason === "alarm" ? "" : ` (${reason})`}`, "info", s);
+                if (out.ms >= SLOW_EVERY_MS || (now.periodMs && out.ms >= now.periodMs * EVERY_PERIOD_RATIO)) {
+                    const name = scriptOf(s)?.meta.name || s;
+                    log(-1, `[perf] slow every #${i}: ran in ${out.ms} ms${now.periodMs ? ` (interval ${Math.round(now.periodMs / 1000)}s)` : ""}`, "warn", s);
+                    perf.everyRun(name, i, out.ms, now.periodMs);
+                }
             } else {
                 now.failures++;
                 now.lastError = out.error;

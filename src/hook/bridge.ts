@@ -31,19 +31,20 @@ import { scheduleDocument } from "../shared/pageShim";
 import { setShadowResolver } from "../shared/domElements";
 import { packBytes, unpackBytes } from "../shared/bytesPack";
 import { Endpoint, messagePortEndpoint, portEndpoint, type ReqOf, type ReqOps, type ResOf } from "../shared/wire";
+import { sanitizeSample, type PageMetricsSample } from "../shared/pageMetrics";
 import { SITE_DOWN_KINDS, SITE_UP_KINDS, type SiteDown, type SiteUp } from "../shared/siteStoreHost";
 import { isRpcCall, isRpcResult, NOT_RUNNING, RPC_QUEUE_MAX, type RpcCall, type RpcResult } from "../shared/rpc";
 import { routeMatches, type DocumentWhen, type RouteMeta, type ScriptLayers } from "../shared/route";
 import { handleOriginBlob, handleOriginCookie, handleOriginIdb, handleOriginStorage } from "../shared/originBridge";
 import { checkUrl, watchUrl } from "../shared/navRoutes";
-import { clipPathFor, normalizeRects } from "../shared/overlayRects";
+import { clipPathFor, normalizeRects, type Rect } from "../shared/overlayRects";
 import { fromWireRequest, toWireResponse } from "../shared/ttFetch";
 import { ShortcutRegistry, watchShortcuts, ShortcutWindows, shortcutFrames } from "../shared/shortcut";
 import { FrameKeyOffers, FrameKeyWatch, claimToken } from "../shared/frameKeys";
 import type { RanApi } from "../shared/netTypes";
 import { createToastLayer, type ToastLayer } from "./toastLayer";
 import type { ToastView } from "../shared/toast";
-import type { PaneToast } from "../shared/wire";
+import type { PaneRect, PaneToast } from "../shared/wire";
 import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
 
 (() => {
@@ -121,6 +122,9 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
         } catch {}
         try {
             for (const s of [...overlays.keys()]) removeOverlay(s, "the extension reloaded");
+            for (const k of [...paneFrames.keys()]) closePane(k);
+            if (paneMotionRaf) cancelAnimationFrame(paneMotionRaf);
+            paneMotionRaf = 0;
         } catch {}
         try {
             onTop?.stop();
@@ -170,11 +174,13 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
     const knownBundleKeys = new Set<string>();
     /** onSite unit keys the hook confirmed it already holds (skipped on proactive pushes) */
     const haveSiteKeys = new Set<string>();
+    /** onSite unit keys with an in-flight `siteUnits` request for the current statusRev */
+    const siteUnitsInFlight = new Set<string>();
 
     function askBundle(pushUnits = false): Promise<{ resp: any; url: string; seq: number }> {
         const seq = ++bundleSeq;
         const url = location.href;
-        const have = pushUnits && haveSiteKeys.size ? [...haveSiteKeys] : undefined;
+        const have = haveSiteKeys.size ? [...haveSiteKeys] : undefined;
         return new Promise((resolve) =>
             safeSend({ type: "getHookBundle", url, ...(pushUnits ? { pushUnits: true } : {}), ...(have ? { have } : {}) }, (resp) => resolve({ resp, url, seq }))
         );
@@ -233,12 +239,21 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
             // the hook lacks onSite code the last status named. The page can post this too:
             // a few asks per status, and the background only runs this frame's own bundle
             if (unitAsks < 1 || !Array.isArray(data.keys)) return;
-            unitAsks--;
             const reqSeq = bundleSeq;
+            const reqRev = statusRev;
             const reqUrl = statusUrl || location.href;
+            const wantedKeys = data.keys
+                .filter((k: unknown): k is string => typeof k === "string" && k.length < 1000)
+                .slice(0, 2000)
+                .filter((k: string) => !siteUnitsInFlight.has(`${reqRev ?? ""}\0${k}`));
+            if (!wantedKeys.length) return;
+            unitAsks--;
+            const flightTokens = wantedKeys.map((k: string) => `${reqRev ?? ""}\0${k}`);
+            for (const tok of flightTokens) siteUnitsInFlight.add(tok);
             safeSend(
-                { type: "siteUnits", url: reqUrl, rev: statusRev, keys: data.keys.filter((k: unknown) => typeof k === "string" && k.length < 1000).slice(0, 2000) },
+                { type: "siteUnits", url: reqUrl, rev: reqRev, keys: wantedKeys },
                 (resp: any) => {
+                    for (const tok of flightTokens) siteUnitsInFlight.delete(tok);
                     if (resp?.status === "refresh" && resp.bundle && reqSeq === bundleSeq && resp.bundle.rev !== statusRev) {
                         appliedSeq = ++bundleSeq;
                         noteBundle(resp.bundle, true);
@@ -352,6 +367,7 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
         const active = !!(resp && (resp.count > 0 || (resp.domHandlers || []).length));
         statusRev = resp?.rev;
         statusUrl = url;
+        siteUnitsInFlight.clear();
         unitAsks = Math.min(unitAsks + 4, 8);
         const domHandlers = (resp && resp.domHandlers) || [];
         const libs = (resp && resp.libs) || [];
@@ -468,16 +484,29 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
     let l2Holders = 0;
     // the toasts this (top) frame draws; it holds the port while any are up
     let toastLayer: ToastLayer | null = null;
-    /** A toast pane (`tweak.toastPane`), by toast key: in a frame, or in the page ("Debugger-friendly overlays"). */
+    /** A toast pane (`tweak.toastPane`), by toast key: in a full-viewport frame, or in the page ("Debugger-friendly overlays"). */
     interface PaneFrame {
         key: string;
         s: string;
         view: ToastView;
-        /** what the toast shows: the frame, or the box the in-page pane's host goes in */
+        /** what sits inside `[part=toast]`: a spacer div (iframe mode) or the box the in-page pane's host goes in */
         el: HTMLElement;
+        /** the toast's `.slot` in toastLayer */
+        slot: HTMLElement;
+        /** the full-viewport overlay.html frame inside `shadow` (null in Debugger-friendly mode) */
         frame: HTMLIFrameElement | null;
         /** in the page: the element whose closed shadow root the pane draws in */
         host: HTMLElement | null;
+        /** last visible rects reported by the full-viewport pane frame */
+        rects: Rect[];
+        /** serialized last `pane.rect` sent to the frame */
+        lastRect: string;
+        /** last anchor origin `(x, y)` used to clear stale rects on move */
+        lastOrigin: string;
+        /** last applied `clip-path` value (avoids redundant style invalidation) */
+        lastClip: string;
+        /** true while the toast's stack is being dragged via compositor translate */
+        dragging: boolean;
         nonce: string;
         /** its current link (after it said hello) */
         ep: Endpoint | null;
@@ -492,6 +521,10 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
         closed: boolean;
     }
     const paneFrames = new Map<string, PaneFrame>();
+    let paneMotionUntil = 0;
+    let paneMotionRaf = 0;
+    let paneRO: ResizeObserver | null = null;
+    let shadowSlotZ = 0;
     // the bundle says toast panes draw in the page (src/overlay/paneWorld.ts)
     let shadowPanes = false;
     // Chrome MV3 in-page panes: the bridge's end of each, by nonce (their traffic goes through the background)
@@ -500,7 +533,33 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
     let l2Backoff = 50;
     let l2Timer: ReturnType<typeof setTimeout> | null = null;
     let l2Opened = 0;
+    let perfSeq = 0;
     const l2Waiters: (() => void)[] = [];
+    function collectFramePerf(): Promise<{ entries: PageMetricsSample[] }> {
+        return new Promise((resolve) => {
+            const reqId = "p" + (++perfSeq).toString(36) + Math.random().toString(36).slice(2, 6);
+            const entries: PageMetricsSample[] = [];
+            const onMsg = (e: MessageEvent) => {
+                const d = e.data;
+                if (e.source !== window || !d || d.kind !== "perf.res" || d.reqId !== reqId) return;
+                if (d.source === HOOK_SOURCE && Array.isArray(d.entries)) {
+                    for (const item of d.entries) {
+                        const s = sanitizeSample(item);
+                        if (s) entries.push(s);
+                    }
+                } else if (d.source === "res-override-iso" && d.entry) {
+                    const s = sanitizeSample(d.entry);
+                    if (s) entries.push(s);
+                }
+            };
+            window.addEventListener("message", onMsg);
+            window.postMessage({ source: MAIN_SOURCE, kind: "perf.req", reqId }, "/");
+            setTimeout(() => {
+                window.removeEventListener("message", onMsg);
+                resolve({ entries });
+            }, 35);
+        });
+    }
     function openPort(): void {
         if (dead || l2) return;
         let port: chrome.runtime.Port;
@@ -514,6 +573,7 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
         l2 = ep;
         l2Port = port;
         ep.on("bundle.update", () => guard(() => onBundleUpdate()));
+        ep.handle("perf.collect", () => collectFramePerf());
         // an overlay's store updates (the background only sends those of scripts with an overlay here)
         for (const op of ["store.patch", "store.reject", "store.drop"] as const)
             ep.on(op, (a: any, s) => {
@@ -859,9 +919,9 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
             root: ensureHost,
             // a click after the service worker stopped reopens the port
             send: (op: any, a: any) => void l2up(op).then((ep) => ep.push(op, a), () => {}),
-            pane: (view) => {
+            pane: (view, slot) => {
                 let el: HTMLElement | null = null;
-                guard(() => void (el = newPane(view)));
+                guard(() => void (el = newPane(view, slot)));
                 return el;
             },
             paneUpdate: (view) => {
@@ -871,25 +931,196 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
                 p.ep?.push("pane.update", { toast: paneToastOf(view) });
             },
             paneRemoved: (key) => closePane(key),
+            onLayout: () => guard(() => syncAllPaneRects()),
+            onDrag: (d) => guard(() => dragPanes(d)),
+            onSlide: (deltas) => guard(() => slidePanes(deltas)),
+            onMotion: (ms) => guard(() => schedulePaneMotion(ms)),
         }));
     }
 
-    // ---- toast panes: a tweak's own toast inside, in an overlay.html frame (or in the page) ----
+    // ---- toast panes: a tweak's own toast inside, in a full-viewport overlay.html frame (or in the page) ----
     const PANE_MAX = 480;
     const paneToastOf = (v: ToastView): PaneToast => ({ id: v.id, data: v.data, ...(v.title !== undefined ? { title: v.title } : {}), ...(v.message !== undefined ? { message: v.message } : {}), kind: v.kind });
 
-    function newPane(view: ToastView): HTMLElement | null {
+    const hasIframePane = (): boolean => {
+        for (const p of paneFrames.values()) if (p.frame && !p.closed) return true;
+        return false;
+    };
+
+    function paneAnchorOf(p: PaneFrame): { rect: PaneRect; clip: Rect | null; opacity: string } {
+        const layerEl = p.slot.closest<HTMLElement>(".layer");
+        const stackEl = p.slot.parentElement;
+        if (!p.el.isConnected || !p.slot.isConnected || layerEl?.hidden) {
+            return { rect: { x: 0, y: 0, width: 0, height: 0, visible: false }, clip: null, opacity: "1" };
+        }
+        const r = p.el.getBoundingClientRect();
+        if (r.width <= 0) {
+            return { rect: { x: 0, y: 0, width: 0, height: 0, visible: false }, clip: null, opacity: "1" };
+        }
+        let clip: Rect | null = r.height > 0 ? [r.left, r.top, r.width, r.height] : null;
+        if (stackEl?.classList.contains("open")) {
+            const sr = stackEl.getBoundingClientRect();
+            const base = clip ?? [r.left, r.top, r.width, Math.max(1, r.height)];
+            const x0 = Math.max(base[0], sr.left);
+            const y0 = Math.max(base[1], sr.top);
+            const x1 = Math.min(base[0] + base[2], sr.right);
+            const y1 = Math.min(base[1] + base[3], sr.bottom);
+            if (x1 <= x0 || y1 <= y0) {
+                return { rect: { x: r.left, y: r.top, width: r.width, height: r.height, visible: false }, clip: null, opacity: "1" };
+            }
+            clip = r.height > 0 ? [x0, y0, x1 - x0, y1 - y0] : null;
+        }
+        const opacity = stackEl?.classList.contains("dragging") ? "0.6" : getComputedStyle(p.slot).opacity || "1";
+        return { rect: { x: r.left, y: r.top, width: r.width, height: r.height, visible: true }, clip, opacity };
+    }
+
+    function applyPaneClip(p: PaneFrame, visible: boolean, clip: Rect | null, opacity: string): void {
+        if (!p.frame) return;
+        if (!visible || !p.ep) {
+            p.frame.style.visibility = "hidden";
+            p.frame.style.pointerEvents = "none";
+            const empty = clipPathFor([]);
+            if (p.lastClip !== empty) {
+                p.lastClip = empty;
+                p.frame.style.clipPath = empty;
+            }
+            if (!visible) toastLayer?.paneHover(p.key, false);
+            return;
+        }
+        p.frame.style.visibility = "visible";
+        p.frame.style.pointerEvents = p.dragging ? "none" : "auto";
+        p.frame.style.opacity = p.dragging ? "0.6" : opacity;
+        const all = clip ? (p.rects.length ? [clip, ...p.rects] : [clip]) : p.rects;
+        const nextClip = clipPathFor(normalizeRects(all, window.innerWidth, window.innerHeight));
+        if (p.lastClip !== nextClip) {
+            p.lastClip = nextClip;
+            p.frame.style.clipPath = nextClip;
+        }
+    }
+
+    function syncPaneRect(p: PaneFrame): void {
+        if (!p.frame || p.closed || p.dragging) return;
+        const { rect, clip, opacity } = paneAnchorOf(p);
+        const origin = `${rect.x},${rect.y}`;
+        if (origin !== p.lastOrigin) {
+            p.lastOrigin = origin;
+            p.rects = [];
+        }
+        applyPaneClip(p, rect.visible, clip, opacity);
+        if (!p.ep) return;
+        const key = JSON.stringify(rect);
+        if (key === p.lastRect) return;
+        p.lastRect = key;
+        p.ep.push("pane.rect", { rect });
+    }
+
+    function syncAllPaneRects(): void {
+        for (const p of paneFrames.values()) if (p.frame && !p.closed && !p.dragging) syncPaneRect(p);
+    }
+
+    function dragPanes(drag: { keys: string[]; dx: number; dy: number } | null): void {
+        if (!drag) {
+            for (const p of paneFrames.values()) {
+                if (!p.dragging) continue;
+                p.dragging = false;
+                if (!p.frame || p.closed) continue;
+                p.frame.style.transition = "";
+                p.frame.style.translate = "";
+                if (p.frame.style.visibility === "visible") {
+                    p.frame.style.opacity = "1";
+                    p.frame.style.pointerEvents = "auto";
+                }
+            }
+            return;
+        }
+        const set = new Set(drag.keys);
+        const t = `${drag.dx}px ${drag.dy}px`;
+        for (const p of paneFrames.values()) {
+            if (!p.frame || p.closed || !set.has(p.key)) continue;
+            if (!p.dragging) {
+                p.dragging = true;
+                p.frame.style.transition = "none";
+                p.frame.style.pointerEvents = "none";
+                p.frame.style.opacity = "0.6";
+                toastLayer?.paneHover(p.key, false);
+            }
+            p.frame.style.translate = t;
+        }
+    }
+
+    function slidePanes(deltas: Record<string, { dx: number; dy: number }>): void {
+        const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+        for (const [key, { dx, dy }] of Object.entries(deltas)) {
+            const p = paneFrames.get(key);
+            if (!p?.frame || p.closed || p.dragging) continue;
+            if (reduced) {
+                p.frame.style.transition = "";
+                p.frame.style.translate = "";
+                continue;
+            }
+            p.frame.style.transition = "none";
+            p.frame.style.translate = `${dx}px ${dy}px`;
+            void p.frame.offsetWidth;
+            p.frame.style.transition = "translate .2s ease-out";
+            p.frame.style.translate = "";
+        }
+    }
+
+    function schedulePaneMotion(ms = 260): void {
+        if (dead || !hasIframePane()) return;
+        paneMotionUntil = Math.max(paneMotionUntil, performance.now() + ms);
+        if (paneMotionRaf) return;
+        const step = () => {
+            paneMotionRaf = 0;
+            if (dead || !hasIframePane()) return;
+            syncAllPaneRects();
+            if (performance.now() < paneMotionUntil) paneMotionRaf = requestAnimationFrame(step);
+        };
+        paneMotionRaf = requestAnimationFrame(step);
+    }
+
+    function notifyPaneOutsideClick(exceptKey?: string, includeShadow = false): void {
+        for (const p of paneFrames.values()) {
+            if (p.closed || (!includeShadow && !p.frame) || !p.ep || p.key === exceptKey) continue;
+            p.ep.push("pane.outsideClick", {});
+        }
+    }
+
+    if (window === top) {
+        window.addEventListener(
+            "pointerdown",
+            () => {
+                if (!dead && paneFrames.size) notifyPaneOutsideClick();
+            },
+            true
+        );
+        window.addEventListener("blur", () => {
+            if (!dead && paneFrames.size && document.activeElement?.tagName === "IFRAME") notifyPaneOutsideClick();
+        });
+    }
+
+    function newPane(view: ToastView, slot: HTMLElement): HTMLElement | null {
         const cut = view.key.indexOf(":");
         if (cut <= 0 || !view.pane) return null;
         closePane(view.key);
         const label = `${view.title ?? view.pane} (from ${view.source})`;
-        const base = { key: view.key, s: view.key.slice(0, cut), view, nonce: "", ep: null, granted: false, expect: false, loads: 0, reloads: 0, closed: false };
+        const base = { key: view.key, s: view.key.slice(0, cut), view, slot, rects: [] as Rect[], lastRect: "", lastOrigin: "", lastClip: clipPathFor([]), dragging: false, nonce: "", ep: null, granted: false, expect: false, loads: 0, reloads: 0, closed: false };
         if (shadowPanes) {
-            // in the page: a debugger extension removing extension frames can't take it
+            // in the page: a debugger extension removing extension frames can't take it;
+            // lift slot/card clip so menus and popovers escape the toast card cleanly
+            slot.classList.add("shadow-pane");
             const box = document.createElement("div");
             box.setAttribute("role", "group");
             box.setAttribute("aria-label", label);
-            box.style.cssText = `display:block;width:100%;max-height:${PANE_MAX}px;overflow:auto;margin:0;padding:0`;
+            box.dataset.ttShadowPane = "1";
+            box.style.cssText = "display:block;width:100%;margin:0;padding:0";
+            box.addEventListener(
+                "pointerdown",
+                () => {
+                    slot.style.zIndex = String(++shadowSlotZ);
+                },
+                true
+            );
             const host = document.createElement("tangitweak-pane");
             host.style.cssText = "all:initial;display:none";
             const p: PaneFrame = { ...base, el: box, frame: null, host };
@@ -897,26 +1128,28 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
             openPane(p);
             return box;
         }
+        // spacer inside [part=toast] holds the card's width/height; the actual iframe sits
+        // full-viewport in `shadow` with `clip-path` (like onOverlay) so popups escape the card
+        const spacer = document.createElement("div");
+        spacer.setAttribute("role", "group");
+        spacer.setAttribute("aria-label", label);
+        spacer.style.cssText = "display:block;width:100%;height:48px;margin:0;padding:0";
         const frame = document.createElement("iframe");
         frame.setAttribute("allowtransparency", "true");
         frame.setAttribute("aria-label", label);
-        frame.style.cssText = "all:initial;display:block;width:100%;height:48px;border:0;margin:0;padding:0;background:transparent;color-scheme:normal";
-        const p: PaneFrame = { ...base, el: frame, frame, host: null };
+        frame.style.cssText = `all:initial;position:fixed;inset:0;width:100%;height:100%;border:0;margin:0;padding:0;background:transparent;color-scheme:normal;pointer-events:none;visibility:hidden;z-index:${++zTop};clip-path:${clipPathFor([])}`;
+        ensureHost().appendChild(frame);
+        const p: PaneFrame = { ...base, el: spacer, frame, host: null };
         paneFrames.set(view.key, p);
         frame.addEventListener("load", () => guard(() => paneLoaded(p)));
+        frame.addEventListener("pointerenter", () => guard(() => !p.closed && toastLayer?.paneHover(p.key, true)));
+        frame.addEventListener("pointerleave", () => guard(() => !p.closed && toastLayer?.paneHover(p.key, false)));
+        if (typeof ResizeObserver === "function") {
+            paneRO ??= new ResizeObserver(() => guard(() => syncAllPaneRects()));
+            paneRO.observe(spacer);
+        }
         openPane(p);
-        // a debugger extension that can't attach (Playwriter) removes other extensions' frames, even in closed shadow roots
-        queueMicrotask(() => {
-            const box = frame.parentNode;
-            if (!box) return;
-            new MutationObserver((records, mo) => {
-                if (p.closed) return mo.disconnect();
-                if (!records.some((r) => [...r.removedNodes].includes(frame))) return;
-                mo.disconnect();
-                guard(() => failPane(p, "its frame was removed by another extension (a debugger such as Playwriter does this when it attaches to the tab)", 'Turn on "Debugger-friendly overlays" in Settings to draw panes in the page.'));
-            }).observe(box, { childList: true });
-        });
-        return frame;
+        return spacer;
     }
 
     /** grant a fresh nonce, then (re)load the frame with it (or start the pane in the page) */
@@ -1006,7 +1239,15 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
                 p.host.style.display = "block";
             }
             const init = await l2call("pane.init", {}, s);
-            return { ...init, phase: phaseNow(), pane: { name: p.view.pane!, toast: paneToastOf(p.view) } };
+            if (p.closed || p.ep !== ep) throw new Error("closed");
+            const anchor = p.frame ? paneAnchorOf(p) : null;
+            if (anchor) {
+                p.lastRect = JSON.stringify(anchor.rect);
+                p.lastOrigin = `${anchor.rect.x},${anchor.rect.y}`;
+                applyPaneClip(p, anchor.rect.visible, anchor.clip, anchor.opacity);
+                queueMicrotask(() => guard(() => syncPaneRect(p)));
+            }
+            return { ...init, phase: phaseNow(), pane: { name: p.view.pane!, toast: paneToastOf(p.view), ...(anchor ? { rect: anchor.rect } : {}) } };
         });
         const mine = <T>(fn: (a: T, targetS?: string) => any) => (a: T, targetS?: string) => {
             if (live()) return fn(a, targetS);
@@ -1029,8 +1270,28 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
         ep.on("pane.close", () => live() && toastLayer?.paneClose(p.key));
         ep.on("pane.keepOpen", () => live() && toastLayer?.paneKeepOpen(p.key));
         ep.on("pane.size", (a) => {
-            if (live() && p.frame && typeof a?.height === "number" && isFinite(a.height)) p.frame.style.height = `${Math.min(PANE_MAX, Math.max(0, Math.ceil(a.height)))}px`;
+            if (live() && p.frame && typeof a?.height === "number" && isFinite(a.height)) {
+                const next = `${Math.min(PANE_MAX, Math.max(0, Math.ceil(a.height)))}px`;
+                if (p.el.style.height !== next) {
+                    p.el.style.height = next;
+                    syncAllPaneRects();
+                }
+            }
         });
+        if (p.frame) {
+            ep.on("rects", (a) => {
+                if (!live() || !Array.isArray(a?.rects)) return;
+                p.rects = a.rects;
+                if (p.dragging) return;
+                const { rect, clip, opacity } = paneAnchorOf(p);
+                applyPaneClip(p, rect.visible, clip, opacity);
+            });
+            ep.on("focus", () => {
+                if (!live() || !p.frame) return;
+                if (p.frame.style.zIndex !== String(zTop)) p.frame.style.zIndex = String(++zTop);
+                notifyPaneOutsideClick(p.key, true);
+            });
+        }
         ep.on("pane.failed", (a) => live() && failPane(p, String(a?.why ?? "it failed").slice(0, 300)));
         ep.onClose(() => {
             if (p.ep === ep) p.ep = null;
@@ -1059,10 +1320,12 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
         if (!p) return;
         paneFrames.delete(key);
         p.closed = true;
+        paneRO?.unobserve(p.el);
         if (p.host) p.ep?.push("pane.stop", {});
         p.ep?.close("the toast closed");
         p.ep = null;
         paneRelays.get(p.nonce)?.close("the toast closed");
+        p.frame?.remove();
         p.host?.remove();
         if (p.granted) l2?.push("pane.closed", {}, p.s);
         p.granted = false;
@@ -1083,6 +1346,7 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
             const back = () => {
                 document.documentElement.appendChild(layer!);
                 onTop?.raise();
+                syncAllPaneRects();
             };
             new MutationObserver(() => {
                 if (layer && !layer.isConnected && !overlays.size && toastLayer?.keys().length && !dead) back();
@@ -1243,6 +1507,7 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
         }
         ep.on("focus", () => {
             if (proven && o.frame && o.frame.style.zIndex !== String(zTop)) o.frame.style.zIndex = String(++zTop);
+            if (proven && paneFrames.size) notifyPaneOutsideClick(undefined, true);
         });
         ep.on("modal", (a) => {
             if (!proven || o.closed || !o.frame) return;
@@ -1304,16 +1569,20 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
         }, 15000);
     }
 
-    /** frames we didn't remove ourselves (removeOverlay closes the overlay first) */
+    /** frames we didn't remove ourselves (removeOverlay / closePane marks closed first) */
     function noteRemovedFrames(records: MutationRecord[]): void {
         for (const r of records)
-            for (const node of r.removedNodes)
+            for (const node of r.removedNodes) {
                 for (const [s, o] of overlays)
                     if (o.frame === node && !o.closed) {
                         evicted.set(s, o.info.codeHash);
                         scriptLog(s, "warn", scriptLogLine(o.info.name, "overlay", "the overlay frame was removed by another extension (e.g. a debugger such as Playwriter attaching to this tab): its GUI and shortcuts stopped. Reload the page or change the script to start it again."));
                         removeOverlay(s, "was removed by another extension");
                     }
+                for (const p of [...paneFrames.values()])
+                    if (p.frame === node && !p.closed)
+                        failPane(p, "its frame was removed by another extension (a debugger such as Playwriter does this when it attaches to the tab)", 'Turn on "Debugger-friendly overlays" in Settings to draw panes in the page.');
+            }
     }
 
     function removeOverlay(s: string, why: string): void {
@@ -1457,8 +1726,9 @@ import { TOP_LAYER_CSS, keepOnTop, type TopLayer } from "../shared/topLayer";
         try {
             window.postMessage({ source: MAIN_SOURCE, kind: "bridgeHello", bridgeId }, "/");
         } catch {}
-        // already-loaded tabs (bootstrapped after install/reload) missed document_start user scripts: push units up front
-        const early = (earlyBundle = askBundle(document.readyState !== "loading"));
+        // let the hook check which onSite units it actually lacks and ask via `units?`
+        // (avoids blindly re-pushing all units to revived tabs that already hold them)
+        const early = (earlyBundle = askBundle(false));
         injectHook();
         // a hook that started before this world listened asked for its status into the void
         // (Firefox, the first page after the extension starts): it gets the first one anyway

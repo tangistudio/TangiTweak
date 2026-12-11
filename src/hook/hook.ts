@@ -341,6 +341,17 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
             gate.retry();
             return;
         }
+        if (data.kind === "perf.req" && typeof data.reqId === "string") {
+            if (!dead && lives.size) {
+                const entries = [];
+                for (const [scriptId, life] of lives) {
+                    if (life.isStopped()) continue;
+                    entries.push({ scriptId, world: "main" as const, ...life.metricsSnapshot() });
+                }
+                if (entries.length) window.postMessage({ source: HOOK_SOURCE, kind: "perf.res", reqId: data.reqId, entries }, "/");
+            }
+            return;
+        }
         if (data.kind === "status") {
             const wasActive = active;
             const first = !known;
@@ -368,6 +379,7 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
             else if (wasActive) deactivate();
             // nothing here for the hook: the page keeps its own fetch/XHR
             else if (first) unpatch();
+            reportHaveUnits();
             gate.status(hot);
             if (siteNoExecute) gate.giveUp();
         }
