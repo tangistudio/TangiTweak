@@ -9,7 +9,8 @@ import { API_DTS_FILE, ESLINT_CONFIG_FILE, PACKAGE_JSON_FILE, TSCONFIG_FILE } fr
 import { SCHEMA_FILE, SETTINGS_FILE } from "../../shared/settingsJson";
 import { BACKUP_DIR, canonicalFileName, isSyncedFile, type Owned } from "./fsAdapter";
 
-export type FsChangeRecord = { type: string; path: string };
+/** `from`: a "moved" entry's path before the move */
+export type FsChangeRecord = { type: string; path: string; from?: string };
 
 export type ThreeWayDecision =
     | { kind: "in-sync" }
@@ -75,6 +76,8 @@ export function planObserverBatch(
     const modifiedFiles = new Set<string>();
     const dataPaths = new Set<string>();
     for (const r of batch) {
+        // moved out of a data folder: that folder lost a file
+        if (r.from && isTweakDataPath(r.from, opts.dataFolder) && !isIgnoredObserverPath(r.from)) dataPaths.add(r.from);
         if (r.path === SETTINGS_FILE) {
             checkSettings = true;
             continue;

@@ -36,6 +36,7 @@ async function startFsWatch(handleKey: string): Promise<{ ok: boolean; reason?: 
             const slim = records.map((r) => ({
                 type: String(r?.type || "unknown"),
                 path: Array.isArray(r?.relativePathComponents) ? r.relativePathComponents.join("/") : "",
+                from: Array.isArray(r?.relativePathMovedFrom) ? r.relativePathMovedFrom.join("/") : undefined,
             }));
             chrome.runtime.sendMessage({ type: "__resFsChange", records: slim }, () => void chrome.runtime.lastError);
         });

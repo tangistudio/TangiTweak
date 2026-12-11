@@ -1124,13 +1124,17 @@ async function applyDiskData(path: string, text: string | null): Promise<boolean
     return true;
 }
 
-/** data folder files on disk → storage: new and edited files apply, a deleted one resets what it held */
-async function pollTweakData(): Promise<boolean> {
+/**
+ * data folder files on disk → storage: new and edited files apply, a deleted one resets what it held.
+ * `paths`: only the data folders holding these are read (what the watcher reported), else every tweak's
+ */
+async function pollTweakData(paths?: readonly string[]): Promise<boolean> {
     if (!dirHandle) return false;
-    const targets = await tweakTargets();
-    const roots = targets.map((t) => t.root);
-    const targetFor = (p: string) => targets.find((t) => p.startsWith(`${t.root}${dataFolder}/`));
-    const seen = await scanDataFolders(roots);
+    const inFolder = (p: string, t: TweakTarget) => p.startsWith(`${t.root}${dataFolder}/`);
+    const all = await tweakTargets();
+    const targets = paths ? all.filter((t) => paths.some((p) => inFolder(p, t))) : all;
+    const targetFor = (p: string) => targets.find((t) => inFolder(p, t));
+    const seen = await scanDataFolders(targets.map((t) => t.root));
     const currentByRoot = new Map<string, Map<string, string>>();
     const appliedRoots = new Set<string>();
     let applied = false;
@@ -1166,6 +1170,8 @@ async function pollTweakData(): Promise<boolean> {
         }
         for (const path of [...dataSigs.keys()]) {
             if (seen.has(path)) continue;
+            // a folder not read this time
+            if (paths && !targetFor(path)) continue;
             dataSigs.delete(path);
             dataHashes.delete(path);
             dataBroken.delete(path);
@@ -1659,9 +1665,8 @@ async function processObserverBatch(): Promise<void> {
                     return sameSig(tracked, await statFile(path));
                 })
             );
-            if (checks.some((same) => !same)) {
-                if (await pollTweakData()) anyExternal = true;
-            }
+            const changed = dataPaths.filter((_, i) => !checks[i]);
+            if (changed.length && (await pollTweakData(changed))) anyExternal = true;
             tData = Date.now() - td0;
         }
         lastPollError = "";
@@ -1689,6 +1694,7 @@ async function startObserver(handle: FileSystemDirectoryHandle): Promise<Observe
                     records.map((r) => ({
                         type: String(r?.type || "unknown"),
                         path: Array.isArray(r?.relativePathComponents) ? r.relativePathComponents.join("/") : "",
+                        from: Array.isArray(r?.relativePathMovedFrom) ? r.relativePathMovedFrom.join("/") : undefined,
                     }))
                 );
             });

@@ -305,6 +305,82 @@ describe("a tweak's data folder in the synced folder", () => {
             delete (globalThis as any).FileSystemObserver;
         }
     }, 20000);
+    it("another browser's change to one tweak's data folder reads that folder only, not every tweak's", async () => {
+        let emit: ((records: any[]) => void) | null = null;
+        (globalThis as any).FileSystemObserver = class {
+            constructor(cb: (records: any[]) => void) {
+                emit = cb;
+            }
+            async observe() {}
+            disconnect() {}
+        };
+        try {
+            const sync = await import("../src/background/folderSync");
+            const ss = await import("../src/background/engine/scriptStore");
+            const { perf } = await import("../src/background/perfMonitor");
+            await seedBundle("a");
+            await seedBundle("b");
+            const a = ss.newId();
+            await ss.saveScript({ id: a, name: "a/index", code: CODE });
+            await ss.saveScript({ id: ss.newId(), name: "b/index", code: CODE });
+            await sync.startFromStoredHandle({ fresh: true });
+            expect(json("b/.tweak/settings.json")).toEqual({ enabled: true });
+
+            const read = new Set<string>();
+            fsOpts.onGetFile = (p) => void (p.includes("/.tweak/") && read.add(p));
+            const polled = new Promise<void>((r) => vi.spyOn(perf, "poll").mockImplementationOnce(() => r()));
+            files.set("a/.tweak/settings.json", { text: JSON.stringify({ enabled: false }), t: clock++ });
+            emit!([{ type: "modified", relativePathComponents: ["a", ".tweak", "settings.json"] }]);
+            await polled;
+            fsOpts.onGetFile = undefined;
+            expect((await ss.getScript(a))!.enabled).toBe(false);
+            expect([...read].filter((p) => !p.startsWith("a/"))).toEqual([]);
+            await sync.stop();
+        } finally {
+            fsOpts.onGetFile = undefined;
+            vi.restoreAllMocks();
+            delete (globalThis as any).FileSystemObserver;
+        }
+    }, 20000);
+    it("a store file moved from one tweak's data folder to another's leaves the first tweak and joins the second", async () => {
+        let emit: ((records: any[]) => void) | null = null;
+        (globalThis as any).FileSystemObserver = class {
+            constructor(cb: (records: any[]) => void) {
+                emit = cb;
+            }
+            async observe() {}
+            disconnect() {}
+        };
+        try {
+            const sync = await import("../src/background/folderSync");
+            const ss = await import("../src/background/engine/scriptStore");
+            const { storeOwner } = await import("../src/background/engine/stores");
+            const { perf } = await import("../src/background/perfMonitor");
+            await seedBundle("a");
+            await seedBundle("b");
+            const a = ss.newId();
+            const b = ss.newId();
+            await ss.saveScript({ id: a, name: "a/index", code: "// ok" });
+            await ss.saveScript({ id: b, name: "b/index", code: "// ok" });
+            storeOwner.forget(a);
+            storeOwner.forget(b);
+            await sync.startFromStoredHandle({ fresh: true });
+            await storeOwner.replace(b, "cart", { n: 2 });
+            await sync.flush();
+
+            const polled = new Promise<void>((r) => vi.spyOn(perf, "poll").mockImplementationOnce(() => r()));
+            files.set("a/.tweak/stores/cart.json", files.get("b/.tweak/stores/cart.json")!);
+            files.delete("b/.tweak/stores/cart.json");
+            emit!([{ type: "moved", relativePathComponents: ["a", ".tweak", "stores", "cart.json"], relativePathMovedFrom: ["b", ".tweak", "stores", "cart.json"] }]);
+            await polled;
+            expect(storeOwner.get(a, "cart")?.data).toEqual({ n: 2 });
+            expect(storeOwner.get(b, "cart")).toBeUndefined();
+            await sync.stop();
+        } finally {
+            vi.restoreAllMocks();
+            delete (globalThis as any).FileSystemObserver;
+        }
+    }, 20000);
     it("turning a tweak back on after the folder turned it off writes it, so the folder doesn't keep it off", async () => {
         const sync = await import("../src/background/folderSync");
         const ss = await import("../src/background/engine/scriptStore");
