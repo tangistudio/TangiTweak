@@ -31,7 +31,7 @@
  */
 
 import { builtinSpec, jsxImportSource, usesJsx } from "./builtinSpecs";
-import { codeOnlyCached } from "./scriptSource";
+import { codeOnlyCached } from "./codeScan";
 import { scriptFrame } from "./scriptError";
 import { finalUrl, isUrlSpec, makePackageLoader, packageClosure, urlImportMessage, type PackageModule, type PackageModules } from "./packageImports";
 import type { PackageFn } from "./siteCode";

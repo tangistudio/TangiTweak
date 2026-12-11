@@ -10,7 +10,6 @@
  */
 import { parse } from "acorn";
 import { transform } from "sucrase";
-import { codeOnly } from "./codeScan";
 
 export interface ParsedScriptSource {
     /** ESTree Program AST produced by Acorn (with `locations: true, ranges: true`). */
@@ -29,9 +28,6 @@ export interface ToastUsage {
 
 const PARSE_CACHE_MAX = 256;
 const parseCache = new Map<string, ParsedScriptSource | null>();
-
-const CODE_ONLY_CACHE_MAX = 512;
-const codeOnlyCache = new Map<string, string>();
 
 const ACORN_OPTS = {
     ecmaVersion: "latest",
@@ -90,23 +86,6 @@ export function parseScriptSource(code: string): ParsedScriptSource | null {
     return out;
 }
 
-/**
- * Cached wrapper around {@link codeOnly} so repeated lexical scans over the
- * same script source (`importSpecs`, `badPackageImports`, `rewriteImports`,
- * `importKeys`, `importLine`) do not re-blank strings and comments.
- */
-export function codeOnlyCached(code: string): string {
-    const hit = codeOnlyCache.get(code);
-    if (hit !== undefined) {
-        codeOnlyCache.delete(code);
-        codeOnlyCache.set(code, hit);
-        return hit;
-    }
-    const out = codeOnly(code);
-    codeOnlyCache.set(code, out);
-    if (codeOnlyCache.size > CODE_ONLY_CACHE_MAX) codeOnlyCache.delete(codeOnlyCache.keys().next().value!);
-    return out;
-}
 
 const AST_SKIP = new Set(["type", "start", "end", "loc", "range"]);
 

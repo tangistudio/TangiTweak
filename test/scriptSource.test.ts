@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
-import { codeOnlyCached, extractToastUsage, parseScriptSource } from "../src/shared/scriptSource";
+import { codeOnlyCached } from "../src/shared/codeScan";
+import { extractToastUsage, parseScriptSource } from "../src/shared/scriptSource";
 import { toastEveryProblems } from "../src/shared/compile";
 
 describe("scriptSource", () => {

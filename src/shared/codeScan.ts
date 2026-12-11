@@ -107,3 +107,25 @@ export function apiPattern(code: string): string {
             }
     return `(?:${[...names].map((n) => n.replace(/\$/g, "\\$")).join("|")})`;
 }
+
+// Lives here, not in scriptSource.ts, so page bundles (isolated/hook/bridge) never pull in Acorn/Sucrase.
+const CODE_ONLY_CACHE_MAX = 512;
+const codeOnlyCache = new Map<string, string>();
+
+/**
+ * Cached wrapper around {@link codeOnly} so repeated lexical scans over the
+ * same script source (`importSpecs`, `badPackageImports`, `rewriteImports`,
+ * `importKeys`, `importLine`) do not re-blank strings and comments.
+ */
+export function codeOnlyCached(code: string): string {
+    const hit = codeOnlyCache.get(code);
+    if (hit !== undefined) {
+        codeOnlyCache.delete(code);
+        codeOnlyCache.set(code, hit);
+        return hit;
+    }
+    const out = codeOnly(code);
+    codeOnlyCache.set(code, out);
+    if (codeOnlyCache.size > CODE_ONLY_CACHE_MAX) codeOnlyCache.delete(codeOnlyCache.keys().next().value!);
+    return out;
+}
