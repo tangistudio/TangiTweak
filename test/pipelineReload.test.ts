@@ -14,6 +14,10 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
     let sentMessages: { tabId: number; msg: any; frameId?: number }[];
     let bridgeLinksState: { tabId: number; frameId: number; url?: string }[];
     let pushedTo: { tabId: number; frameId: number }[];
+    let isoPushes: (string[] | null)[];
+    let revalidations: number;
+    let syncGate: Promise<void> | null;
+    let queryGate: Promise<void> | null;
     let pipeline: { reload(): Promise<void>; ready: Promise<void>; dispose(): void } | null = null;
 
     function makeScript(id: string, name: string, code: string, routes: RouteMeta[], enabled = true): Script {
@@ -50,6 +54,10 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         sentMessages = [];
         bridgeLinksState = [];
         pushedTo = [];
+        isoPushes = [];
+        revalidations = 0;
+        syncGate = null;
+        queryGate = null;
         pipeline = null;
         vi.resetModules();
 
@@ -82,7 +90,11 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
                 onUpdated: { addListener: () => {}, removeListener: () => {} },
                 onReplaced: { addListener: () => {}, removeListener: () => {} },
                 onActivated: { addListener: (fn: any) => (onActivated = fn), removeListener: () => {} },
-                query: (_q: any, cb: (tabs: any[]) => void) => cb(tabsState.map((t) => ({ id: t.id, url: t.url, active: t.active }))),
+                query: (_q: any, cb: (tabs: any[]) => void) => {
+                    const answer = () => cb(tabsState.map((t) => ({ id: t.id, url: t.url, active: t.active })));
+                    if (queryGate) void queryGate.then(answer);
+                    else answer();
+                },
                 sendMessage: (tabId: number, msg: any, optsOrCb?: any, cb?: any) => {
                     const frameId = typeof optsOrCb === "object" ? optsOrCb.frameId : undefined;
                     sentMessages.push({ tabId, msg, frameId });
@@ -158,7 +170,9 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
             canRunPanes: async () => true,
             onUserScriptsStatus: () => () => {},
             runSiteUnits: async () => {},
-            syncUserScripts: async () => {},
+            syncUserScripts: async () => {
+                if (syncGate) await syncGate;
+            },
             userScriptsStatus: async () => "ok",
         }));
         vi.doMock("../src/background/engine/bridgePorts", () => ({
@@ -178,9 +192,9 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
             },
         }));
         vi.doMock("../src/background/engine/overlayLinks", () => ({
-            pushIsoUpdate: () => {},
+            pushIsoUpdate: (ids?: ReadonlySet<string>) => void isoPushes.push(ids ? [...ids] : null),
             pushPreviewUpdate: () => {},
-            revalidateOverlayLinks: () => {},
+            revalidateOverlayLinks: () => void revalidations++,
             setupOverlayLinks: () => {},
         }));
         vi.doMock("../src/background/engine/schedules", () => ({
@@ -373,6 +387,34 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         pushedTo = [];
         onActivated!({ tabId: 2 });
         expect(pushedTo).toEqual([]);
+    });
+    it("stops a turned-off tweak's page code without waiting on registration or the tab list", async () => {
+        const url = ["*://jira.mongodb.org/*"];
+        const routes: RouteMeta[] = [
+            { kind: "onDocument", index: 0, url, exclude: [], world: "isolated" },
+            { kind: "onOverlay", index: 0, url, exclude: [] },
+        ];
+        setScripts([makeScript("ray", "ray/index", "v1", routes)]);
+        tabsState = [{ id: 1, url: "https://jira.mongodb.org/a", active: true, frames: [{ frameId: 0, url: "https://jira.mongodb.org/a" }] }];
+        const p = await bootPipeline();
+        isoPushes = [];
+        revalidations = 0;
+        // a busy Chrome: re-registering user scripts and listing tabs both stall
+        let releaseSync!: () => void;
+        syncGate = new Promise((r) => (releaseSync = r));
+        let releaseQuery!: () => void;
+        queryGate = new Promise((r) => (releaseQuery = r));
+
+        setScripts([makeScript("ray", "ray/index", "v1", routes, false)]);
+        await p.reload();
+        expect(isoPushes).toEqual([["ray"]]);
+        expect(revalidations).toBe(1);
+
+        releaseSync();
+        releaseQuery();
+        await new Promise((r) => setTimeout(r, 0));
+        expect(isoPushes).toEqual([["ray"]]);
+        expect(revalidations).toBe(1);
     });
     it("serves pages the last snapshot while a reload is still analyzing", async () => {
         const route: RouteMeta[] = [{ kind: "onDocument", index: 0, url: ["*://jira.mongodb.org/*"], exclude: [] }];

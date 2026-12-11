@@ -1232,6 +1232,8 @@ export function createPipeline(
     let lastPushed: { s: string; codeHash: string }[] = [];
     function pushHotUpdate(scripts: { s: string; codeHash: string }[], broadcastAll: boolean, allFrames: boolean, affectedPatterns: string[]): void {
         lastPushed = scripts;
+        // overlays of turned-off tweaks lose their store access now, not after tabs.query (seconds when Chrome is busy)
+        revalidateOverlayLinks();
         chrome.tabs.query({}, (all) => {
             const tabs = all || [];
             const hidden = new Set(tabs.filter((t) => t.active === false && t.id !== undefined).map((t) => t.id!));
@@ -1242,7 +1244,6 @@ export function createPipeline(
                     !hidden.has(link.tabId) &&
                     (broadcastAll || ((allFrames || link.frameId === 0) && (!link.port.sender?.url || originMatchAny(affectedPatterns, link.port.sender.url))))
             );
-            revalidateOverlayLinks();
             notifyAffectedTabs(
                 tabs.filter((t) => t.id === undefined || !hidden.has(t.id)),
                 broadcastAll,
@@ -1362,13 +1363,18 @@ export function createPipeline(
         setSkipRoutes(scripts);
         warnRoutes(scripts, usStatus);
         userScriptCount = new Set([...isoScripts, ...site].map((x) => x.id)).size;
+        // turned-off, deleted or no-longer-isolated code stops now: its iso.load is refused already, so it
+        // doesn't wait on (un)registering, which takes seconds when Chrome is busy and lets it keep writing stores
+        const goneIsoIds = new Set([...changedIsoIds].filter((id) => !nextReload.isoSigs.has(id)));
+        const wakeIsoIds = new Set([...changedIsoIds].filter((id) => !goneIsoIds.has(id)));
+        if (goneIsoIds.size) pushIsoUpdate(goneIsoIds);
         // onPage and onSite code: (un)register user scripts only when registrations changed; wake only changed isolated worlds
         if (userScriptsChanged) {
             void syncUserScripts(isoScripts, analyzed ? site : undefined).then(() => {
-                if (changedIsoIds.size) pushIsoUpdate(changedIsoIds);
+                if (wakeIsoIds.size) pushIsoUpdate(wakeIsoIds);
             });
-        } else if (changedIsoIds.size) {
-            pushIsoUpdate(changedIsoIds);
+        } else if (wakeIsoIds.size) {
+            pushIsoUpdate(wakeIsoIds);
         }
 
         // HOT RELOAD: push the new bundle only to tabs/frames whose URL matches the changed scripts
