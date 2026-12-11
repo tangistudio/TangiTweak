@@ -501,12 +501,11 @@ const STORAGE_OVERVIEW_TIPS = {
     session:
         "Session storage (chrome.storage.session)\n\n" +
         "Fast temporary storage held in memory by the browser while it stays open. It is automatically wiped whenever you quit the browser or reload the extension.\n\n" +
-        "Why there is a 10 MB limit: Chrome enforces a hard 10 MB cap for the entire extension's session storage. If it fills up, caching and temporary store snapshots can fail.\n\n" +
-        "Includes: the compiled script analysis cache (speeds up opening the Editor and running tweaks), snapshots of active tab/page stores so they survive when Chrome puts the background worker to sleep, open page tracking, pending toasts and active site-rule state.\n\n" +
-        "Tip: Click 'Prune caches' to clear the compile analysis cache safely at any time.",
+        "Why there is a 10 MB limit: Chrome enforces a hard 10 MB cap for the entire extension's session storage. If it fills up, this temporary state can fail to save.\n\n" +
+        "Includes: open page tracking, pending toasts, active site-rule state and recent script errors. Live store snapshots are kept in IndexedDB instead and don't count toward this limit.",
     buffers:
         "Live buffers (background worker memory)\n\n" +
-        "Active working data currently held in JavaScript memory inside TangiTweak's background service worker. This data resets whenever the background worker restarts or goes to sleep (except items backed up to local or session storage).\n\n" +
+        "Active working data currently held in JavaScript memory inside TangiTweak's background service worker. This data resets whenever the background worker restarts or goes to sleep (except items backed up to local storage or IndexedDB snapshots).\n\n" +
         "Includes:\n" +
         "• Live tweak stores (global, tab and page scopes) currently loaded in RAM\n" +
         "• Captured HTTP requests and bodies held for the Network panel\n" +
@@ -528,8 +527,8 @@ const STORAGE_GROUP_TIPS = {
         "Persistent storage (on disk)\n\n" +
         "Everything TangiTweak saves permanently inside your browser profile (chrome.storage.local plus the IndexedDB log archive). Survives browser restarts and extension reloads. Grows as you add scripts, large data files, npm packages, persistent store data or saved logs.",
     session:
-        "Session cache & state (temporary, 10 MB MV3 quota)\n\n" +
-        "Temporary working data saved in chrome.storage.session so TangiTweak stays fast across Chrome's Manifest V3 background worker sleep/wake cycles. Cleared automatically when the browser closes or the extension reloads. Chrome caps the entire bucket at 10 MB.",
+        "Session cache & state (temporary)\n\n" +
+        "Temporary working data that keeps TangiTweak fast across Chrome's Manifest V3 background worker sleep/wake cycles. Cleared automatically when the browser closes or the extension reloads. Runtime state lives in chrome.storage.session, which Chrome caps at 10 MB; live store snapshots are kept in IndexedDB and don't count toward that cap.",
     memory:
         "Runtime memory buffers (in RAM)\n\n" +
         "Live data currently held in JavaScript memory inside the background service worker. Resets if the worker restarts. Can grow temporarily while capturing lots of network bodies, logging heavily or holding large live stores.",
@@ -572,9 +571,9 @@ const STORAGE_BUCKET_TIPS: Record<string, string> = {
         "Cached results from parsing and analyzing your scripts so TangiTweak does not have to re-analyze unchanged scripts on extension reload or when the background worker wakes up.\n\n" +
         "Stored in chrome.storage.local and safely rebuildable. Click 'Prune caches' to clear it.",
     sessionStores:
-        "Live store snapshots (ttStores.* in session storage)\n\n" +
-        "Temporary backups of active tab-scoped and page-scoped ctx.store data mirrored into session storage so they survive when Chrome suspends the background service worker.\n\n" +
-        "Counts toward Chrome's 10 MB session limit and clears automatically when the browser closes.",
+        "Live store snapshots (IndexedDB: tangitweak-snapshots)\n\n" +
+        "Copies of live ctx.store data (global, tab and page scopes) so it survives when Chrome suspends the background service worker.\n\n" +
+        "Cleared automatically when the browser restarts or the extension reloads. Doesn't count toward Chrome's 10 MB session limit.",
     sessionOther:
         "Session runtime state (session storage)\n\n" +
         "Small temporary state tracking currently connected tabs and pages (ttPages), queued and displayed toasts (ttToastQueue, ttToastShown), tab badge counts and active dynamic site-rule state (ttRulesState).",
@@ -605,8 +604,8 @@ const STORAGE_COLUMN_TIPS = {
         "Persistent stores size (local storage)\n\n" +
         "Data saved permanently on disk by this TangiTweak: global ctx.store values, saved parameter overrides (ctx.params) and overlay/layer settings. Survives browser restarts. Click to sort by persistent store size.",
     memory:
-        "Runtime memory & session cache\n\n" +
-        "Combined live footprint for this TangiTweak: its active ctx.store objects in background RAM plus its session store snapshots in Chrome's 10 MB session storage. Click to sort by memory/session usage.",
+        "Runtime memory & store snapshots\n\n" +
+        "Combined live footprint for this TangiTweak: its active ctx.store objects in background RAM plus their IndexedDB snapshots, kept for one browser session. Click to sort by memory usage.",
     total:
         "Direct total footprint\n\n" +
         "Sum of Code + Files + Stores + Mem for this TangiTweak.\n\n" +
@@ -630,8 +629,8 @@ const STORAGE_DETAIL_TIPS = {
         "• tab: lives as long as a specific browser tab is open\n" +
         "• page: lives for a single page load",
     session:
-        "Session snapshots (chrome.storage.session)\n\n" +
-        "Temporary data kept in Chrome's 10 MB session storage for this tweak: session backups of active tab/page stores (ttStores.*) so they survive worker sleep.",
+        "Store snapshots (IndexedDB)\n\n" +
+        "Copies of this tweak's live stores so they survive worker sleep. Cleared when the browser restarts or the extension reloads.",
     sharedNpm:
         "Shared npm package cache (referenced, not added to Total)\n\n" +
         "Combined size of cached npm package code and TypeScript .d.ts typings used by this tweak's imports. Because multiple tweaks can share the same package version, it is counted once globally under Package cache / Package typings rather than added to each tweak's Total.",
@@ -882,7 +881,7 @@ function StorageMemory({ open }: { open: boolean }) {
                     {tab === "global" ? (
                         <div className="storage-global">
                             {renderGroup("Persistent storage", STORAGE_GROUP_TIPS.storage, report.global.filter((g) => g.kind === "storage"))}
-                            {renderGroup("Session cache & state (10 MB MV3 quota)", STORAGE_GROUP_TIPS.session, report.global.filter((g) => g.kind === "session"))}
+                            {renderGroup("Session cache & state", STORAGE_GROUP_TIPS.session, report.global.filter((g) => g.kind === "session"))}
                             {renderGroup("Runtime memory buffers", STORAGE_GROUP_TIPS.memory, report.global.filter((g) => g.kind === "memory"))}
                         </div>
                     ) : tab === "activity" ? (
@@ -1038,7 +1037,7 @@ function StorageMemory({ open }: { open: boolean }) {
                                                                     <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.files}>Data files</span>: <strong>{t.fileCount}</strong> ({formatBytes(t.filesBytes)})</span>
                                                                     <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.diskStores}>Disk stores &amp; params</span>: <strong>{formatBytes(t.storeDiskBytes)}</strong></span>
                                                                     <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.liveStores}>Live stores</span>: <strong>{formatBytes(t.storeMemBytes)}</strong>{storeSummary ? ` (${storeSummary})` : ""}</span>
-                                                                    <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.session}>Session cache &amp; snapshots</span>: <strong>{formatBytes(t.sessionBytes)}</strong></span>
+                                                                    <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.session}>Store snapshots</span>: <strong>{formatBytes(t.sessionBytes)}</strong></span>
                                                                     <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.sharedNpm}>Shared npm cache</span>: <strong>{formatBytes(t.sharedPackageBytes)}</strong>{t.sharedPackageCount ? ` (${t.sharedPackageCount} pkg, shared)` : ""}</span>
                                                                 </div>
                                                             </td>

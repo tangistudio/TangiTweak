@@ -1,11 +1,12 @@
 /**
  * Storage and runtime memory overview: measures chrome.storage.local,
- * chrome.storage.session, IndexedDB log archive, and in-memory buffers
- * (stores, network, logs), broken down globally and per TangiTweak.
+ * chrome.storage.session, IndexedDB (log archive and store snapshots), and
+ * in-memory buffers (stores, network, logs), broken down globally and per TangiTweak.
  */
 import { listScripts, type Script } from "./engine/scriptStore";
 import { DATA_FILES_KEY, ensureDataFiles, localGet, type DataFile } from "./engine/dataFiles";
 import { listAllStores } from "./engine/stores";
+import { all as snapshotsAll } from "./engine/snapshots";
 import { allLogs, clearLogHistory } from "./engine/logs";
 import { clearDebugBuffer, getDebugBuffer } from "../shared/debugLog";
 import { clearSaved, savedLines } from "./logArchive";
@@ -18,7 +19,6 @@ import { jsonBytes } from "../shared/storeOps";
 import {
     STORAGE_KEYS,
     classifyLocalKey,
-    classifySessionKey,
     findOrphanScriptStoreKeys,
     matchesSessionStoreKey,
     scriptIdFromLocalStoreKey,
@@ -144,9 +144,10 @@ function plural(n: number, one: string, many = `${one}s`): string {
 }
 
 export async function collectStorageUsage(): Promise<StorageUsageReport> {
-    const [localAll, sessionAll, localNativeBytes, sessionNativeBytes, scripts, saved, originEst] = await Promise.all([
+    const [localAll, sessionAll, snapshots, localNativeBytes, sessionNativeBytes, scripts, saved, originEst] = await Promise.all([
         localGet(null),
         sessionGetAll(),
+        typeof indexedDB === "undefined" ? {} : snapshotsAll().catch(() => ({})),
         getBytesInUseSafe((globalThis as any).chrome?.storage?.local),
         getBytesInUseSafe((globalThis as any).chrome?.storage?.session),
         listScripts(),
@@ -207,22 +208,18 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
         }
     }
 
-    // Measure session storage buckets
-    let sessionStoreBytes = 0;
-    let sessionStoreCount = 0;
+    // Measure session storage and the IndexedDB store snapshots
     let sessionOtherBytes = 0;
     let sessionSumBytes = 0;
 
     for (const [k, v] of Object.entries(sessionAll)) {
         const b = approxBytes(v);
         sessionSumBytes += b + k.length;
-        if (classifySessionKey(k) === "sessionStores") {
-            sessionStoreBytes += b;
-            sessionStoreCount++;
-        } else {
-            sessionOtherBytes += b;
-        }
+        sessionOtherBytes += b;
     }
+    const snapshotEntries = Object.entries(snapshots);
+    const sessionStoreBytes = snapshotEntries.reduce((sum, [, v]) => sum + approxBytes(v), 0);
+    const sessionStoreCount = snapshotEntries.length;
 
     // Measure IndexedDB log archive + in-memory buffers
     const idbBytes = approxBytes(saved);
@@ -303,8 +300,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
         scriptToGroup.set(s.id, g);
     }
 
-    // Attribute per-script code, disk storage, params, layers, and session caches
-    const sessionStoreEntries = Object.entries(sessionAll).filter(([k]) => classifySessionKey(k) === "sessionStores");
+    // Attribute per-script code, disk storage, params, layers, and store snapshots
     for (const s of scripts) {
         const g = scriptToGroup.get(s.id)!;
         g.codeBytes += approxBytes(scriptsById[s.id] ?? s);
@@ -313,7 +309,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
         if (paramsMap[s.id] !== undefined) g.storeDiskBytes += approxBytes(paramsMap[s.id]);
         if (layersMap[s.id] !== undefined) g.storeDiskBytes += approxBytes(layersMap[s.id]);
         if (analyzeCache[s.id] !== undefined) g.storeDiskBytes += approxBytes(analyzeCache[s.id]);
-        for (const [k, v] of sessionStoreEntries) {
+        for (const [k, v] of snapshotEntries) {
             if (matchesSessionStoreKey(k, s.id)) g.sessionBytes += approxBytes(v);
         }
     }
@@ -431,7 +427,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
             : []),
         { id: "logArchive", label: "Saved log archive (IndexedDB)", kind: "storage", bytes: idbBytes, count: saved.length, detail: plural(saved.length, "line") },
         { id: "analyzeCache", label: "Compile analyze cache", kind: "storage", bytes: analyzeBytes, count: analyzeCount, detail: plural(analyzeCount, "script") },
-        { id: "sessionStores", label: "Live store snapshots", kind: "session", bytes: sessionStoreBytes, count: sessionStoreCount, detail: plural(sessionStoreCount, "tweak") },
+        { id: "sessionStores", label: "Live store snapshots (IndexedDB)", kind: "session", bytes: sessionStoreBytes, count: sessionStoreCount, detail: plural(sessionStoreCount, "entry", "entries") },
         { id: "sessionOther", label: "Session runtime state", kind: "session", bytes: sessionOtherBytes, detail: "pages, toasts & rules" },
         { id: "liveStores", label: "Live stores (in memory)", kind: "memory", bytes: liveStoresBytes, count: liveStores.length, detail: plural(liveStores.length, "store") },
         { id: "network", label: "Network capture buffer", kind: "memory", bytes: netBytes, count: netEntries.length, detail: plural(netEntries.length, "request") },

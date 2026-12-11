@@ -4,7 +4,6 @@ import {
     STORAGE_KEYS,
     STORAGE_REGISTRY,
     classifyLocalKey,
-    classifySessionKey,
     findOrphanScriptStoreKeys,
     matchesSessionStoreKey,
     registeredKeysForArea,
@@ -39,11 +38,7 @@ describe("storageRegistry", () => {
         expect(classifyLocalKey("resLogLevel")).toBe("settings");
     });
 
-    it("classifies session storage keys and attributes per-script snapshots", () => {
-        expect(classifySessionKey(`${STORAGE_KEYS.SESSION_STORES_PREFIX}s1`)).toBe("sessionStores");
-        expect(classifySessionKey(`${STORAGE_KEYS.SESSION_STORES_PREFIX}s1.page:42`)).toBe("sessionStores");
-        expect(classifySessionKey(STORAGE_KEYS.SESSION_PAGES)).toBe("sessionOther");
-
+    it("attributes store snapshot keys to their script", () => {
         expect(matchesSessionStoreKey("ttStores.s1", "s1")).toBe(true);
         expect(matchesSessionStoreKey("ttStores.s1.page:1", "s1")).toBe(true);
         expect(matchesSessionStoreKey("ttStores.s10", "s1")).toBe(false);

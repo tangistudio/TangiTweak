@@ -31,8 +31,11 @@ export const STORAGE_KEYS = {
     USER_PROXY: "resUserProxy",
     MANAGER_OPEN: "resManagerOpen",
 
-    // ---- chrome.storage.session ----
+    // ---- IndexedDB "tangitweak-snapshots" (engine/snapshots.ts) ----
     SESSION_STORES_PREFIX: "ttStores.",
+
+    // ---- chrome.storage.session ----
+    SESSION_SNAPSHOTS_MARK: "ttSnapshotsMark",
     SESSION_PAGES: "ttPages",
     SESSION_RULES_STATE: "ttRulesState",
     SESSION_TOAST_QUEUE: "ttToastQueue",
@@ -56,7 +59,7 @@ export type LocalUsageBucket =
     | "analyzeCache"
     | "settings";
 
-export type SessionUsageBucket = "sessionStores" | "sessionOther";
+export type SessionUsageBucket = "sessionOther";
 
 export type StorageRetention = "persistent" | "cache" | "sync-state" | "ephemeral";
 
@@ -94,8 +97,8 @@ export const STORAGE_REGISTRY: readonly StorageKeySpec[] = [
     { area: "local", match: "exact", key: STORAGE_KEYS.USER_PROXY, bucket: "settings", retention: "persistent", owner: "helperRouting" },
     { area: "local", match: "exact", key: STORAGE_KEYS.MANAGER_OPEN, bucket: "settings", retention: "ephemeral", owner: "background" },
 
-    // Session: live store snapshots & runtime state
-    { area: "session", match: "prefix", key: STORAGE_KEYS.SESSION_STORES_PREFIX, bucket: "sessionStores", retention: "ephemeral", owner: "engine/storeOwner" },
+    // Session: runtime state
+    { area: "session", match: "exact", key: STORAGE_KEYS.SESSION_SNAPSHOTS_MARK, bucket: "sessionOther", retention: "ephemeral", owner: "engine/snapshots" },
     { area: "session", match: "exact", key: STORAGE_KEYS.SESSION_PAGES, bucket: "sessionOther", retention: "ephemeral", owner: "engine/pages" },
     { area: "session", match: "exact", key: STORAGE_KEYS.SESSION_RULES_STATE, bucket: "sessionOther", retention: "ephemeral", owner: "engine/strategies/rulesStrategy" },
     { area: "session", match: "exact", key: STORAGE_KEYS.SESSION_TOAST_QUEUE, bucket: "sessionOther", retention: "ephemeral", owner: "engine/toastCenter" },
@@ -117,10 +120,6 @@ const LOCAL_PREFIXES = STORAGE_REGISTRY.filter((s) => s.area === "local" && s.ma
     bucket: LocalUsageBucket;
 })[];
 
-const SESSION_PREFIXES = STORAGE_REGISTRY.filter((s) => s.area === "session" && s.match === "prefix") as readonly (StorageKeySpec & {
-    bucket: SessionUsageBucket;
-})[];
-
 export function classifyLocalKey(key: string): LocalUsageBucket {
     const exact = LOCAL_EXACT.get(key);
     if (exact) return exact;
@@ -128,13 +127,6 @@ export function classifyLocalKey(key: string): LocalUsageBucket {
         if (key.startsWith(spec.key)) return spec.bucket;
     }
     return "settings";
-}
-
-export function classifySessionKey(key: string): SessionUsageBucket {
-    for (const spec of SESSION_PREFIXES) {
-        if (key.startsWith(spec.key)) return spec.bucket;
-    }
-    return "sessionOther";
 }
 
 export function scriptIdFromLocalStoreKey(key: string): string | null {

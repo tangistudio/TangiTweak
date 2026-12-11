@@ -262,7 +262,7 @@ export const perf = {
         win.offWriteWarned.add(key);
         dlogLevel("perf", "warn", `"${scriptName}" is off, but its store "${storeName}" still gets writes${page ? ` (page ${page})` : ""}`);
     },
-    /** the store owner saved a script's changed stores to chrome.storage.session (survives a service-worker restart) */
+    /** the store owner snapshotted a script's changed stores to IndexedDB (survives a service-worker restart) */
     sessionWrite(scriptName: string, w: { stores: string[]; bytes: number; syncMs: number; ms: number }): void {
         win.sessionWrites++;
         win.sessionBytes += w.bytes;

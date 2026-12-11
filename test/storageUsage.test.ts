@@ -1,3 +1,5 @@
+import "fake-indexeddb/auto";
+import { IDBFactory } from "fake-indexeddb";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { DATA_FILES_KEY } from "../src/background/engine/dataFiles";
 import { PACKAGE_MODULES_KEY, PACKAGE_TYPINGS_KEY } from "../src/shared/packageImports";
@@ -51,6 +53,7 @@ describe("storageUsage", () => {
 
     beforeEach(() => {
         vi.resetModules();
+        (globalThis as any).indexedDB = new IDBFactory();
         const pkgJson = JSON.stringify({
             name: "alpha-tweak",
             dependencies: { tangitweak: "^0.43.0", dayjs: "1.11.13" },
@@ -83,9 +86,6 @@ describe("storageUsage", () => {
         });
         session = makeArea(
             {
-                "ttStores.s1": { v: 2, keys: ["prefs", "log@1.1.a"] },
-                "ttStores.s1.prefs": { rev: 1, data: { theme: "dark" } },
-                "ttStores.s1.log@1.1.a": { rev: 2, data: { payload: "y".repeat(500) } },
                 ttPages: { p1: { tabId: 1 } },
             },
             10 * 1024 * 1024
@@ -102,6 +102,12 @@ describe("storageUsage", () => {
 
     it("collects global and per-tweak storage/memory breakdown with shared package attribution", async () => {
         const { collectStorageUsage } = await import("../src/background/storageUsage");
+        const snapshots = await import("../src/background/engine/snapshots");
+        await snapshots.setMany({
+            "ttStores.s1": { v: 2, keys: ["prefs", "log@1.1.a"] },
+            "ttStores.s1.prefs": { rev: 1, data: { theme: "dark" } },
+            "ttStores.s1.log@1.1.a": { rev: 2, data: { payload: "y".repeat(500) } },
+        });
         const report = await collectStorageUsage();
 
         expect(report.summary.localBytes).toBeGreaterThan(0);
@@ -114,6 +120,7 @@ describe("storageUsage", () => {
         const orphanBucket = report.global.find((b) => b.id === "orphans");
         expect(orphanBucket?.warn).toBe(true);
         expect(report.global.find((b) => b.id === "analyzeCache")?.count).toBe(1);
+        expect(report.global.find((b) => b.id === "sessionStores")?.count).toBe(3);
 
         // Per-tweak groups alpha/index + alpha/helper + alpha/*.json under "alpha-tweak"
         const alpha = report.tweaks.find((t) => t.name === "alpha-tweak");

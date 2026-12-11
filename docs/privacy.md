@@ -32,9 +32,10 @@ debug. It's cleared when the browser closes.
 
 ## Where data is stored
 
-- **Extension storage** (`chrome.storage.local` and `chrome.storage.session`):
-  scripts, data files, parameter values, settings, installed packages and the
-  state scripts save with `tweak.globalStore`, `tweak.pageStore` and `tweak.siteStore`.
+- **Extension storage** (`chrome.storage.local`, `chrome.storage.session` and
+  the extension's IndexedDB): scripts, data files, parameter values, settings,
+  installed packages and the state scripts save with `tweak.globalStore`,
+  `tweak.pageStore` and `tweak.siteStore`.
   It stays on your device and is removed when you uninstall TangiTweak.
 - **Folder sync** (optional): if you connect a folder, scripts and settings are
   written there.

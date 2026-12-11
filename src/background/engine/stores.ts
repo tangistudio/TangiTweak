@@ -8,6 +8,7 @@ import { Endpoint, type Json, type StorePersist, type WireRequest, type WireResp
 import { sandboxLink, serveSandbox } from "../sandboxLink";
 import { isTabScope, jsonBytes, tabScopeId } from "../../shared/storeOps";
 import { StoreOwner } from "./storeOwner";
+import * as snapshots from "./snapshots";
 import { log } from "./logs";
 import { scriptStorageAll, scriptStorageSet, scriptStorageDelete, getScript, listScripts } from "./scriptStore";
 import { backgroundFetch } from "./ttFetch";
@@ -25,13 +26,12 @@ export const storeOwner = new StoreOwner({
     storageAll: (s) => scriptStorageAll(s),
     storageSet: (s, k, v) => scriptStorageSet(s, k, v),
     storageDelete: (s, k) => scriptStorageDelete(s, k),
-    ...((globalThis as any).chrome?.storage?.session
+    ...(typeof indexedDB !== "undefined" && (globalThis as any).chrome?.storage?.session
         ? {
-              sessionGet: async (k: string) => (await chrome.storage.session.get(k))?.[k],
-              sessionGetMany: (keys: string[]) => chrome.storage.session.get(keys),
-              sessionSet: (k: string, v: unknown) => chrome.storage.session.set({ [k]: v }),
-              sessionSetMany: (items: Record<string, unknown>) => chrome.storage.session.set(items),
-              sessionRemove: (keys: string | string[]) => chrome.storage.session.remove(keys),
+              sessionGet: snapshots.get,
+              sessionGetMany: snapshots.getMany,
+              sessionSetMany: snapshots.setMany,
+              sessionRemove: snapshots.remove,
           }
         : {}),
     log: ownerLog,

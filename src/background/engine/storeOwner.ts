@@ -5,14 +5,14 @@
  * it, bumps the store's rev and patches every replica of the script.
  *
  * Persistence: a store's persisted fields go to the script's storage under
- * `"$store:<name>"` (write-behind); MV3 also keeps the full state in
- * `chrome.storage.session` so a service-worker restart resumes at the
- * same rev.
+ * `"$store:<name>"` (write-behind); MV3 also snapshots the full state to
+ * IndexedDB (snapshots.ts, kept for one browser session) so a service-worker
+ * restart resumes at the same rev.
  *
  * `tweak.pageStore`: a declare with `scope: "page"` sets the template; each
  * page's copy is made from it when a context first uses it on that page
  * (rev 0) and dropped when the page ends (`dropPage`). Copies are keyed
- * `storeKey(name, page)` and never persisted (MV3: session only).
+ * `storeKey(name, page)` and never persisted (MV3: snapshots only).
  */
 import type { Endpoint, Json, StoreOp, StorePersist, StoreSnapshot } from "../../shared/wire";
 import { STORE_MAX_BYTES, applyOps, badPath, badValue, cloneJson, isPlainObject, isTabScope, jsonBytes, jsonEqual, missingOps, persistedPart, splitStoreKey, storeKey, tabScopeId, tabScopeOfPage } from "../../shared/storeOps";
@@ -38,14 +38,14 @@ export interface StoreOwnerDeps {
     storageAll(scriptId: string): Promise<Record<string, any>>;
     storageSet(scriptId: string, key: string, value: unknown): Promise<void>;
     storageDelete?(scriptId: string, key: string): Promise<void>;
-    /** chrome.storage.session (MV3); absent: state lives as long as this context */
+    /** store snapshots, kept for one browser session (MV3: snapshots.ts); absent: state lives as long as this context */
     sessionGet?(key: string): Promise<any>;
     sessionGetMany?(keys: string[]): Promise<Record<string, any>>;
     sessionSet?(key: string, value: unknown): Promise<void>;
     sessionSetMany?(items: Record<string, unknown>): Promise<void>;
     sessionRemove?(keys: string | string[]): Promise<void>;
     log?(scriptId: string, msg: string, level: "info" | "warn" | "error"): void;
-    /** a script's changed stores went to chrome.storage.session: `syncMs` blocked the thread, `ms` until saved */
+    /** a script's changed stores were snapshotted: `syncMs` blocked the thread, `ms` until saved */
     onSessionWrite?(scriptId: string, w: { stores: string[]; bytes: number; syncMs: number; ms: number }): void;
     /** a page still shows (src/background/engine/pages.ts); absent: every page does */
     pageAlive?(page: string): boolean;
@@ -699,7 +699,7 @@ export class StoreOwner {
         try {
             const writeKeys = Object.keys(items);
             if (writeKeys.length) {
-                // the call serializes `items` before it returns: that part blocks the thread
+                // the call copies `items` before it returns: that part blocks the thread
                 const saved = this.deps.sessionSetMany
                     ? this.deps.sessionSetMany(items)
                     : Promise.all(writeKeys.map((k) => this.deps.sessionSet!(k, items[k])));
