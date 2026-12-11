@@ -167,7 +167,8 @@ export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, 
     for (const s of scripts) {
         const a = analyzed.get(s.id);
         if (!s.enabled || !a || a.error || !a.meta.active) continue;
-        if (!a.meta.routes.some((r) => r.kind === "onDocument" && pageWorld(r) !== "isolated")) continue;
+        const routes = a.meta.routes.filter((r) => r.kind === "onDocument" && pageWorld(r) !== "isolated");
+        if (!routes.length) continue;
         const units = [scriptUnit(s.meta.name, toRunnableJs(s.code), a.syntaxError)];
         const pkgMods: { url: string; js: string }[] = [];
         for (const l of libsOf(new Set(a.deps))) {
@@ -175,7 +176,7 @@ export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, 
             else if (l.pkg) pkgMods.push({ url: l.name, js: l.pkg.js });
         }
         if (pkgMods.length) units.push(packageUnits(pkgMods));
-        out.push({ id: s.id, units });
+        out.push({ id: s.id, units, routes });
     }
     return out;
 }

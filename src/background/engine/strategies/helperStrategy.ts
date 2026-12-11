@@ -15,7 +15,7 @@ import type { BodyOp } from "../../../shared/bodyOps";
 import { bodyKind, getTextTypes } from "../../../shared/bodyKind";
 import { bytesToBase64, base64ToBytes } from "../../../shared/bytesPack";
 import { headerValue, requestBodyFrom } from "../../../shared/requestBody";
-import { hostPatternOf, type SystemProxyInfo } from "../../../shared/pac";
+import { type SystemProxyInfo } from "../../../shared/pac";
 import { indexRoutes, takesBinary, type RouteMeta } from "../../../shared/route";
 import { dlogLevel } from "../../../shared/debugLog";
 import { helperInstallCommand, helperInstallShell, isHelperOutdated, MIN_HELPER_VERSION } from "../../../shared/helperInstall";
@@ -121,18 +121,6 @@ export function applyHeaderMods(pairs: Pairs, mods: { set?: Record<string, any>;
 
 function withNoStore(pairs: Pairs): Pairs {
     return [...pairs.filter(([k]) => !/^(cache-control|expires|etag|last-modified)$/i.test(k)), ["cache-control", "no-store"]];
-}
-
-/** webRequest filter URLs for a set of `match` URLPatterns (valid match patterns only) */
-export function filterUrlsFor(patterns: string[]): string[] {
-    const out = new Set<string>();
-    for (const p of patterns) {
-        const host = hostPatternOf(p);
-        // valid match-pattern hosts: "*", "*.x.y", or a plain host (no ports, no inner stars)
-        if (host === null || !/^(\*|(\*\.)?[a-z0-9.-]+|\[[0-9a-f:.]+\])(:\d+|:\*)?$/i.test(host)) return ["<all_urls>"];
-        out.add(`*://${host.replace(/:(\d+|\*)$/, "")}/*`);
-    }
-    return [...out];
 }
 
 /** a helper pause's request: webRequest context + requestId (engine/requestCorrelator.ts) */

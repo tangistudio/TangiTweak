@@ -5,6 +5,8 @@ import { debuggerFriendly, debuggerPanesProblem, userScriptsProblem, USER_SCRIPT
 import type { RouteMeta } from "../src/shared/route";
 
 const route = (url: string, index = 0): RouteMeta => ({ kind: "onDocument", api: "onPage", index, url: [url], world: "isolated" }) as any;
+const siteRoute = (url: string): RouteMeta => ({ kind: "onDocument", api: "onSite", index: 0, url: [url] }) as any;
+const anyHost = [siteRoute("https://*/*")];
 
 /** a mocked chrome.userScripts (Chrome 133+ with per-script worlds unless `perWorld: false`) */
 function mockChrome(o: { granted?: boolean; off?: "throw" | "reject" | "missing"; perWorld?: boolean } = {}) {
@@ -114,7 +116,7 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
             { worldId: "s2", csp: ISO_WORLD_CSP, messaging: true },
         ]);
         const r = m.registered.get("tt-iso-s1");
-        expect(r).toMatchObject({ matches: ["<all_urls>"], allFrames: true, runAt: "document_start", world: "USER_SCRIPT", worldId: "s1" });
+        expect(r).toMatchObject({ matches: ["*://a.example/*"], allFrames: true, runAt: "document_start", world: "USER_SCRIPT", worldId: "s1" });
         // the prelude names the script and its routes; the code itself is fetched over L6
         expect(r.js[0].code).toContain('"s":"s1"');
         expect(r.js[0].code).toContain("https://a.example/*");
@@ -173,18 +175,45 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
     it("onSite: one MAIN-world registration per script; a save updates it and runs nothing in open tabs", async () => {
         const m = mockChrome();
         m.us.execute = vi.fn(async () => []);
-        await syncUserScripts([], [{ id: "s1", units: ["u1", "lib"] }]);
+        await syncUserScripts([], [{ id: "s1", units: ["u1", "lib"], routes: anyHost }]);
         const reg = m.registered.get("tt-main-s1");
         expect(reg).toMatchObject({ matches: ["*://*/*"], allFrames: true, runAt: "document_start", world: "MAIN", js: [{ code: "u1" }, { code: "lib" }] });
-        await syncUserScripts([], [{ id: "s1", units: ["u2", "lib"] }, { id: "s2", units: ["v1"] }]);
+        await syncUserScripts([], [{ id: "s1", units: ["u2", "lib"], routes: anyHost }, { id: "s2", units: ["v1"], routes: anyHost }]);
         expect(m.calls).toEqual(["register tt-main-s1", "update tt-main-s1", "register tt-main-s2"]);
         // unchanged: nothing re-registered; undefined keeps the onSite list
         await syncUserScripts([{ id: "s1", routes: [route("https://a.example/*")] }]);
         expect(m.registered.has("tt-main-s1") && m.registered.has("tt-main-s2")).toBe(true);
-        await syncUserScripts([], [{ id: "s2", units: ["v1"] }]);
+        await syncUserScripts([], [{ id: "s2", units: ["v1"], routes: anyHost }]);
         expect(m.registered.has("tt-main-s1")).toBe(false);
         // open pages ask for what they lack (runSiteUnits): a tab that can't run code now holds up no sync
         expect(m.us.execute).not.toHaveBeenCalled();
+    });
+
+    it("registrations inject only on their routes' hosts (any-host routes: every page); an older version's every-page registration is narrowed once", async () => {
+        const m = mockChrome();
+        const iso = [
+            { id: "s1", routes: [route("https://{:region.}?cloud.a.example/*"), route("https://b.example:8080/x", 1)] },
+            { id: "s2", routes: [route("https://*/*")] },
+        ];
+        const site = [{ id: "s3", units: ["u"], routes: [siteRoute("https://c.example/*")] }];
+        await syncUserScripts(iso, site);
+        expect(m.registered.get("tt-iso-s1").matches).toEqual(["*://*.a.example/*", "*://b.example/*"]);
+        expect(m.registered.get("tt-iso-s2").matches).toEqual(["<all_urls>"]);
+        expect(m.registered.get("tt-main-s3").matches).toEqual(["*://c.example/*"]);
+        // what an older version registered: the same code on every page
+        m.registered.get("tt-iso-s1").matches = ["<all_urls>"];
+        m.registered.get("tt-main-s3").matches = ["*://*/*"];
+        resetUserScripts(); // a restarted worker reads Chrome's list
+        m.calls.length = 0;
+        await syncUserScripts(iso, site);
+        expect(m.calls).toEqual(["update tt-iso-s1", "update tt-main-s3"]);
+        expect(m.registered.get("tt-iso-s1").matches).toEqual(["*://*.a.example/*", "*://b.example/*"]);
+        // Chrome keeps matches in a sorted set: listed in another order, the registration still counts as current
+        m.registered.get("tt-iso-s1").matches.reverse();
+        resetUserScripts();
+        m.calls.length = 0;
+        await syncUserScripts(iso, site);
+        expect(m.calls).toEqual([]);
     });
 
     it("onSite: the units a page's hook asked for run in that document only", async () => {
@@ -351,7 +380,7 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         const m = mockChrome();
         const s1 = { id: "s1", routes: [route("https://a.example/*")] };
         const s2 = { id: "s2", routes: [route("https://b.example/*")] };
-        const site1 = { id: "s1", units: ["u1"] };
+        const site1 = { id: "s1", units: ["u1"], routes: [siteRoute("https://a.example/*")] };
         await syncUserScripts([s1, s2], [site1]);
         expect(m.us.getScripts.mock.calls.filter((c: any[]) => c.length === 0)).toHaveLength(1);
         expect(m.us.configureWorld).toHaveBeenCalledTimes(2);

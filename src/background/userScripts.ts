@@ -34,7 +34,8 @@
  * in that document ({@link runSiteUnits}, Chrome 135+), where the hook
  * runs them as a hot update.
  */
-import type { RouteMeta } from "../shared/route";
+import { routePatterns, type RouteMeta } from "../shared/route";
+import { matchPatternsFor } from "../shared/matcher";
 import type { UserScriptsStatus } from "../shared/userScriptsStatus";
 import { dlogLevel } from "../shared/debugLog";
 import { beginBusy } from "./engine/busy";
@@ -60,6 +61,8 @@ export interface IsoScript {
 export interface SiteScript {
     id: string;
     units: string[];
+    /** its onSite routes (the registration injects only on their hosts) */
+    routes: RouteMeta[];
 }
 
 let status: { value: UserScriptsStatus; at: number } | null = null;
@@ -90,9 +93,10 @@ async function step<T>(name: string, work: () => Promise<T>): Promise<T> {
     }
 }
 
-/** ` (queued 2100, register 9520, 3712 KB registered)`; the next line starts over */
-function stepNote(bytes: number): string {
-    const parts = [...(syncQueuedMs >= 10 ? [`queued ${syncQueuedMs}`] : []), ...syncSteps, `${Math.round(bytes / 1024)} KB registered`];
+/** ` (queued 2100, register 9520, 3712 KB registered, 648 KB on every page)`; the next line starts over */
+function stepNote(bytes: number, everyPage: number): string {
+    const kb = (n: number) => Math.round(n / 1024);
+    const parts = [...(syncQueuedMs >= 10 ? [`queued ${syncQueuedMs}`] : []), ...syncSteps, `${kb(bytes)} KB registered, ${kb(everyPage)} KB on every page`];
     syncQueuedMs = 0;
     syncSteps = [];
     return ` (${parts.join(", ")})`;
@@ -151,6 +155,13 @@ export function onUserScriptsStatus(fn: (s: UserScriptsStatus) => void): void {
 }
 
 const preludeFor = (s: IsoScript): string => `(globalThis.__ttIsoQ ||= []).push(${JSON.stringify({ s: s.id, routes: s.routes })});`;
+
+/** a registration's code and where it injects (Chrome keeps `matches` in a sorted set) */
+const regHash = (r: { js?: { code?: string }[]; matches?: string[] }): string =>
+    contentHash(`${(r.js || []).map((j) => j.code ?? "").join("\0")}\0${[...(r.matches || [])].sort().join(",")}`);
+
+/** the hosts `routes` can run on, as match patterns: a registration injects (and is parsed) in every frame it matches */
+const matchesFor = (routes: RouteMeta[], any?: string): string[] => matchPatternsFor(routes.flatMap((r) => routePatterns(r.url)), any);
 
 let runtime: Promise<string> | null = null;
 /** the packaged runtime's source (read once) */
@@ -228,26 +239,21 @@ async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
             // registrations under the ids of the extension's former name (Wiretrick) would run stale code
             const stale = registered.filter((r) => /^wt-(iso|main)-/.test(r.id)).map((r) => r.id);
             if (stale.length) await step("unregister-stale", () => us.unregister({ ids: stale }));
-            haveIso = new Map(
-                registered
-                    .filter((r) => r.id.startsWith(ID_PREFIX))
-                    .map((r) => [r.id, { code: contentHash(String(r.js?.[0]?.code ?? "")), worldId: r.worldId }])
-            );
-            haveSite = new Map(
-                registered
-                    .filter((r) => r.id.startsWith(SITE_PREFIX))
-                    .map((r) => [r.id, contentHash((r.js || []).map((j: any) => j.code).join("\0"))])
-            );
+            haveIso = new Map(registered.filter((r) => r.id.startsWith(ID_PREFIX)).map((r) => [r.id, { code: regHash(r), worldId: r.worldId }]));
+            haveSite = new Map(registered.filter((r) => r.id.startsWith(SITE_PREFIX)).map((r) => [r.id, regHash(r)]));
         }
         const add: any[] = [];
         const change: any[] = [];
         const nextIso = new Map<string, { code: string; worldId?: string }>();
         let isoBytes = 0;
+        let isoEvery = 0;
         for (const s of want) {
             const code = `${preludeFor(s)}\n${source}`;
+            // <all_urls> (with file://) for an any-host route; the runtime still checks the frame's URL against the routes
+            const reg: any = { id: ID_PREFIX + s.id, matches: matchesFor(s.routes), allFrames: true, runAt: "document_start", world: "USER_SCRIPT", js: [{ code }] };
             isoBytes += code.length;
-            const hash = contentHash(code);
-            const reg: any = { id: ID_PREFIX + s.id, matches: ["<all_urls>"], allFrames: true, runAt: "document_start", world: "USER_SCRIPT", js: [{ code }] };
+            if (reg.matches[0] === "<all_urls>") isoEvery += code.length;
+            const hash = regHash(reg);
             if (perWorld) reg.worldId = s.id;
             nextIso.set(reg.id, { code: hash, worldId: perWorld ? s.id : undefined });
             const old = haveIso.get(reg.id);
@@ -270,7 +276,7 @@ async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
         if (change.length) await step("update", () => us.update(change));
         if (add.length) await step("register", () => us.register(add));
         syncedIso = nextIso;
-        dlogLevel("userScripts", "debug", `user scripts: ${want.length} registered (${add.length} new, ${change.length} changed, ${haveIso.size} removed)${perWorld ? "" : ", shared world"}${fromCache ? " [cached]" : ""} — ${Date.now() - t0} ms${stepNote(isoBytes)}`);
+        dlogLevel("userScripts", "debug", `user scripts: ${want.length} registered (${add.length} new, ${change.length} changed, ${haveIso.size} removed)${perWorld ? "" : ", shared world"}${fromCache ? " [cached]" : ""} — ${Date.now() - t0} ms${stepNote(isoBytes, isoEvery)}`);
         syncedSite = await syncSite(us, site, haveSite);
     } catch (e) {
         clearSyncCache();
@@ -289,10 +295,13 @@ async function syncSite(us: any, want: SiteScript[], have: Map<string, string>):
     const change: any[] = [];
     const nextSite = new Map<string, string>();
     let bytes = 0;
+    let every = 0;
     for (const s of want) {
-        for (const u of s.units) bytes += u.length;
-        const reg = { id: SITE_PREFIX + s.id, matches: ["*://*/*"], allFrames: true, runAt: "document_start", world: "MAIN", js: s.units.map((code) => ({ code })) };
-        const hash = contentHash(s.units.join("\0"));
+        const reg = { id: SITE_PREFIX + s.id, matches: matchesFor(s.routes, "*://*/*"), allFrames: true, runAt: "document_start", world: "MAIN", js: s.units.map((code) => ({ code })) };
+        const n = s.units.reduce((sum, u) => sum + u.length, 0);
+        bytes += n;
+        if (reg.matches[0] === "*://*/*") every += n;
+        const hash = regHash(reg);
         nextSite.set(reg.id, hash);
         const was = have.get(reg.id);
         have.delete(reg.id);
@@ -302,7 +311,7 @@ async function syncSite(us: any, want: SiteScript[], have: Map<string, string>):
     if (have.size) await step("site-unregister", () => us.unregister({ ids: [...have.keys()] }));
     if (change.length) await step("site-update", () => us.update(change));
     if (add.length) await step("site-register", () => us.register(add));
-    dlogLevel("userScripts", "debug", `user scripts (onSite): ${want.length} registered (${add.length} new, ${change.length} changed, ${have.size} removed) — ${Date.now() - t0} ms${stepNote(bytes)}`);
+    dlogLevel("userScripts", "debug", `user scripts (onSite): ${want.length} registered (${add.length} new, ${change.length} changed, ${have.size} removed) — ${Date.now() - t0} ms${stepNote(bytes, every)}`);
     return nextSite;
 }
 

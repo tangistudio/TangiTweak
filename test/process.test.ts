@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { HelperStrategy, applyHeaderMods, base64ToBytes, bytesToBase64, filterUrlsFor, helperRouteOf, pairsToObject } from "../src/background/engine/strategies/helperStrategy";
+import { HelperStrategy, applyHeaderMods, base64ToBytes, bytesToBase64, helperRouteOf, pairsToObject } from "../src/background/engine/strategies/helperStrategy";
 import { helperActive, setHelperActive, strategyUnavailable } from "../src/background/engine/strategies/helperState";
 import { ownedRoutes } from "../src/background/engine/strategies/strategyScripts";
 import { normalizeRoute } from "../src/shared/route";
@@ -165,11 +165,6 @@ describe("helpers", () => {
             ["set-cookie", "c=3"],
         ]);
         expect(pairsToObject([["A", "1"], ["a", "2"]])).toEqual({ a: "1, 2" });
-    });
-    it("filter urls: plain hosts kept, odd hosts widen to <all_urls>", () => {
-        expect(filterUrlsFor(["https://*.x.com/*", "*://y.io:8080/a"])).toEqual(["*://*.x.com/*", "*://y.io/*"]);
-        expect(filterUrlsFor(["*"])).toEqual(["<all_urls>"]);
-        expect(filterUrlsFor(["https://a*b.com/*"])).toEqual(["<all_urls>"]);
     });
     it("base64 round-trips binary", () => {
         const b = new Uint8Array(70000).map((_, i) => i % 256);

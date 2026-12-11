@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { match, matchReplace, matchAny, matchPatternError, hostGlobOf, urlGlobOf } from "../src/shared/matcher";
+import { match, matchReplace, matchAny, matchPatternError, hostGlobOf, urlGlobOf, matchPatternsFor } from "../src/shared/matcher";
 
 // Ported from test/matchTest.js — [pattern, replace, input, expected]
 const cases: [string, string, string, string][] = [
@@ -108,6 +108,21 @@ describe("hostGlobOf / urlGlobOf", () => {
         expect(urlGlobOf("https://cdn.x.io:*/*")).toBe("https://cdn.x.io*/*");
         expect(urlGlobOf("http{s}?://example.com/*")).toBe("*://example.com/*");
         expect(urlGlobOf("<all_urls>")).toBe("*");
+    });
+});
+
+describe("matchPatternsFor (Chrome match patterns)", () => {
+    it("covers each pattern's host on any port; a host with pattern syntax keeps the whole labels of its literal tail", () => {
+        expect(matchPatternsFor(["https://*.x.com/*", "*://y.io:8080/a", "https://y.io/b"])).toEqual(["*://*.x.com/*", "*://y.io/*"]);
+        expect(matchPatternsFor(["https://{:region.}?cloud-dev.mongodb.com/*", "https://:cdn(a|b).mongodb-cdn.com/x"])).toEqual(["*://*.mongodb.com/*", "*://*.mongodb-cdn.com/*"]);
+        expect(matchPatternsFor(["https://a*b.com/*", "http://localhost:8080/*"])).toEqual(["*://*.com/*", "*://localhost/*"]);
+    });
+    it("any host when one pattern could match any host, or its host isn't one Chrome takes", () => {
+        for (const p of ["*", "<all_urls>", "https://*/*", "https://*foo/*", "file:///x/*", "https://{:a.}?1.2.3.4/*", "not a pattern"]) {
+            expect(matchPatternsFor(["https://x.com/*", p])).toEqual(["<all_urls>"]);
+        }
+        expect(matchPatternsFor([])).toEqual(["<all_urls>"]);
+        expect(matchPatternsFor(["https://*/*"], "*://*/*")).toEqual(["*://*/*"]);
     });
 });
 

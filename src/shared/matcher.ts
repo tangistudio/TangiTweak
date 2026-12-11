@@ -227,3 +227,31 @@ export function urlGlobOf(pattern: string): string {
     const proto = PLAIN.test(p.protocol) ? p.protocol : "*";
     return `${proto}://${host.replace(/:\*$/, "*")}/*`;
 }
+
+/**
+ * Chrome match patterns covering every http(s) URL `patterns` can match, or
+ * `[any]` when one could match any host. Over-approximates: any port, and a
+ * host with pattern syntax keeps the whole labels of its literal tail
+ * (":cdn(a|b).x.com" and "{:region.}?cloud.x.com" → "*.x.com", "a*b.com" → "*.com").
+ */
+export function matchPatternsFor(patterns: string[], any = "<all_urls>"): string[] {
+    const out = new Set<string>();
+    for (const p of patterns) {
+        const host = chromeHostOf(cached(p)?.hostname ?? "");
+        if (!host) return [any];
+        out.add(`*://${host}/*`);
+    }
+    return out.size ? [...out] : [any];
+}
+
+function chromeHostOf(hostname: string): string | null {
+    const tail = /[^:(){}?+*\\]*$/.exec(hostname)![0];
+    const host = tail === hostname ? tail : tail.startsWith(".") ? `*${tail}` : tail.includes(".") ? `*${tail.slice(tail.indexOf("."))}` : "";
+    const bare = host.replace(/^\*\./, "");
+    // one host Chrome can't canonicalize fails the whole register() call; an IP-like tail ("*.2.3.4") wouldn't match
+    try {
+        return bare && new URL(`http://${bare}/`).hostname === bare ? host : null;
+    } catch {
+        return null;
+    }
+}
