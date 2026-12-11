@@ -1173,10 +1173,10 @@ export function createPipeline(
         }
         return reloadInFlight;
     }
-    function notifyAffectedTabs(broadcastAll: boolean, allFrames: boolean, affectedPatterns: string[]): void {
+    function notifyAffectedTabs(tabs: chrome.tabs.Tab[], broadcastAll: boolean, allFrames: boolean, affectedPatterns: string[]): void {
         const matchesUrl = (url: string | undefined): boolean => broadcastAll || !url || originMatchAny(affectedPatterns, url);
-        chrome.tabs.query({}, (tabs) => {
-            for (const t of tabs || []) {
+        {
+            for (const t of tabs) {
                 if (t.id === undefined) continue;
                 const tabId = t.id;
                 if (broadcastAll) {
@@ -1220,8 +1220,45 @@ export function createPipeline(
                     } catch {}
                 }
             }
+        }
+    }
+    // Hot updates go to the tabs on screen (each window's active tab) right away. Hidden tabs only get
+    // marked: with dozens of tabs and their utility iframes, re-running onSite code everywhere at once
+    // queued the visible tab behind them for seconds. A hidden tab catches up when it's shown.
+    const staleTabs = new Set<number>();
+    let lastPushed: { s: string; codeHash: string }[] = [];
+    function pushHotUpdate(scripts: { s: string; codeHash: string }[], broadcastAll: boolean, allFrames: boolean, affectedPatterns: string[]): void {
+        lastPushed = scripts;
+        chrome.tabs.query({}, (all) => {
+            const tabs = all || [];
+            const hidden = new Set(tabs.filter((t) => t.active === false && t.id !== undefined).map((t) => t.id!));
+            for (const id of hidden) staleTabs.add(id);
+            pushBundleUpdate(
+                scripts,
+                (link) =>
+                    !hidden.has(link.tabId) &&
+                    (broadcastAll || ((allFrames || link.frameId === 0) && (!link.port.sender?.url || originMatchAny(affectedPatterns, link.port.sender.url))))
+            );
+            revalidateOverlayLinks();
+            notifyAffectedTabs(
+                tabs.filter((t) => t.id === undefined || !hidden.has(t.id)),
+                broadcastAll,
+                allFrames,
+                affectedPatterns
+            );
         });
     }
+    function catchUpTab(tabId: number): void {
+        if (!staleTabs.delete(tabId)) return;
+        pushBundleUpdate(lastPushed, (link) => link.tabId === tabId);
+        try {
+            chrome.tabs.sendMessage(tabId, { type: "bundleUpdate" }, () => void (chrome.runtime as any).lastError);
+        } catch {}
+    }
+    const onTabActivated = (info: { tabId: number }) => catchUpTab(info.tabId);
+    const onTabGone = (tabId: number) => void staleTabs.delete(tabId);
+    chrome.tabs?.onActivated?.addListener(onTabActivated);
+    chrome.tabs?.onRemoved?.addListener(onTabGone);
     async function reloadNow(seq: number): Promise<void> {
         invalidateSnapshot();
         const snapGen = snapshotGen;
@@ -1314,14 +1351,12 @@ export function createPipeline(
         // HOT RELOAD: push the new bundle only to tabs/frames whose URL matches the changed scripts
         // (on boot, startup bootstrapping waits for pipeline.ready and fetches fresh bundles).
         if (pageFacingChanged && !isBoot) {
-            pushBundleUpdate(
+            pushHotUpdate(
                 scripts.filter((x) => x.enabled).map((x) => ({ s: x.id, codeHash: contentHash(x.code) })),
-                broadcastAll
-                    ? undefined
-                    : (link) => (allFrames || link.frameId === 0) && (!link.port.sender?.url || originMatchAny(affectedPatterns, link.port.sender.url))
+                broadcastAll,
+                allFrames,
+                affectedPatterns
             );
-            revalidateOverlayLinks();
-            notifyAffectedTabs(broadcastAll, allFrames, affectedPatterns);
         }
         pushPreviewUpdate(scripts.map((x) => ({ s: x.id, codeHash: contentHash(x.code) })));
     }
@@ -1419,6 +1454,8 @@ export function createPipeline(
             offProcess();
             chrome.storage.onChanged.removeListener(onStorage);
             chrome.tabs?.onRemoved?.removeListener(onSiteTabRemoved);
+            chrome.tabs?.onActivated?.removeListener(onTabActivated);
+            chrome.tabs?.onRemoved?.removeListener(onTabGone);
             if (__FIREFOX__) {
                 const onDone = (details: any) => {
                     extensionStrategy.pruneRequest?.(details.requestId);

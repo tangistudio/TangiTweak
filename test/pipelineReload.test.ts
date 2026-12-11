@@ -8,7 +8,8 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
     let analyzedState: Map<string, Analyzed>;
     let analyzeCalls: number;
     let analyzeGate: Promise<void> | null;
-    let tabsState: { id: number; url: string; frames: { frameId: number; url: string }[] }[];
+    let tabsState: { id: number; url: string; active?: boolean; frames: { frameId: number; url: string }[] }[];
+    let onActivated: ((info: { tabId: number }) => void) | null;
     let sentMessages: { tabId: number; msg: any; frameId?: number }[];
     let bridgeLinksState: { tabId: number; frameId: number; url?: string }[];
     let pushedTo: { tabId: number; frameId: number }[];
@@ -43,6 +44,7 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         analyzeCalls = 0;
         analyzeGate = null;
         tabsState = [];
+        onActivated = null;
         sentMessages = [];
         bridgeLinksState = [];
         pushedTo = [];
@@ -77,7 +79,8 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
                 onRemoved: { addListener: () => {}, removeListener: () => {} },
                 onUpdated: { addListener: () => {}, removeListener: () => {} },
                 onReplaced: { addListener: () => {}, removeListener: () => {} },
-                query: (_q: any, cb: (tabs: any[]) => void) => cb(tabsState.map((t) => ({ id: t.id, url: t.url }))),
+                onActivated: { addListener: (fn: any) => (onActivated = fn), removeListener: () => {} },
+                query: (_q: any, cb: (tabs: any[]) => void) => cb(tabsState.map((t) => ({ id: t.id, url: t.url, active: t.active }))),
                 sendMessage: (tabId: number, msg: any, optsOrCb?: any, cb?: any) => {
                     const frameId = typeof optsOrCb === "object" ? optsOrCb.frameId : undefined;
                     sentMessages.push({ tabId, msg, frameId });
@@ -340,5 +343,33 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
             { tabId: 2, frameId: 0 },
         ]);
         expect(sentMessages.map((m) => m.tabId)).toEqual([1, 2, 3]);
+    });
+    it("updates hidden tabs only when they are shown again", async () => {
+        const route: RouteMeta[] = [{ kind: "onDocument", index: 0, url: ["*://jira.mongodb.org/*"], exclude: [] }];
+        setScripts([makeScript("jira", "jira/index", "v1", route)]);
+        const frames = (u: string) => [{ frameId: 0, url: u }];
+        tabsState = [
+            { id: 1, url: "https://jira.mongodb.org/a", active: true, frames: frames("https://jira.mongodb.org/a") },
+            { id: 2, url: "https://jira.mongodb.org/b", active: false, frames: frames("https://jira.mongodb.org/b") },
+        ];
+        bridgeLinksState = [
+            { tabId: 1, frameId: 0, url: "https://jira.mongodb.org/a" },
+            { tabId: 2, frameId: 0, url: "https://jira.mongodb.org/b" },
+        ];
+        const p = await bootPipeline();
+        pushedTo = [];
+        sentMessages = [];
+
+        setScripts([makeScript("jira", "jira/index", "v2", route)]);
+        await p.reload();
+        expect(pushedTo).toEqual([{ tabId: 1, frameId: 0 }]);
+
+        pushedTo = [];
+        onActivated!({ tabId: 2 });
+        expect(pushedTo).toEqual([{ tabId: 2, frameId: 0 }]);
+        // only once: showing it again sends nothing
+        pushedTo = [];
+        onActivated!({ tabId: 2 });
+        expect(pushedTo).toEqual([]);
     });
 });
