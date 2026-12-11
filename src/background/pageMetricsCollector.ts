@@ -20,6 +20,9 @@ import {
 } from "../shared/pageMetrics";
 
 const COLLECT_TIMEOUT_MS = 400;
+/** a frame that timed out (frozen / discarded tab) is skipped this long, so every poll doesn't wait on it */
+const SLOW_FRAME_SKIP_MS = 15_000;
+const slowUntil = new Map<string, number>();
 
 interface FrameResult {
     tabId: number;
@@ -36,7 +39,10 @@ export interface TabInfo {
 function queryLink(link: BridgeLink): Promise<FrameResult> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<FrameResult>((resolve) => {
-        timer = setTimeout(() => resolve({ tabId: link.tabId, frameId: link.frameId, entries: [] }), COLLECT_TIMEOUT_MS);
+        timer = setTimeout(() => {
+            slowUntil.set(`${link.tabId}:${link.frameId}`, Date.now() + SLOW_FRAME_SKIP_MS);
+            resolve({ tabId: link.tabId, frameId: link.frameId, entries: [] });
+        }, COLLECT_TIMEOUT_MS);
     });
     const req = link.ep
         .call("perf.collect", {})
@@ -264,7 +270,15 @@ export function aggregatePageMetrics(
 }
 
 export async function collectPageMetrics(opts?: { tabId?: number }): Promise<PageMetricsReport> {
-    const links = bridgeLinks(opts?.tabId);
+    const now = Date.now();
+    const links = bridgeLinks(opts?.tabId).filter((l) => {
+        const key = `${l.tabId}:${l.frameId}`;
+        const until = slowUntil.get(key);
+        if (until === undefined) return true;
+        if (until > now) return false;
+        slowUntil.delete(key);
+        return true;
+    });
     if (!links.length) {
         return { collectedAt: Date.now(), tabCount: 0, frameCount: 0, tweaks: [] };
     }

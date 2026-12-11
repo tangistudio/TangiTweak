@@ -4,7 +4,7 @@
  */
 import { scriptHealth } from "../../shared/scriptHealth";
 import { setParamAtPath } from "../../shared/scriptDef";
-import { useEffect, useState, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Switch } from "../components/Switch";
 import { ParamTreeFields } from "../components/ParamField";
 import { IconBell, IconPen } from "../components/icons";
@@ -22,7 +22,13 @@ export function Popup({ api }: { api: PopupApi }) {
     const [toasts, setToasts] = useState<Record<string, ToastActivity>>({});
     const [metrics, setMetrics] = useState<Record<string, TweakPageMetrics>>({});
     const refreshToasts = () => api.toastActivity?.().then(setToasts, () => {});
-    const refreshMetrics = () => api.pageMetrics?.().then(setMetrics, () => {});
+    // one collect at a time: a slow one mustn't stack up behind the 1.5 s poll
+    const metricsBusy = useRef(false);
+    const refreshMetrics = () => {
+        if (metricsBusy.current || !api.pageMetrics) return;
+        metricsBusy.current = true;
+        void api.pageMetrics().then(setMetrics, () => {}).finally(() => (metricsBusy.current = false));
+    };
     const refreshActive = () =>
         api.activeOnTab().then(
             (ids) => setActive((prev) => (sameIds(prev, ids) ? prev : new Set(ids))),

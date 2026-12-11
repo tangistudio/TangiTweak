@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
     PageMetricsTracker,
     activeHandleCount,
@@ -7,7 +7,12 @@ import {
     sanitizeSample,
 } from "../src/shared/pageMetrics";
 import { ScriptLife } from "../src/shared/runLifecycle";
-import { aggregatePageMetrics } from "../src/background/pageMetricsCollector";
+import { aggregatePageMetrics, collectPageMetrics } from "../src/background/pageMetricsCollector";
+
+const links = vi.hoisted(() => [] as any[]);
+vi.mock("../src/background/engine/bridgePorts", () => ({ bridgeLinks: () => links }));
+vi.mock("../src/background/engine/scriptStore", () => ({ listScripts: async () => [] }));
+vi.mock("../src/background/engine/dataFiles", () => ({ ensureDataFiles: async () => [] }));
 
 describe("PageMetricsTracker", () => {
     it("tracks rolling 60s window, peak single call and nested spans without double-counting", () => {
@@ -297,5 +302,29 @@ describe("aggregatePageMetrics", () => {
         expect(report.tweaks[1].domNodes).toBe(15);
         expect(report.tweaks[1].worlds).toEqual(["isolated", "main"]);
         expect(activeHandleCount(report.tweaks[1])).toBe(6);
+    });
+});
+
+describe("collectPageMetrics", () => {
+    it("skips a frame that timed out on the next polls instead of waiting on it again", async () => {
+        vi.useFakeTimers();
+        const calls = { frozen: 0, live: 0 };
+        links.push(
+            { tabId: 1, frameId: 0, ep: { call: () => (calls.frozen++, new Promise(() => {})) } },
+            { tabId: 1, frameId: 1, ep: { call: async () => (calls.live++, { entries: [] }) } }
+        );
+        (globalThis as any).chrome = { tabs: { query: (_: any, cb: any) => cb([]) } };
+        const first = collectPageMetrics();
+        await vi.advanceTimersByTimeAsync(400);
+        expect((await first).frameCount).toBe(2);
+        await collectPageMetrics();
+        expect(calls).toEqual({ frozen: 1, live: 2 });
+        await vi.advanceTimersByTimeAsync(15_000);
+        const later = collectPageMetrics();
+        await vi.advanceTimersByTimeAsync(400);
+        await later;
+        expect(calls.frozen).toBe(2);
+        vi.useRealTimers();
+        links.length = 0;
     });
 });
