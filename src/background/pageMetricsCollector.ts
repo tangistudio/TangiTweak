@@ -9,6 +9,7 @@ import { bridgeLinks, type BridgeLink } from "./engine/bridgePorts";
 import { listScripts, type Script } from "./engine/scriptStore";
 import { ensureDataFiles, type DataFile } from "./engine/dataFiles";
 import { scriptRoles } from "../shared/tweakBundle";
+import { dlogLevel } from "../shared/debugLog";
 import {
     activeHandleCount,
     round1,
@@ -283,11 +284,27 @@ export async function collectPageMetrics(opts?: { tabId?: number }): Promise<Pag
         return { collectedAt: Date.now(), tabCount: 0, frameCount: 0, tweaks: [] };
     }
     const tabIds = new Set(links.map((l) => l.tabId));
+    const ms: Record<string, number> = {};
+    const timed = <T>(name: string, p: Promise<T>): Promise<T> => {
+        const t = Date.now();
+        return p.finally(() => (ms[name] = Date.now() - t));
+    };
     const [frames, scripts, tabsById, dataFiles] = await Promise.all([
-        Promise.all(links.map((l) => queryLink(l))),
-        listScripts(),
-        tabMapFor(tabIds),
-        ensureDataFiles().catch(() => [] as DataFile[]),
+        timed("frames", Promise.all(links.map((l) => queryLink(l)))),
+        timed("scripts", listScripts()),
+        timed("tabs", tabMapFor(tabIds)),
+        timed("dataFiles", ensureDataFiles().catch(() => [] as DataFile[])),
     ]);
-    return aggregatePageMetrics(frames, scripts, tabsById, dataFiles);
+    const t = Date.now();
+    const report = aggregatePageMetrics(frames, scripts, tabsById, dataFiles);
+    if (Date.now() - now >= 1000) {
+        // a frame times out at 400 ms: a slow "frames" means late timers (a blocked event loop)
+        const timedOut = links.filter((l) => (slowUntil.get(`${l.tabId}:${l.frameId}`) ?? 0) > now).length;
+        dlogLevel(
+            "perf",
+            "debug",
+            `getPageMetrics: ${links.length} frame(s) (${timedOut} timed out) ${ms.frames} ms, scripts ${ms.scripts} ms, tabs ${ms.tabs} ms, dataFiles ${ms.dataFiles} ms, aggregate ${Date.now() - t} ms`
+        );
+    }
+    return report;
 }

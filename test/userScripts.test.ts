@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { busyNow } from "../src/background/engine/busy";
 import { syncUserScripts, runSiteUnits, runIsoScriptsInTab, userScriptsStatus, onUserScriptsStatus, resetUserScripts, ISO_WORLD_CSP } from "../src/background/userScripts";
 import { debuggerFriendly, debuggerPanesProblem, userScriptsProblem, USER_SCRIPTS_PROBLEM } from "../src/shared/userScriptsStatus";
 import type { RouteMeta } from "../src/shared/route";
@@ -51,6 +52,18 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
     });
     afterEach(() => {
         vi.unstubAllGlobals();
+    });
+
+    it("names the step a stuck sync waits on, and the syncs queued behind it (diagnostics)", async () => {
+        const m = mockChrome();
+        let release!: () => void;
+        m.us.register.mockImplementationOnce(() => new Promise<void>((r) => (release = r)));
+        const first = syncUserScripts([{ id: "s1", routes: [route("https://a.example/*")] }]);
+        const second = syncUserScripts([]);
+        await vi.waitFor(() => expect(busyNow().map((b) => b.label)).toEqual(["userScripts:sync (register)", "userScripts:sync (queued)"]));
+        release();
+        await Promise.all([first, second]);
+        expect(busyNow()).toEqual([]);
     });
 
     it("without the optional permission: no-permission, nothing registered", async () => {

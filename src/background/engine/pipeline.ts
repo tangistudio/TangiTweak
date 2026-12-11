@@ -1266,12 +1266,26 @@ export function createPipeline(
         invalidateSnapshot();
         const snapGen = snapshotGen;
         const t0 = performance.now();
+        // per-step times for the timing line (steps under 10 ms are left out)
+        const steps: string[] = [];
+        let tStep = t0;
+        const lap = (name: string) => {
+            const now = performance.now();
+            if (now - tStep >= 10) steps.push(`${name} ${Math.round(now - tStep)}`);
+            tStep = now;
+        };
         await loadTextTypes();
+        lap("textTypes");
         await loadDataFiles();
+        lap("dataFiles");
         await loadPackages();
+        lap("packages");
         const stored = await listScripts();
+        lap("scripts");
         const paramValues = await loadAllParamValues();
+        lap("params");
         await prepareStores(stored.map((s) => s.id));
+        lap("stores");
         // routes come from running each script's top level with its real
         // params and imports (stored meta had imports stubbed). This
         // also warms the analyze cache so the next getHookBundle is served
@@ -1285,7 +1299,9 @@ export function createPipeline(
         } catch (e: any) {
             dlogLevel("pipeline", "warn", `script analysis failed, using saved routes: ${e?.message || e}`);
         }
+        lap("analyze");
         const layers = await scriptLayersOf(scripts);
+        lap("layers");
         scripts = scripts.map((s) => ({ ...s, layers: layers.get(s.id) }));
         const isoScripts: IsoScript[] = scripts
             .filter((x) => x.enabled && x.meta.active)
@@ -1293,12 +1309,15 @@ export function createPipeline(
             .filter((x) => x.routes.length);
         // onSite code: user scripts in the page's world
         const site = analyzed ? siteScripts(stored, analyzed, packagesSnapshot()) : [];
+        lap("site");
         const usStatus = isoScripts.length || site.length || debuggerOverlays ? await userScriptsStatus(true) : "ok";
+        lap("usStatus");
         if (reloadDirty || seq !== reloadSeq) return; // coalesced: a newer trigger will apply the latest state
         if (analyzed && analyzed.size === stored.length && snapGen === snapshotGen) {
             snapshot = makeBundleSnapshot(stored, paramValues, analyzed, dataFilesSnapshot(), packagesSnapshot(), layers, usStatus, debuggerOverlays);
             snapshotStale = false;
         }
+        lap("snapshot");
         const analyzedDeps = new Map<string, string[]>();
         if (analyzed) for (const [id, a] of analyzed) analyzedDeps.set(id, a.deps);
         const graph = scriptGraph(
@@ -1308,6 +1327,7 @@ export function createPipeline(
             packagesSnapshot(),
             analyzedDeps
         );
+        lap("graph");
         const nextReload = computeReloadSignatures({
             scripts,
             graphSigs: graph.sigs,
@@ -1337,7 +1357,7 @@ export function createPipeline(
         for (const id of wasOn) if (!toastScripts.get(id)?.enabled) dismissToasts(id);
         for (const x of scripts) if (x.enabled) restyleToasts(x.id, x.meta.toast?.style);
         void schedules.reload(scripts, paramValues).catch((e: any) => dlogLevel("pipeline", "warn", `schedules: ${e?.message || e}`));
-        dlogLevel("compile", "debug", `timing: reload — ${Math.round(performance.now() - t0)} ms (load ${Math.round(t1 - t0)}, analyze ${Math.round(t2 - t1)}, strategies ${Math.round(performance.now() - t2)})`);
+        const t3 = performance.now();
         refreshBodyWatch(scripts);
         setSkipRoutes(scripts);
         warnRoutes(scripts, usStatus);
@@ -1362,6 +1382,12 @@ export function createPipeline(
             );
         }
         pushPreviewUpdate(scripts.map((x) => ({ s: x.id, codeHash: contentHash(x.code) })));
+        const end = performance.now();
+        dlogLevel(
+            "compile",
+            "debug",
+            `timing: reload — ${Math.round(end - t0)} ms (load ${Math.round(t1 - t0)}, analyze ${Math.round(t2 - t1)}, strategies ${Math.round(t3 - t2)}, push ${Math.round(end - t3)})${steps.length ? `: ${steps.join(", ")}` : ""}`
+        );
     }
 
     const off = onScriptsChanged(() => {

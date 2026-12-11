@@ -440,14 +440,19 @@ export function deleteScript(id: string): Promise<void> {
 }
 
 export function setEnabled(id: string, enabled: boolean): Promise<void> {
+    const t0 = performance.now();
     return oneStoreWrite(async () => {
+        const t1 = performance.now();
         const obj = await storageGet(STORE_KEY);
         const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
         const prev = byId[id];
         if (!prev || prev.enabled === enabled) return;
         // flip enabled in place: code/name/params didn't change, so skip sandbox recompile and keep updatedAt intact
         byId[id] = { ...prev, enabled };
+        const t2 = performance.now();
         await storageSet({ [STORE_KEY]: byId });
+        const t3 = performance.now();
+        dlogLevel("scripts", "info", `"${prev.meta.name}" turned ${enabled ? "on" : "off"} (queued ${Math.round(t1 - t0)} ms, read ${Math.round(t2 - t1)} ms, write ${Math.round(t3 - t2)} ms)`);
         notify();
     });
 }

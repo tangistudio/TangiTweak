@@ -72,6 +72,30 @@ const configuredWorlds = new Set<string>();
 let syncedIso: Map<string, { code: string; worldId?: string }> | null = null;
 let syncedSite: Map<string, string> | null = null;
 
+/** the running sync's current step (its busy label), the slower steps so far, and how long it waited for the one before */
+let syncStep = "";
+let syncSteps: string[] = [];
+let syncQueuedMs = 0;
+
+async function step<T>(name: string, work: () => Promise<T>): Promise<T> {
+    syncStep = name;
+    const t0 = Date.now();
+    try {
+        return await work();
+    } finally {
+        const ms = Date.now() - t0;
+        if (ms >= 10) syncSteps.push(`${name} ${ms}`);
+    }
+}
+
+/** ` (queued 2100, register 9520, 3712 KB registered)`; the next line starts over */
+function stepNote(bytes: number): string {
+    const parts = [...(syncQueuedMs >= 10 ? [`queued ${syncQueuedMs}`] : []), ...syncSteps, `${Math.round(bytes / 1024)} KB registered`];
+    syncQueuedMs = 0;
+    syncSteps = [];
+    return ` (${parts.join(", ")})`;
+}
+
 function clearSyncCache(): void {
     configuredWorlds.clear();
     syncedIso = null;
@@ -146,10 +170,18 @@ function runtimeSource(): Promise<string> {
 export function syncUserScripts(scripts?: IsoScript[], site?: SiteScript[]): Promise<void> {
     if (scripts) wanted = { iso: scripts, site: site ?? wanted.site };
     const want = wanted;
-    const end = beginBusy("userScripts:sync");
+    const queuedAt = Date.now();
+    let started = false;
+    const end = beginBusy(() => `userScripts:sync (${started ? syncStep : "queued"})`);
     syncing = syncing
-        .then(() => doSync(want))
-        .catch((e: any) => dlogLevel("userScripts", "warn", `syncing user scripts failed: ${e?.message || e}`))
+        .then(() => {
+            started = true;
+            syncStep = "start";
+            syncSteps = [];
+            syncQueuedMs = Date.now() - queuedAt;
+            return doSync(want);
+        })
+        .catch((e: any) => dlogLevel("userScripts", "warn", `syncing user scripts failed at ${syncStep}: ${e?.message || e}`))
         .finally(end);
     return syncing;
 }
@@ -171,13 +203,14 @@ async function ensureWorlds(us: any, perWorld: boolean, ids: string[]): Promise<
 }
 
 async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
-    if ((await userScriptsStatus(true)) !== "ok") return;
-    const us = api();
-    if (!us) return;
-    const { iso: want, site } = next;
     const t0 = Date.now();
+    const st = await step("status", () => userScriptsStatus(true));
+    if (st !== "ok") return dlogLevel("userScripts", "debug", `user scripts: sync skipped, status ${st}`);
+    const us = api();
+    if (!us) return dlogLevel("userScripts", "debug", "user scripts: sync skipped, chrome.userScripts is missing");
+    const { iso: want, site } = next;
     const perWorld = typeof us.getWorldConfigurations === "function";
-    const source = await runtimeSource();
+    const source = await step("runtime", runtimeSource);
     const fromCache = syncedIso !== null && syncedSite !== null;
     try {
         let haveIso: Map<string, { code: string; worldId?: string }>;
@@ -186,10 +219,10 @@ async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
             haveIso = new Map(syncedIso!);
             haveSite = new Map(syncedSite!);
         } else {
-            const registered = (await us.getScripts()) as any[];
+            const registered = (await step("getScripts", () => us.getScripts())) as any[];
             // registrations under the ids of the extension's former name (Wiretrick) would run stale code
             const stale = registered.filter((r) => /^wt-(iso|main)-/.test(r.id)).map((r) => r.id);
-            if (stale.length) await us.unregister({ ids: stale });
+            if (stale.length) await step("unregister-stale", () => us.unregister({ ids: stale }));
             haveIso = new Map(
                 registered
                     .filter((r) => r.id.startsWith(ID_PREFIX))
@@ -204,8 +237,10 @@ async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
         const add: any[] = [];
         const change: any[] = [];
         const nextIso = new Map<string, { code: string; worldId?: string }>();
+        let isoBytes = 0;
         for (const s of want) {
             const code = `${preludeFor(s)}\n${source}`;
+            isoBytes += code.length;
             const hash = contentHash(code);
             const reg: any = { id: ID_PREFIX + s.id, matches: ["<all_urls>"], allFrames: true, runAt: "document_start", world: "USER_SCRIPT", js: [{ code }] };
             if (perWorld) reg.worldId = s.id;
@@ -216,23 +251,28 @@ async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
             else if (old.code !== hash || (perWorld && old.worldId !== s.id)) change.push(reg);
         }
         // worlds first: a registration may inject right away
-        await ensureWorlds(us, perWorld, want.map((s) => s.id));
-        if (haveIso.size) await us.unregister({ ids: [...haveIso.keys()] });
-        if (perWorld && typeof us.resetWorldConfiguration === "function") {
-            for (const id of haveIso.keys()) {
-                const worldId = id.slice(ID_PREFIX.length);
-                configuredWorlds.delete(worldId);
-                await us.resetWorldConfiguration(worldId).catch(() => {});
-            }
+        await step("worlds", () => ensureWorlds(us, perWorld, want.map((s) => s.id)));
+        if (haveIso.size) await step("unregister", () => us.unregister({ ids: [...haveIso.keys()] }));
+        if (perWorld && typeof us.resetWorldConfiguration === "function" && haveIso.size) {
+            await step("resetWorld", async () => {
+                for (const id of haveIso.keys()) {
+                    const worldId = id.slice(ID_PREFIX.length);
+                    configuredWorlds.delete(worldId);
+                    await us.resetWorldConfiguration(worldId).catch(() => {});
+                }
+            });
         }
-        if (change.length) await us.update(change);
-        if (add.length) await us.register(add);
+        if (change.length) await step("update", () => us.update(change));
+        if (add.length) await step("register", () => us.register(add));
         syncedIso = nextIso;
-        dlogLevel("userScripts", "debug", `user scripts: ${want.length} registered (${add.length} new, ${change.length} changed, ${haveIso.size} removed)${perWorld ? "" : ", shared world"}${fromCache ? " [cached]" : ""} — ${Date.now() - t0} ms`);
+        dlogLevel("userScripts", "debug", `user scripts: ${want.length} registered (${add.length} new, ${change.length} changed, ${haveIso.size} removed)${perWorld ? "" : ", shared world"}${fromCache ? " [cached]" : ""} — ${Date.now() - t0} ms${stepNote(isoBytes)}`);
         syncedSite = await syncSite(us, site, haveSite);
     } catch (e) {
         clearSyncCache();
-        if (fromCache && allowRetry) return doSync(next, false);
+        if (fromCache && allowRetry) {
+            dlogLevel("userScripts", "debug", `user scripts: sync failed at ${syncStep} (${(e as any)?.message || e}), retrying from Chrome's list`);
+            return doSync(next, false);
+        }
         throw e;
     }
 }
@@ -243,7 +283,9 @@ async function syncSite(us: any, want: SiteScript[], have: Map<string, string>):
     const add: any[] = [];
     const change: any[] = [];
     const nextSite = new Map<string, string>();
+    let bytes = 0;
     for (const s of want) {
+        for (const u of s.units) bytes += u.length;
         const reg = { id: SITE_PREFIX + s.id, matches: ["*://*/*"], allFrames: true, runAt: "document_start", world: "MAIN", js: s.units.map((code) => ({ code })) };
         const hash = contentHash(s.units.join("\0"));
         nextSite.set(reg.id, hash);
@@ -252,10 +294,10 @@ async function syncSite(us: any, want: SiteScript[], have: Map<string, string>):
         if (!was) add.push(reg);
         else if (was !== hash) change.push(reg);
     }
-    if (have.size) await us.unregister({ ids: [...have.keys()] });
-    if (change.length) await us.update(change);
-    if (add.length) await us.register(add);
-    dlogLevel("userScripts", "debug", `user scripts (onSite): ${want.length} registered (${add.length} new, ${change.length} changed, ${have.size} removed) — ${Date.now() - t0} ms`);
+    if (have.size) await step("site-unregister", () => us.unregister({ ids: [...have.keys()] }));
+    if (change.length) await step("site-update", () => us.update(change));
+    if (add.length) await step("site-register", () => us.register(add));
+    dlogLevel("userScripts", "debug", `user scripts (onSite): ${want.length} registered (${add.length} new, ${change.length} changed, ${have.size} removed) — ${Date.now() - t0} ms${stepNote(bytes)}`);
     return nextSite;
 }
 
