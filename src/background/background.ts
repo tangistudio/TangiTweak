@@ -17,7 +17,7 @@ import { addNetworkCountsPort, addNetworkPort } from "./network";
 import { collectDiagnostics } from "./diagnostics";
 import { cleanupStorage, collectStorageUsage, type CleanupAction } from "./storageUsage";
 import { collectPageMetrics } from "./pageMetricsCollector";
-import { clearSaved, saveLine } from "./logArchive";
+import { clearSaved, lastHeartbeat, saveHeartbeat, saveLine, startedAt } from "./logArchive";
 import { getSettingsText, applySettingsText, applySettingsDoc } from "./settingsFile";
 import { applyTweakDataFile, getDataFolder, setDataFolder, tweakDataFiles } from "./tweakDataFiles";
 import { badgeSetText, badgeSetColor, actionSetTitle, tabsQueryAll, tabsGet } from "../shared/chromeApi";
@@ -33,7 +33,7 @@ import { addBridgePort } from "./engine/bridgePorts";
 import { addPanePort, addPreviewPort, addUserScriptPort } from "./engine/overlayLinks";
 import { contextTag, SCRIPT_CONTEXTS } from "../shared/scriptLog";
 import { storeOwner } from "./engine/stores";
-import { perf } from "./perfMonitor";
+import { perf, startLoopWatch } from "./perfMonitor";
 
 const IS_FIREFOX =
     typeof (globalThis as any).browser !== "undefined" &&
@@ -46,6 +46,16 @@ setSink((e) => {
 });
 
 dlog("bg", "background starting", { firefox: (globalThis as any).browser !== undefined });
+// what the previous background was doing when it stopped (read before this one saves its first heartbeat)
+void lastHeartbeat().then((hb) => {
+    if (!hb) return;
+    const blocked = hb.lagMax >= 1000 ? `; its event loop was blocked up to ${Math.round(hb.lagMax)} ms` : "";
+    const last = `previous background: last heartbeat ${Math.round((startedAt - hb.at) / 1000)}s before this start`;
+    if (hb.busy.length) dlogLevel("bg", "warn", `${last}, busy with ${hb.busy.join(", ")}${blocked}`);
+    else dlogLevel("bg", "info", `${last}, idle${blocked}`);
+});
+startLoopWatch((hb) => void saveHeartbeat(hb));
+chrome.runtime.onStartup?.addListener(() => dlogLevel("bg", "info", "browser started"));
 
 const extensionStrategy = new ExtensionStrategy();
 const pageStrategy = new PageStrategy();
@@ -324,7 +334,8 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 
 // ---- reopen the manager after an extension reload (Chrome kills the
 // old page's renderer; the fresh instance restores it) ----
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener((details) => {
+    dlogLevel("bg", "info", `installed event: ${details.reason}${details.previousVersion ? ` (was ${details.previousVersion})` : ""}`);
     chrome.storage.local.get("resManagerOpen", (d) => {
         if (!d || !d.resManagerOpen) return;
         chrome.tabs.query({}, (tabs) => {

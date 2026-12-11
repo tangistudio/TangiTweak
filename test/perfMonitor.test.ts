@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearDebugBuffer, getDebugBuffer } from "../src/shared/debugLog";
-import { LARGE_STORE_BYTES, LOG_SPAM_COUNT, LOG_SPAM_WINDOW_MS, perf, resetPerfForTest, SLOW_OP_MS, STORE_STORM_COUNT, SUMMARY_WINDOW_MS } from "../src/background/perfMonitor";
+import { LARGE_STORE_BYTES, LOG_SPAM_COUNT, LOG_SPAM_WINDOW_MS, LOOP_TICK_MS, perf, resetPerfForTest, SLOW_OP_MS, startLoopWatch, STORE_STORM_COUNT, SUMMARY_WINDOW_MS, type Heartbeat } from "../src/background/perfMonitor";
+import { beginBusy } from "../src/background/engine/busy";
 import { ScriptLife } from "../src/shared/runLifecycle";
 import { runOp } from "../src/shared/bodyOps";
 import { NET_KINDS, normalizeRoute } from "../src/shared/route";
@@ -26,6 +27,27 @@ describe("perfMonitor", () => {
         expect(entries).toHaveLength(1);
         expect(entries[0].msg).toContain("slow folderSync:poll — 145 ms");
         expect(entries[0].msg).toContain("files 120 [185]");
+    });
+
+    it("names the busy work when the event loop was blocked, keeps naming it while stuck, and saves heartbeats", () => {
+        const end = beginBusy("userScripts:sync (register)");
+        try {
+            const beats: Heartbeat[] = [];
+            startLoopWatch((hb) => beats.push(hb));
+            const warns = () => getDebugBuffer().filter((e) => e.src === "perf" && e.level === "warn").map((e) => e.msg);
+            // a 3 s synchronous block: the clock moves on, the 1 s tick runs only after it
+            vi.setSystemTime(Date.now() + 3000);
+            vi.advanceTimersByTime(LOOP_TICK_MS);
+            expect(warns()).toEqual(["event loop blocked ~3000 ms (busy: userScripts:sync (register) 4s)"]);
+
+            vi.advanceTimersByTime(4 * LOOP_TICK_MS);
+            expect(beats).toEqual([{ at: Date.now(), busy: ["userScripts:sync (register) 8s"], lagMax: 3000 }]);
+
+            vi.advanceTimersByTime(5 * LOOP_TICK_MS);
+            expect(warns()).toEqual(["event loop blocked ~3000 ms (busy: userScripts:sync (register) 4s)", "still busy: userScripts:sync (register) 13s"]);
+        } finally {
+            end();
+        }
     });
 
     it("flushes a compact 60s summary opportunistically when busy, and stays silent when quiet", () => {

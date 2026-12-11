@@ -43,6 +43,22 @@ describe("saved log", () => {
         expect(saved).not.toContain("fresh line after restart");
     });
 
+    it("upgrades a saved log from before heartbeats, and hands the last heartbeat to the next background", async () => {
+        await new Promise<void>((resolve, reject) => {
+            const req = indexedDB.open("tangitweak-log", 1);
+            req.onupgradeneeded = () => void req.result.createObjectStore("lines", { autoIncrement: true }).add({ at: 1, level: "warn", text: "[bg] old line" });
+            req.onsuccess = () => (req.result.close(), resolve());
+            req.onerror = () => reject(req.error);
+        });
+        const hb = { at: 5, busy: ["userScripts:sync (register) 12s"], lagMax: 3200 };
+        const before = await restart();
+        await before.archive.saveHeartbeat(hb);
+
+        const after = await restart();
+        expect(await after.archive.lastHeartbeat()).toEqual(hb);
+        expect((await after.archive.savedLines()).map((l) => l.text)).toEqual(["[bg] old line"]);
+    });
+
     it("keeps only the newest 5000 lines and empties on clear", async () => {
         const { archive } = await restart();
         for (let i = 0; i < 5003; i++) archive.saveLine("info", `line ${i}`, 1);

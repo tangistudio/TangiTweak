@@ -2,7 +2,9 @@
  * Saved log: the background's Log and debug lines also go to IndexedDB, so
  * lines from before a browser crash or a service-worker restart are still in
  * the diagnostics report. Writes are batched; an error is written right away.
+ * A heartbeat (perfMonitor) says what the last background was doing.
  */
+import type { Heartbeat } from "./perfMonitor";
 
 export interface SavedLine {
     at: number;
@@ -12,6 +14,7 @@ export interface SavedLine {
 
 const DB = "tangitweak-log";
 const STORE = "lines";
+const META = "meta";
 const KEEP = 5000;
 const FLUSH_MS = 500;
 const TEXT_CAP = 2000;
@@ -25,20 +28,24 @@ let db: Promise<IDBDatabase> | null = null;
 
 function open(): Promise<IDBDatabase> {
     db ??= new Promise((resolve, reject) => {
-        const req = indexedDB.open(DB, 1);
-        req.onupgradeneeded = () => req.result.createObjectStore(STORE, { autoIncrement: true });
+        const req = indexedDB.open(DB, 2);
+        req.onupgradeneeded = () => {
+            const d = req.result;
+            if (!d.objectStoreNames.contains(STORE)) d.createObjectStore(STORE, { autoIncrement: true });
+            if (!d.objectStoreNames.contains(META)) d.createObjectStore(META);
+        };
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
     });
     return db;
 }
 
-function run<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T> | void): Promise<T | undefined> {
+function run<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T> | void, store = STORE): Promise<T | undefined> {
     return open().then(
         (d) =>
             new Promise((resolve, reject) => {
-                const tx = d.transaction(STORE, mode);
-                const req = fn(tx.objectStore(STORE));
+                const tx = d.transaction(store, mode);
+                const req = fn(tx.objectStore(store));
                 tx.oncomplete = () => resolve(req ? req.result : undefined);
                 tx.onerror = () => reject(tx.error);
             })
@@ -93,4 +100,21 @@ export async function clearSaved(): Promise<void> {
     try {
         await run("readwrite", (s) => s.clear());
     } catch {}
+}
+
+export async function saveHeartbeat(hb: Heartbeat): Promise<void> {
+    if (typeof indexedDB === "undefined") return;
+    try {
+        await run("readwrite", (s) => s.put(hb, "heartbeat"), META);
+    } catch {}
+}
+
+/** the previous background's last heartbeat; read it before this one saves its own */
+export async function lastHeartbeat(): Promise<Heartbeat | undefined> {
+    if (typeof indexedDB === "undefined") return undefined;
+    try {
+        return (await run("readonly", (s) => s.get("heartbeat"), META)) as Heartbeat | undefined;
+    } catch {
+        return undefined;
+    }
 }

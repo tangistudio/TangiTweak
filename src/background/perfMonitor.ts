@@ -3,12 +3,15 @@
  *
  * - Logs individual slow operations immediately (`>= SLOW_OP_MS`).
  * - Tracks steady-state activity in a 60-second rolling window and emits one
- *   compact `DEBUG [perf]` summary when meaningful work occurred (flushed
- *   opportunistically on activity — no extra interval timer waking the SW).
+ *   compact `DEBUG [perf]` summary when meaningful work occurred (flushed on
+ *   activity and by the loop watch's tick).
  * - Flags noisy tweaks writing to a store at high frequency (`>= STORE_STORM_COUNT`
  *   in 60s) so poorly written scripts stand out in diagnostics.
+ * - `startLoopWatch`: a 1 s tick that measures how long the event loop was
+ *   blocked and names long-running busy work (busy.ts).
  */
 import { dlogLevel } from "../shared/debugLog";
+import { busyNow } from "./engine/busy";
 
 export const SLOW_OP_MS = 100;
 export const SUMMARY_WINDOW_MS = 60_000;
@@ -16,6 +19,15 @@ export const STORE_STORM_COUNT = 30;
 export const LARGE_STORE_BYTES = 256 * 1024;
 export const LOG_SPAM_WINDOW_MS = 10_000;
 export const LOG_SPAM_COUNT = 150;
+export const LOOP_TICK_MS = 1000;
+/** a tick this late: the event loop was blocked (warned) */
+export const LOOP_BLOCKED_MS = 1000;
+/** busy work running this long is named every 10 ticks */
+export const STUCK_BUSY_MS = 10_000;
+/** a later tick: the computer slept, not the loop */
+const LOOP_SLEPT_MS = 60_000;
+/** lag below this is timer jitter */
+const LOOP_JITTER_MS = 50;
 
 interface PollBreakdown {
     settings: number;
@@ -43,6 +55,8 @@ interface WindowStats {
     logBurst: Map<string, { start: number; count: number }>;
     logSpamWarned: Set<string>;
     everySlow: number;
+    lagMax: number;
+    lagTotal: number;
 }
 
 function emptyWindow(now: number): WindowStats {
@@ -65,6 +79,8 @@ function emptyWindow(now: number): WindowStats {
         logBurst: new Map(),
         logSpamWarned: new Set(),
         everySlow: 0,
+        lagMax: 0,
+        lagTotal: 0,
     };
 }
 
@@ -87,7 +103,8 @@ function maybeFlush(now = Date.now(), force = false): string | null {
         win.polls >= 20 ||
         win.listScripts >= 10 ||
         win.storeWrites >= 20 ||
-        win.webRequests >= 200;
+        win.webRequests >= 200 ||
+        win.lagTotal >= 1000;
     let line: string | null = null;
     if (busy) {
         const parts: string[] = [];
@@ -101,11 +118,63 @@ function maybeFlush(now = Date.now(), force = false): string | null {
         }
         if (win.everySlow) parts.push(`slowEvery ${win.everySlow}`);
         if (win.webRequests) parts.push(`webReq ${win.webRequests}`);
+        if (win.lagTotal) parts.push(`loopLag max ${Math.round(win.lagMax)} ms (total ${Math.round(win.lagTotal)} ms)`);
         line = `60s summary (${Math.round(elapsed / 1000)}s): ${parts.join(", ")}`;
         dlogLevel("perf", "debug", line);
     }
     win = emptyWindow(now);
     return line;
+}
+
+/** busy work in flight, e.g. `["userScripts:sync (register) 12s"]` */
+const busyParts = (now: number, minMs = 0): string[] =>
+    busyNow(now)
+        .filter((b) => b.ms >= minMs)
+        .map((b) => `${b.label} ${Math.round(b.ms / 1000)}s`);
+
+export interface Heartbeat {
+    at: number;
+    /** labelled busy work in flight, e.g. `userScripts:sync (register) 12s` */
+    busy: string[];
+    /** the longest event-loop block in the current 60s window */
+    lagMax: number;
+}
+
+let loopTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Tick every second: a late tick means the event loop was blocked that long
+ * (warned at `LOOP_BLOCKED_MS`, summed in the 60s summary); every 10 ticks,
+ * busy work running `STUCK_BUSY_MS`+ is named; every 5, `heartbeat` gets the
+ * state (saved, so the next background start can say what this one was doing).
+ * Timers don't keep a service worker alive, so this doesn't change its lifetime.
+ */
+export function startLoopWatch(heartbeat?: (hb: Heartbeat) => void): void {
+    if (loopTimer) return;
+    let last = Date.now();
+    let ticks = 0;
+    const tick = () => {
+        const now = Date.now();
+        const lag = now - last - LOOP_TICK_MS;
+        last = now;
+        ticks++;
+        if (lag >= LOOP_JITTER_MS && lag < LOOP_SLEPT_MS) {
+            win.lagTotal += lag;
+            if (lag > win.lagMax) win.lagMax = lag;
+            if (lag >= LOOP_BLOCKED_MS) {
+                const busy = busyParts(now);
+                dlogLevel("perf", "warn", `event loop blocked ~${Math.round(lag)} ms${busy.length ? ` (busy: ${busy.join(", ")})` : ""}`);
+            }
+        }
+        if (ticks % 10 === 0) {
+            const stuck = busyParts(now, STUCK_BUSY_MS);
+            if (stuck.length) dlogLevel("perf", "warn", `still busy: ${stuck.join(", ")}`);
+        }
+        if (heartbeat && ticks % 5 === 0) heartbeat({ at: now, busy: busyParts(now), lagMax: win.lagMax });
+        maybeFlush(now);
+        loopTimer = setTimeout(tick, LOOP_TICK_MS);
+    };
+    loopTimer = setTimeout(tick, LOOP_TICK_MS);
 }
 
 export function recordSlow(label: string, ms: number, detail?: string): void {
@@ -208,10 +277,15 @@ export const perf = {
             storeWrites: win.storeWrites,
             ...(top ? { topStoreWriter: { store: top[0], writes: top[1] } } : {}),
             slowEveryRuns: win.everySlow,
+            loopLagMaxMs: Math.round(win.lagMax),
+            loopLagTotalMs: Math.round(win.lagTotal),
+            busyNow: busyParts(Date.now()),
         };
     },
 };
 
 export function resetPerfForTest(now = Date.now()): void {
     win = emptyWindow(now);
+    if (loopTimer) clearTimeout(loopTimer);
+    loopTimer = null;
 }
