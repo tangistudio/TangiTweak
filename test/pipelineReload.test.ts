@@ -388,17 +388,25 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         onActivated!({ tabId: 2 });
         expect(pushedTo).toEqual([]);
     });
-    it("stops a turned-off tweak's page code without waiting on registration or the tab list", async () => {
+    it("stops a turned-off tweak's page code in every tab, hidden ones too, without waiting on registration or the tab list", async () => {
         const url = ["*://jira.mongodb.org/*"];
         const routes: RouteMeta[] = [
             { kind: "onDocument", index: 0, url, exclude: [], world: "isolated" },
             { kind: "onOverlay", index: 0, url, exclude: [] },
         ];
         setScripts([makeScript("ray", "ray/index", "v1", routes)]);
-        tabsState = [{ id: 1, url: "https://jira.mongodb.org/a", active: true, frames: [{ frameId: 0, url: "https://jira.mongodb.org/a" }] }];
+        tabsState = [
+            { id: 1, url: "https://jira.mongodb.org/a", active: true, frames: [{ frameId: 0, url: "https://jira.mongodb.org/a" }] },
+            { id: 2, url: "https://jira.mongodb.org/b", active: false, frames: [{ frameId: 0, url: "https://jira.mongodb.org/b" }] },
+        ];
+        bridgeLinksState = [
+            { tabId: 1, frameId: 0, url: "https://jira.mongodb.org/a" },
+            { tabId: 2, frameId: 0, url: "https://jira.mongodb.org/b" },
+        ];
         const p = await bootPipeline();
         isoPushes = [];
         revalidations = 0;
+        pushedTo = [];
         // a busy Chrome: re-registering user scripts and listing tabs both stall
         let releaseSync!: () => void;
         syncGate = new Promise((r) => (releaseSync = r));
@@ -409,12 +417,20 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         await p.reload();
         expect(isoPushes).toEqual([["ray"]]);
         expect(revalidations).toBe(1);
+        // a hidden tab's code would keep running (recording, writing stores) until it's shown
+        expect(pushedTo).toEqual([
+            { tabId: 1, frameId: 0 },
+            { tabId: 2, frameId: 0 },
+        ]);
 
         releaseSync();
         releaseQuery();
         await new Promise((r) => setTimeout(r, 0));
         expect(isoPushes).toEqual([["ray"]]);
         expect(revalidations).toBe(1);
+        // it's up to date: showing it sends nothing
+        onActivated!({ tabId: 2 });
+        expect(pushedTo).toHaveLength(2);
     });
     it("serves pages the last snapshot while a reload is still analyzing", async () => {
         const route: RouteMeta[] = [{ kind: "onDocument", index: 0, url: ["*://jira.mongodb.org/*"], exclude: [] }];

@@ -46,6 +46,8 @@ export interface ReloadDiff {
     userScriptsChanged: boolean;
     changedIsoIds: Set<string>;
     pageFacingChanged: boolean;
+    /** a page-facing script went away (turned off, deleted, or no longer page-facing): its page code must stop */
+    stopped: boolean;
     broadcastAll: boolean;
     allFrames: boolean;
     affectedPatterns: string[];
@@ -170,6 +172,7 @@ export function planReloadDiff(prev: ReloadSignatures | null, next: ReloadSignat
         userScriptsChanged,
         changedIsoIds,
         pageFacingChanged,
+        stopped: !!prev && [...prev.pageScripts.keys()].some((id) => !next.pageScripts.has(id)),
         broadcastAll,
         allFrames,
         affectedPatterns: [...affectedPatternSet],

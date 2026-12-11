@@ -50,7 +50,7 @@ import { DEBUGGER_OVERLAYS_KEY } from "../../shared/settingsJson";
 import { getTextTypes, setTextTypes } from "../../shared/bodyKind";
 import { packBytes, unpackBytes } from "../../shared/bytesPack";
 import type { RequestBody } from "../../shared/requestBody";
-import { hasBridgeLink, pushBundleUpdate } from "./bridgePorts";
+import { hasBridgeLink, pushBundleUpdate, type BridgeLink } from "./bridgePorts";
 import { importFiles } from "./importFiles";
 import { installPages } from "./pages";
 import { pushIsoUpdate, pushPreviewUpdate, revalidateOverlayLinks, setupOverlayLinks, type IsoRun } from "./overlayLinks";
@@ -1227,23 +1227,30 @@ export function createPipeline(
     }
     // Hot updates go to the tabs on screen (each window's active tab) right away. Hidden tabs only get
     // marked: with dozens of tabs and their utility iframes, re-running onSite code everywhere at once
-    // queued the visible tab behind them for seconds. A hidden tab catches up when it's shown.
+    // queued the visible tab behind them for seconds. A hidden tab catches up when it's shown. A tweak turned off
+    // or deleted is the exception: it stops in every tab right away.
     const staleTabs = new Set<number>();
     let lastPushed: { s: string; codeHash: string }[] = [];
-    function pushHotUpdate(scripts: { s: string; codeHash: string }[], broadcastAll: boolean, allFrames: boolean, affectedPatterns: string[]): void {
+    function pushHotUpdate(
+        scripts: { s: string; codeHash: string }[],
+        broadcastAll: boolean,
+        allFrames: boolean,
+        affectedPatterns: string[],
+        stopped: boolean
+    ): void {
         lastPushed = scripts;
         // overlays of turned-off tweaks lose their store access now, not after tabs.query (seconds when Chrome is busy)
         revalidateOverlayLinks();
+        const affected = (link: BridgeLink) =>
+            broadcastAll || ((allFrames || link.frameId === 0) && (!link.port.sender?.url || originMatchAny(affectedPatterns, link.port.sender.url)));
+        // a turned-off or deleted tweak stops now in every tab: hidden, its code would keep running (recording, writing
+        // stores) until shown. Bridges don't need the tab list for that
+        if (stopped) pushBundleUpdate(scripts, affected);
         chrome.tabs.query({}, (all) => {
             const tabs = all || [];
-            const hidden = new Set(tabs.filter((t) => t.active === false && t.id !== undefined).map((t) => t.id!));
+            const hidden = stopped ? new Set<number>() : new Set(tabs.filter((t) => t.active === false && t.id !== undefined).map((t) => t.id!));
             for (const id of hidden) staleTabs.add(id);
-            pushBundleUpdate(
-                scripts,
-                (link) =>
-                    !hidden.has(link.tabId) &&
-                    (broadcastAll || ((allFrames || link.frameId === 0) && (!link.port.sender?.url || originMatchAny(affectedPatterns, link.port.sender.url))))
-            );
+            if (!stopped) pushBundleUpdate(scripts, (link) => !hidden.has(link.tabId) && affected(link));
             notifyAffectedTabs(
                 tabs.filter((t) => t.id === undefined || !hidden.has(t.id)),
                 broadcastAll,
@@ -1338,7 +1345,8 @@ export function createPipeline(
             debuggerOverlays,
             textTypes: getTextTypes(),
         });
-        const { isBoot, rulesChanged, siteRulesChanged, userScriptsChanged, changedIsoIds, pageFacingChanged, broadcastAll, allFrames, affectedPatterns } = planReloadDiff(prevReload, nextReload);
+        const { isBoot, rulesChanged, siteRulesChanged, userScriptsChanged, changedIsoIds, pageFacingChanged, stopped, broadcastAll, allFrames, affectedPatterns } =
+            planReloadDiff(prevReload, nextReload);
         prevReload = nextReload;
 
         dlog("pipeline", "reload", { total: scripts.length, enabled: scripts.filter((x) => x.enabled).map((x) => x.meta.name) });
@@ -1384,7 +1392,8 @@ export function createPipeline(
                 scripts.filter((x) => x.enabled).map((x) => ({ s: x.id, codeHash: contentHash(x.code) })),
                 broadcastAll,
                 allFrames,
-                affectedPatterns
+                affectedPatterns,
+                stopped
             );
         }
         pushPreviewUpdate(scripts.map((x) => ({ s: x.id, codeHash: contentHash(x.code) })));
