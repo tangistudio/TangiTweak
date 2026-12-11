@@ -1,10 +1,15 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, afterEach, vi } from "vitest";
+import * as React from "react";
+import * as ReactDOM from "react-dom";
+import * as ReactDOMClient from "react-dom/client";
+import * as JsxRuntime from "react/jsx-runtime";
 import "../src/shared/transpile";
 import { endpointPair, type Endpoint, type OverlayInit } from "../src/shared/wire";
 import { StoreOwner, type StoreOwnerDeps } from "../src/background/engine/storeOwner";
-import { startOverlay, type OverlayRuntime } from "../src/overlay/overlayRuntime";
-import { clipPathFor, normalizeRects, watchRects, MAX_RECTS, type Rect } from "../src/shared/overlayRects";
+import { startOverlay, type OverlayEnv, type OverlayRuntime } from "../src/overlay/overlayRuntime";
+import { clipPathFor, collectRects, normalizeRects, watchRects, MAX_RECTS, type Rect } from "../src/shared/overlayRects";
+import { ensureBuiltins, setBuiltinLoader } from "../src/shared/builtins";
 import { DisconnectedError, type RpcCall, type RpcResult } from "../src/shared/rpc";
 import { toWireResponse } from "../src/shared/ttFetch";
 import { ReplicaHub } from "../src/shared/storeReplica";
@@ -52,7 +57,7 @@ afterEach(() => {
 });
 
 /** an overlay frame wired to a fake bridge (the L3 provider) */
-async function start(code: string, over: Partial<OverlayInit> = {}): Promise<Harness> {
+async function start(code: string, over: Partial<OverlayInit> = {}, envOver: Partial<OverlayEnv> = {}): Promise<Harness> {
     const [frame, bridge] = endpointPair();
     const owner = new StoreOwner(memDeps());
     const h: Omit<Harness, "rt"> = { bridge, owner, logs: [], pageFetches: [], bgFetches: [], calls: [], rects: [], storage: new Map(), keys: [] };
@@ -74,7 +79,7 @@ async function start(code: string, over: Partial<OverlayInit> = {}): Promise<Har
     bridge.on("shortcut.add", (a) => h.keys.push(`add ${a.id} ${a.keys} ${a.priority}`));
     bridge.on("shortcut.remove", (a) => h.keys.push(`remove ${a.id}`));
     const init: OverlayInit = { s: "s1", name: "demo", code, codeHash: "h", routes: [], url: "https://x.com/app/page", params: {}, stores: {}, page: "p1", libs: [], react: false, phase: "document_end", ...over } as OverlayInit;
-    const rt = await startOverlay(frame, init, { win: window as any, doc: document, watchRects: false, trustedKey: () => true });
+    const rt = await startOverlay(frame, init, { win: window as any, doc: document, watchRects: false, trustedKey: () => true, ...envOver });
     running.push(rt);
     return { ...h, rt };
 }
@@ -451,6 +456,227 @@ describe("overlay rects", () => {
         } finally {
             stop();
             vi.useRealTimers();
+        }
+    });
+
+    it("clips scrolled-out children against overflow-y: auto ancestors while letting position: fixed escape", () => {
+        const scroller = document.createElement("div");
+        scroller.style.cssText = "overflow-y:auto";
+        scroller.getBoundingClientRect = () => ({ left: 100, top: 100, right: 400, bottom: 300, width: 300, height: 200, x: 100, y: 100, toJSON() {} } as DOMRect);
+
+        const clippedChild = document.createElement("button");
+        clippedChild.textContent = "below fold";
+        clippedChild.getBoundingClientRect = () => ({ left: 110, top: 350, right: 200, bottom: 390, width: 90, height: 40, x: 110, y: 350, toJSON() {} } as DOMRect);
+
+        const partialChild = document.createElement("button");
+        partialChild.textContent = "straddles fold";
+        partialChild.getBoundingClientRect = () => ({ left: 110, top: 280, right: 200, bottom: 340, width: 90, height: 60, x: 110, y: 280, toJSON() {} } as DOMRect);
+
+        const fixedMenu = document.createElement("div");
+        fixedMenu.style.cssText = "position:fixed;background:#fff";
+        fixedMenu.getBoundingClientRect = () => ({ left: 200, top: 320, right: 360, bottom: 440, width: 160, height: 120, x: 200, y: 320, toJSON() {} } as DOMRect);
+
+        scroller.append(clippedChild, partialChild, fixedMenu);
+        document.body.appendChild(scroller);
+        const rects = collectRects(document, window)!;
+        expect(rects).toEqual([
+            [110, 280, 90, 20],
+            [200, 320, 160, 120],
+        ]);
+    });
+
+    it("watchRects measures immediately on toggle events (HTML popover)", async () => {
+        vi.useFakeTimers();
+        let n = 0;
+        const stop = watchRects(document, window, () => n++);
+        try {
+            const pop = document.createElement("div");
+            document.body.appendChild(pop);
+            await vi.advanceTimersByTimeAsync(50);
+            const before = n;
+            pop.dispatchEvent(new Event("toggle"));
+            await Promise.resolve();
+            expect(n).toBe(before + 1);
+        } finally {
+            stop();
+            vi.useRealTimers();
+        }
+    });
+});
+
+describe("toast pane runtime", () => {
+    async function initReact() {
+        setBuiltinLoader(async () => ({ react: React, "react-dom": ReactDOM, "react-dom/client": ReactDOMClient, "react/jsx-runtime": JsxRuntime, "react/jsx-dev-runtime": JsxRuntime }));
+        await ensureBuiltins([`import "react";`]);
+    }
+
+    it("anchors to pane.rect, engages scroll only past 480px and ignores hidden 0px rect updates", async () => {
+        await initReact();
+        const sizes: number[] = [];
+        const h = await start(
+            `import { tweak } from "tangitweak"; tweak.toastPane("card", () => <div className="inner">hello</div>);`,
+            { react: true, pane: { name: "card", toast: { id: "t1", data: {}, kind: "info" }, rect: { x: 800, y: 500, width: 320, height: 48, visible: true } } },
+        );
+        h.bridge.on("pane.size", ({ height }) => sizes.push(height));
+        await settle();
+
+        const pane = document.querySelector<HTMLElement>(".tt-pane")!;
+        const body = document.querySelector<HTMLElement>(".tt-pane-body")!;
+        expect([pane.style.position, pane.style.left, pane.style.top, pane.style.width]).toEqual(["fixed", "800px", "500px", "320px"]);
+        expect(pane.style.overflowY).toBe("");
+
+        // simulate > 480px in-flow content and send a moved rect
+        body.getBoundingClientRect = () => ({ left: 40, top: 60, right: 360, bottom: 660, width: 320, height: 600, x: 40, y: 60, toJSON() {} } as DOMRect);
+        h.bridge.push("pane.rect", { rect: { x: 40, y: 60, width: 320, height: 480, visible: true } });
+        await settle();
+        expect([pane.style.left, pane.style.top, pane.style.maxHeight, pane.style.overflowY]).toEqual(["40px", "60px", "480px", "auto"]);
+        expect(sizes[sizes.length - 1]).toBe(600);
+
+        // folded/hidden rect must not overwrite width to 0px or push a bogus size
+        const countBefore = sizes.length;
+        h.bridge.push("pane.rect", { rect: { x: 0, y: 0, width: 0, height: 0, visible: false } });
+        await settle();
+        expect(pane.style.width).toBe("320px");
+        expect(sizes.length).toBe(countBefore);
+
+        // repeated pane.rect moves without a height change must not re-send pane.size
+        const beforeMoves = sizes.length;
+        h.bridge.push("pane.rect", { rect: { x: 80, y: 120, width: 320, height: 480, visible: true } });
+        h.bridge.push("pane.rect", { rect: { x: 120, y: 180, width: 320, height: 480, visible: true } });
+        await settle();
+        expect(sizes.length).toBe(beforeMoves);
+    });
+
+    it("ui.onOutsideClick fires on pane.outsideClick and supports unsubscribe", async () => {
+        await initReact();
+        const code = `
+            import { useEffect, useState } from "react";
+            import { tweak } from "tangitweak";
+            tweak.toastPane("menu", (_t, ui) => {
+                const [open, setOpen] = useState(true);
+                const [hits, setHits] = useState(0);
+                useEffect(() => {
+                    if (!open) return;
+                    return ui.onOutsideClick(() => { setHits((n) => n + 1); setOpen(false); });
+                }, [open]);
+                return <div data-open={String(open)} data-hits={String(hits)}>{open ? "MENU-OPEN" : "MENU-CLOSED"}</div>;
+            });
+        `;
+        const h = await start(code, { react: true, pane: { name: "menu", toast: { id: "t1", data: {}, kind: "info" }, rect: { x: 100, y: 100, width: 320, height: 48, visible: true } } });
+        await settle();
+        expect(document.body.textContent).toContain("MENU-OPEN");
+
+        h.bridge.push("pane.outsideClick", {});
+        await settle();
+        expect(document.body.textContent).toContain("MENU-CLOSED");
+        expect(document.querySelector("[data-hits]")!.getAttribute("data-hits")).toBe("1");
+
+        // unsubscribed after closing: another outside click does not increment hits
+        h.bridge.push("pane.outsideClick", {});
+        await settle();
+        expect(document.querySelector("[data-hits]")!.getAttribute("data-hits")).toBe("1");
+    });
+
+    it("in-page shadow pane fires ui.onOutsideClick for page pointerdowns and ignores clicks inside paneRoot", async () => {
+        await initReact();
+        const host = document.createElement("div");
+        const shadow = host.attachShadow({ mode: "closed" });
+        document.body.appendChild(host);
+        const code = `
+            import { useEffect, useState } from "react";
+            import { tweak } from "tangitweak";
+            tweak.toastPane("shadow", (_t, ui) => {
+                const [hits, setHits] = useState(0);
+                useEffect(() => ui.onOutsideClick(() => setHits((n) => n + 1)), []);
+                return <button id="inside">hits:{hits}</button>;
+            });
+        `;
+        await start(code, { react: true, pane: { name: "shadow", toast: { id: "t1", data: {}, kind: "info" } } }, { paneRoot: shadow });
+        await settle();
+        const btn = shadow.querySelector<HTMLButtonElement>("#inside")!;
+        expect(btn.textContent).toBe("hits:0");
+
+        // click inside the shadow pane: must NOT trigger outside click even if a listener
+        // inside the pane calls stopPropagation()
+        const stopInside = (e: Event) => e.stopPropagation();
+        btn.addEventListener("pointerdown", stopInside);
+        btn.dispatchEvent(new Event("pointerdown", { bubbles: true, composed: true }));
+        await settle();
+        expect(btn.textContent).toBe("hits:0");
+        btn.removeEventListener("pointerdown", stopInside);
+
+        // click outside on the host page: MUST trigger outside click
+        document.body.dispatchEvent(new Event("pointerdown", { bubbles: true, composed: true }));
+        await settle();
+        expect(btn.textContent).toBe("hits:1");
+
+        // click outside on a host-page node that calls stopPropagation(): MUST still trigger outside click
+        const pageBtn = document.createElement("button");
+        pageBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+        document.body.appendChild(pageBtn);
+        pageBtn.dispatchEvent(new Event("pointerdown", { bubbles: true, composed: true }));
+        await settle();
+        expect(btn.textContent).toBe("hits:2");
+    });
+
+    it("in-page shadow pane does not fire ui.onOutsideClick when microtasks flush between window and paneRoot capture", async () => {
+        await initReact();
+        const host = document.createElement("div");
+        const shadow = host.attachShadow({ mode: "closed" });
+        document.body.appendChild(host);
+        // capture listeners registered on window and shadow so we can step native browser dispatch
+        // with a microtask flush after each listener (per HTML spec "clean up after running script")
+        const winCap: EventListenerOrEventListenerObject[] = [];
+        const winBub: EventListenerOrEventListenerObject[] = [];
+        const rootCap: EventListenerOrEventListenerObject[] = [];
+        const origWinAdd = window.addEventListener.bind(window);
+        const origShadowAdd = shadow.addEventListener.bind(shadow);
+        const winSpy = vi.spyOn(window, "addEventListener").mockImplementation((type: any, fn: any, opts?: any) => {
+            if (type === "pointerdown") (opts === true || opts?.capture ? winCap : winBub).push(fn);
+            return origWinAdd(type, fn, opts);
+        });
+        const shadowSpy = vi.spyOn(shadow, "addEventListener").mockImplementation((type: any, fn: any, opts?: any) => {
+            if (type === "pointerdown" && (opts === true || opts?.capture)) rootCap.push(fn);
+            return origShadowAdd(type, fn, opts);
+        });
+        try {
+            const code = `
+                import { useEffect, useState } from "react";
+                import { tweak } from "tangitweak";
+                tweak.toastPane("shadow-mt", (_t, ui) => {
+                    const [hits, setHits] = useState(0);
+                    useEffect(() => ui.onOutsideClick(() => setHits((n) => n + 1)), []);
+                    return <button id="inside">hits:{hits}</button>;
+                });
+            `;
+            await start(code, { react: true, pane: { name: "shadow-mt", toast: { id: "t1", data: {}, kind: "info" } } }, { paneRoot: shadow });
+            await settle();
+            const btn = shadow.querySelector<HTMLButtonElement>("#inside")!;
+            expect(btn.textContent).toBe("hits:0");
+
+            const call = (fn: EventListenerOrEventListenerObject, ev: Event) =>
+                typeof fn === "function" ? fn(ev) : fn.handleEvent(ev);
+            const ev = new Event("pointerdown", { bubbles: true, composed: true });
+            // step 1: window capture runs, then microtasks drain (as browsers do between listeners)
+            for (const fn of winCap) {
+                call(fn, ev);
+                await Promise.resolve();
+            }
+            // step 2: paneRoot capture runs, then microtasks drain
+            for (const fn of rootCap) {
+                call(fn, ev);
+                await Promise.resolve();
+            }
+            // step 3: window bubble runs
+            for (const fn of winBub) {
+                call(fn, ev);
+                await Promise.resolve();
+            }
+            await settle();
+            expect(btn.textContent).toBe("hits:0");
+        } finally {
+            winSpy.mockRestore();
+            shadowSpy.mockRestore();
         }
     });
 });

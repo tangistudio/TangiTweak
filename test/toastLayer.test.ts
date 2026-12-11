@@ -205,6 +205,122 @@ describe("toast panes", () => {
         expect(layer.keys()).toEqual([]);
         expect(removed).toEqual(["s1:a"]);
     });
+
+    it("paneHover pauses and resumes the toast timer independently of slot hover", () => {
+        layer.show(view({ pane: "price", duration: 1000 }));
+        vi.advanceTimersByTime(400);
+        layer.paneHover("s1:a", true);
+        vi.advanceTimersByTime(5000);
+        expect(sent).toEqual([]);
+        layer.paneHover("s1:a", false);
+        vi.advanceTimersByTime(599);
+        expect(sent).toEqual([]);
+        vi.advanceTimersByTime(1);
+        expect(sent).toEqual([{ op: "toast.event", a: { key: "s1:a", actionId: "timeout" } }]);
+    });
+
+    it("lifts card clip for shadow panes and lets a popup consume Escape", () => {
+        layer.destroy();
+        let layouts = 0;
+        let motions = 0;
+        layer = createToastLayer({
+            root: () => root,
+            send: (op: string, a: any) => void sent.push({ op, a }),
+            pane: () => {
+                const el = document.createElement("div");
+                el.dataset.ttShadowPane = "1";
+                return el;
+            },
+            onLayout: () => layouts++,
+            onMotion: () => motions++,
+        } as any);
+        layer.show(view({ pane: "price" }));
+        const [s] = slots();
+        const box = partOf(s, "toast")!;
+        expect(box.classList.contains("paned-shadow")).toBe(true);
+        expect(layouts).toBeGreaterThan(0);
+        expect(motions).toBeGreaterThan(0);
+        // a popup inside the pane handles Escape via preventDefault: toast stays open
+        const ev = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+        ev.preventDefault();
+        box.dispatchEvent(ev);
+        expect(layer.keys()).toEqual(["s1:a"]);
+        // an unhandled Escape still closes the toast
+        box.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        expect(layer.keys()).toEqual([]);
+    });
+
+    it("center stacks do not use CSS transform so position: fixed popups stay viewport-relative", () => {
+        layer.show(view({ pane: "price", position: "bottom-center" }));
+        const css = root.querySelector("style")!.textContent!;
+        const centerRule = css.match(/\.stack\[data-h=center\]\{[^}]*\}/)?.[0] ?? "";
+        expect(centerRule).not.toBe("");
+        expect(centerRule).not.toMatch(/\b(transform|translate)\b/);
+        const narrowRule = css.match(/\.stack\.narrow\{[^}]*\}/)?.[0] ?? "";
+        expect(narrowRule).toContain("width:auto");
+        expect(narrowRule).toContain("margin-inline:0");
+    });
+
+    it("dragging captures the pointer, reports offsets via onDrag without per-move onLayout, and cleans up on pointercancel", () => {
+        layer.destroy();
+        let layouts = 0;
+        const drags: ({ keys: string[]; dx: number; dy: number } | null)[] = [];
+        const slides: Record<string, { dx: number; dy: number }>[] = [];
+        layer = createToastLayer({
+            root: () => root,
+            send: (op: string, a: any) => void sent.push({ op, a }),
+            pane: () => document.createElement("div"),
+            onLayout: () => layouts++,
+            onDrag: (d: any) => drags.push(d),
+            onSlide: (s: any) => slides.push(s),
+        } as any);
+        layer.show(view({ pane: "price", position: "top-left" }));
+        const [s] = slots();
+        const stack = s.parentElement!;
+        const source = partOf(s, "source")!;
+        const captured: number[] = [];
+        const released: number[] = [];
+        (source as any).setPointerCapture = (id: number) => captured.push(id);
+        (source as any).releasePointerCapture = (id: number) => released.push(id);
+
+        layouts = 0;
+        source.dispatchEvent(new PointerEvent("pointerdown", { button: 0, pointerId: 7, clientX: 50, clientY: 20, bubbles: true }));
+        expect(captured).toEqual([7]);
+
+        for (let i = 1; i <= 15; i++) {
+            window.dispatchEvent(new PointerEvent("pointermove", { pointerId: 7, clientX: 50 + i * 10, clientY: 20 + i * 15, bubbles: true }));
+        }
+        expect(layouts).toBe(0);
+        expect(drags.length).toBe(15);
+        expect(drags[0]).toEqual({ keys: ["s1:a"], dx: 10, dy: 15 });
+        expect(drags[14]).toEqual({ keys: ["s1:a"], dx: 150, dy: 225 });
+        expect(stack.classList.contains("dragging")).toBe(true);
+
+        // pointercancel must release drag state cleanly instead of leaving the stack stuck
+        window.dispatchEvent(new PointerEvent("pointercancel", { pointerId: 7, clientX: 200, clientY: 245, bubbles: true }));
+        expect(stack.classList.contains("dragging")).toBe(false);
+        expect(stack.style.translate).toBe("");
+        expect(released).toEqual([7]);
+        expect(drags[drags.length - 1]).toBeNull();
+        expect(layouts).toBe(0);
+
+        // dropping in a new corner runs onLayout once and notifies onSlide when slots moved
+        let rectX = 16;
+        s.getBoundingClientRect = () => ({ left: rectX, top: 16, right: rectX + 360, bottom: 116, width: 360, height: 100, x: rectX, y: 16, toJSON() {} } as DOMRect);
+        source.dispatchEvent(new PointerEvent("pointerdown", { button: 0, pointerId: 8, clientX: 50, clientY: 20, bubbles: true }));
+        window.dispatchEvent(new PointerEvent("pointermove", { pointerId: 8, clientX: 900, clientY: 700, bubbles: true }));
+        rectX = 866;
+        // after layout moves to bottom-right, return final corner rect
+        let calls = 0;
+        s.getBoundingClientRect = () => {
+            const x = calls++ === 0 ? 866 : 1064;
+            return { left: x, top: 16, right: x + 360, bottom: 116, width: 360, height: 100, x, y: 16, toJSON() {} } as DOMRect;
+        };
+        window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 8, clientX: 900, clientY: 700, bubbles: true }));
+        expect(layouts).toBe(1);
+        expect(slides.length).toBe(1);
+        expect(slides[0]["s1:a"]).toEqual({ dx: -198, dy: 0 });
+    });
 });
 
 describe("toast placement", () => {

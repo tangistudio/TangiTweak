@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useSnapshot } from "valtio";
 import { explorer } from "../state/explorer";
 import { layout } from "../state/layout";
-import { attachFrame, preview, previewPrefs, reloadPreview, setPreviewMode, setPreviewPane, setPreviewUrl, showPreview, stopPreview, VIEWPORTS, type PreviewMode } from "../state/preview";
+import { attachFrame, notifyPreviewOutsideClick, preview, previewPrefs, reloadPreview, setPreviewMode, setPreviewPane, setPreviewPaneRect, setPreviewUrl, showPreview, stopPreview, VIEWPORTS, type PreviewMode } from "../state/preview";
 import { TOAST_WIDTH } from "../../shared/toast";
 
 /** the open file, if it's a script (not settings.json, a data file or the typings) */
@@ -107,7 +107,30 @@ export function OverlayPreview({ hidden }: { hidden: boolean }) {
     useEffect(() => () => stopPreview(), []);
     // the frame loads again when the panel is docked elsewhere: its nonce is spent
     const loaded = useRef(0);
+    const pageRef = useRef<HTMLDivElement>(null);
+    const spacerRef = useRef<HTMLDivElement>(null);
     const toasts = prefs.mode === "toasts";
+    useLayoutEffect(() => {
+        if (!active || !toasts) return;
+        const page = pageRef.current;
+        const spacer = spacerRef.current;
+        if (!page || !spacer) return;
+        const sync = () => {
+            const pr = page.getBoundingClientRect();
+            const sr = spacer.getBoundingClientRect();
+            setPreviewPaneRect(
+                { x: sr.left - pr.left, y: sr.top - pr.top, width: sr.width, height: sr.height, visible: !snap.paneFailed && sr.width > 0 },
+                pr.width,
+                pr.height
+            );
+        };
+        sync();
+        if (typeof ResizeObserver !== "function") return;
+        const ro = new ResizeObserver(sync);
+        ro.observe(page);
+        ro.observe(spacer);
+        return () => ro.disconnect();
+    }, [active, toasts, snap.frameKey, snap.paneHeight, snap.paneFailed, prefs.viewport]);
     const msg = !script
         ? toasts
             ? "Open a script with a tweak.toastPane to preview its toasts here."
@@ -120,6 +143,8 @@ export function OverlayPreview({ hidden }: { hidden: boolean }) {
             key={snap.frameKey}
             src={`${chrome.runtime.getURL("overlay.html")}#${snap.nonce}`}
             title={toasts ? `${snap.pane} (toast pane preview)` : `${snap.name} (preview)`}
+            hidden={toasts && !!snap.paneFailed}
+            style={toasts && snap.paneClip ? { clipPath: snap.paneClip } : undefined}
             allowTransparency
             onLoad={(e) => {
                 if (loaded.current === snap.frameKey) return void reloadPreview();
@@ -132,7 +157,7 @@ export function OverlayPreview({ hidden }: { hidden: boolean }) {
         <div id="preview-view" hidden={hidden}>
             {msg ? <div className="preview-msg">{msg}</div> : null}
             <div className="preview-stage" hidden={!!msg}>
-                <div className="preview-page" style={sizeOf(prefs.viewport)}>
+                <div ref={pageRef} className="preview-page" style={sizeOf(prefs.viewport)} onPointerDown={() => toasts && notifyPreviewOutsideClick()}>
                     {toasts ? (
                         <div id="preview-toast" className="preview-toast" style={{ width: `${TOAST_WIDTH.default}px` }}>
                             {snap.paneFailed ? (
@@ -141,13 +166,10 @@ export function OverlayPreview({ hidden }: { hidden: boolean }) {
                                     Its toasts show the default look instead.
                                 </div>
                             ) : null}
-                            <div className="preview-toast-frame" hidden={!!snap.paneFailed} style={{ height: `${snap.paneHeight}px` }}>
-                                {frameEl}
-                            </div>
+                            <div ref={spacerRef} className="preview-toast-frame" hidden={!!snap.paneFailed} style={{ height: `${snap.paneHeight}px` }} />
                         </div>
-                    ) : (
-                        frameEl
-                    )}
+                    ) : null}
+                    {frameEl}
                 </div>
             </div>
         </div>

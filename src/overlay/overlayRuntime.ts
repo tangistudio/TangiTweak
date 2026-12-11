@@ -15,8 +15,9 @@
  * its visible areas so the bridge lets clicks through everywhere else.
  *
  * A toast pane's frame (`init.pane`) runs the same module graph but no
- * onOverlay handlers: it draws one `tweak.toastPane` for one toast and
- * reports its height instead of its rects.
+ * onOverlay handlers: it draws one `tweak.toastPane` anchored to the toast's
+ * rect inside a full-viewport frame, reporting both its content height and its
+ * visible rects so popups can overflow the toast card.
  */
 import { compileScript, runInTweak, type ResApiOverrides } from "../shared/compile";
 import { messagePortEndpoint, type Endpoint, type OverlayInit } from "../shared/wire";
@@ -34,7 +35,7 @@ import { followsNav, isDebuggerSafeOverlay, isSiteRoute, routeMatches, type Docu
 import { NavRoutes } from "../shared/navRoutes";
 import { fireRun, pageCtxBase, type PageDocumentHandler } from "../shared/pageShim";
 import { reactOf, ScriptLife, type Generation, type ReactDomClient } from "../shared/runLifecycle";
-import type { PaneToast } from "../shared/wire";
+import type { PaneRect, PaneToast } from "../shared/wire";
 import type { ToastPaneEntry } from "../shared/compile";
 import { hotRegistry } from "../shared/hotRefresh";
 import { fromWireResponse, toWireRequest } from "../shared/ttFetch";
@@ -465,10 +466,15 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
     ep.on("overlay.update", (next) => void load(next, true));
 
     // ---- toast panes ----
+    const PANE_MAX = 480;
     let paneToast: PaneToast | undefined = init.pane?.toast;
+    let paneRect: PaneRect | undefined = init.pane?.rect;
     let paneRoot: { render(node: unknown): void; unmount(): void } | null = null;
     let paneEl: HTMLElement | null = null;
+    let paneBody: HTMLElement | null = null;
+    let paneRO: ResizeObserver | null = null;
     let paneFailed = false;
+    const outsideClickHandlers = new Set<() => void>();
     const failPane = (why: string) => {
         if (paneFailed || ep.closed) return;
         paneFailed = true;
@@ -485,6 +491,39 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
             paneToast = { ...paneToast, data };
             renderPane();
         },
+        onOutsideClick: (fn: () => void) => {
+            if (typeof fn !== "function") return () => {};
+            outsideClickHandlers.add(fn);
+            return () => {
+                outsideClickHandlers.delete(fn);
+            };
+        },
+    };
+    let lastPaneHeight = -1;
+    const applyPaneRect = () => {
+        if (!paneEl || inPage || !paneRect || !paneRect.visible) return;
+        if (paneEl.style.position !== "fixed") paneEl.style.position = "fixed";
+        const left = `${paneRect.x}px`;
+        const top = `${paneRect.y}px`;
+        const width = `${paneRect.width}px`;
+        if (paneEl.style.left !== left) paneEl.style.left = left;
+        if (paneEl.style.top !== top) paneEl.style.top = top;
+        if (paneEl.style.width !== width) paneEl.style.width = width;
+        if (paneEl.style.boxSizing !== "border-box") paneEl.style.boxSizing = "border-box";
+    };
+    const syncPaneSize = () => {
+        if (!paneEl || !paneBody || ep.closed) return;
+        if (paneRect && !paneRect.visible) return;
+        const h = Math.ceil(paneBody.getBoundingClientRect().height);
+        const scroll = h > PANE_MAX;
+        const mh = scroll ? `${PANE_MAX}px` : "";
+        const oy = scroll ? "auto" : "";
+        if (paneEl.style.maxHeight !== mh) paneEl.style.maxHeight = mh;
+        if (paneEl.style.overflowY !== oy) paneEl.style.overflowY = oy;
+        if (!inPage && h !== lastPaneHeight) {
+            lastPaneHeight = h;
+            ep.push("pane.size", { height: h });
+        }
     };
     let paneEntry: ToastPaneEntry | undefined;
     // one component for every draw (the pane's hooks keep their state across updates and saves)
@@ -509,19 +548,31 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
         if (!paneEl) {
             paneEl = doc.createElement("div");
             paneEl.className = "tt-pane";
-            if (env.paneRoot) env.paneRoot.appendChild(paneEl);
-            else {
-                doc.body.style.margin = "0";
+            paneBody = doc.createElement("div");
+            paneBody.className = "tt-pane-body";
+            paneBody.style.display = "flow-root";
+            paneEl.appendChild(paneBody);
+            if (env.paneRoot) {
+                paneEl.style.cssText = "position:relative;width:100%;box-sizing:border-box";
+                env.paneRoot.appendChild(paneEl);
+            } else {
+                doc.documentElement.style.overflow = "hidden";
+                doc.body.style.cssText = "margin:0;padding:0;overflow:visible";
+                paneEl.style.cssText = "position:relative;width:100%;box-sizing:border-box";
                 doc.body.appendChild(paneEl);
+                applyPaneRect();
             }
-            // a frame's height follows its content (in the page, the pane's box does by itself)
-            const size = () => !ep.closed && ep.push("pane.size", { height: Math.ceil(paneEl!.getBoundingClientRect().height) });
-            if (!inPage) {
-                if (typeof (win as any).ResizeObserver === "function") new (win as any).ResizeObserver(size).observe(paneEl);
-                else setTimeout(size, 50);
+            // observe the flow-root body so out-of-flow popups don't inflate the toast height
+            // and scroll only engages once in-flow content exceeds PANE_MAX
+            if (typeof (win as any).ResizeObserver === "function") {
+                const ro: ResizeObserver = new (win as any).ResizeObserver(syncPaneSize);
+                paneRO = ro;
+                ro.observe(paneBody);
+            } else {
+                setTimeout(syncPaneSize, 50);
             }
         }
-        paneRoot ??= client.createRoot(paneEl);
+        paneRoot ??= client.createRoot(paneBody!);
         paneRoot.render(h(PaneHost, { t: paneToast, render: paneEntry.render }));
     };
     const drawPane = (entries: ToastPaneEntry[]) => {
@@ -544,23 +595,119 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
     }
 
     let lastRects = "";
+    let ignoreMutationMeasure = false;
     const measure = () => {
-        if (fullPage) return;
+        if (fullPage || inPage) return;
         const rects = normalizeRects(collectRects(doc, win) ?? [[0, 0, win.innerWidth, win.innerHeight]], win.innerWidth, win.innerHeight);
         const key = JSON.stringify(rects);
         if (key === lastRects) return;
         lastRects = key;
         ep.push("rects", { rects });
     };
-    const stopRects = env.watchRects === false || paneMode || fullPage ? () => {} : watchRects(doc, win, measure);
+    const watchMeasure = () => {
+        if (!ignoreMutationMeasure) measure();
+    };
+    const fireOutsideClick = () => {
+        if (ep.closed) return;
+        // native popover="auto" light-dismiss does not cross iframe or closed-shadow boundaries
+        const root: ParentNode = env.paneRoot ?? doc;
+        try {
+            for (const el of root.querySelectorAll<HTMLElement>("[popover]:popover-open")) {
+                const attr = el.getAttribute("popover");
+                if ((el as any).popover === "auto" || attr === "" || attr?.toLowerCase() === "auto") {
+                    try {
+                        (el as any).hidePopover?.();
+                    } catch {}
+                }
+            }
+        } catch {}
+        for (const fn of [...outsideClickHandlers]) {
+            try {
+                fn();
+            } catch (e) {
+                log("error", errorLine(e, `toastPane "${init.pane?.name ?? ""}" onOutsideClick`));
+            }
+        }
+        if (!inPage) measure();
+    };
+    if (paneMode) {
+        ep.on("pane.rect", ({ rect }) => {
+            paneRect = rect;
+            applyPaneRect();
+            syncPaneSize();
+            lastRects = "";
+            measure();
+            // suppress the redundant MutationObserver re-walk caused by applyPaneRect/syncPaneSize
+            ignoreMutationMeasure = true;
+            queueMicrotask(() => {
+                ignoreMutationMeasure = false;
+            });
+        });
+        ep.on("pane.outsideClick", fireOutsideClick);
+    }
+    const seenPanePointers = new WeakSet<Event>();
+    const pendingOutside = new Map<Event, ReturnType<typeof setTimeout>>();
+    const finishOutsideCheck = (e: Event) => {
+        if (seenPanePointers.has(e)) return;
+        seenPanePointers.add(e);
+        fireOutsideClick();
+    };
+    const clearPendingOutside = (e: Event) => {
+        const timer = pendingOutside.get(e);
+        if (timer !== undefined) {
+            clearTimeout(timer);
+            pendingOutside.delete(e);
+        }
+    };
+    const onWinPointerDown = (e: Event) => {
+        // Real browsers flush microtasks between individual listeners during native event dispatch,
+        // so checking in a microtask runs before env.paneRoot's capture listener. Wait for the
+        // window bubble phase (same dispatch) with a macrotask fallback if the page stops propagation.
+        const timer = setTimeout(() => {
+            pendingOutside.delete(e);
+            finishOutsideCheck(e);
+        }, 0);
+        pendingOutside.set(e, timer);
+    };
+    const onPaneRootPointerDown = (e: Event) => {
+        seenPanePointers.add(e);
+        clearPendingOutside(e);
+    };
+    const onWinPointerDownBubble = (e: Event) => {
+        clearPendingOutside(e);
+        finishOutsideCheck(e);
+    };
+    const onWinBlur = () => {
+        if (doc.activeElement?.tagName === "IFRAME") fireOutsideClick();
+    };
+    if (paneMode && inPage) {
+        win.addEventListener("pointerdown", onWinPointerDown, true);
+        win.addEventListener("pointerdown", onWinPointerDownBubble, false);
+        env.paneRoot!.addEventListener("pointerdown", onPaneRootPointerDown, true);
+        win.addEventListener("blur", onWinBlur);
+    }
+    const stopPaneListeners = () => {
+        paneRO?.disconnect();
+        paneRO = null;
+        for (const timer of pendingOutside.values()) clearTimeout(timer);
+        pendingOutside.clear();
+        if (paneMode && inPage) {
+            win.removeEventListener("pointerdown", onWinPointerDown, true);
+            win.removeEventListener("pointerdown", onWinPointerDownBubble, false);
+            env.paneRoot!.removeEventListener("pointerdown", onPaneRootPointerDown, true);
+            win.removeEventListener("blur", onWinBlur);
+        }
+    };
+    const stopRects = env.watchRects === false || inPage || fullPage ? () => {} : watchRects(doc, win, watchMeasure);
 
     await load(init, false);
-    if (!paneMode) measure();
+    if (!inPage) measure();
     const stop = () => {
         life.stop();
         runtime.dispose();
         stopRects();
         stopKeys();
+        stopPaneListeners();
         win.removeEventListener("error", onError);
         win.removeEventListener("unhandledrejection", onRejection);
         win.removeEventListener("pointerdown", onPointer, true);
@@ -571,6 +718,7 @@ export async function startOverlay(ep: Endpoint, init: OverlayInit, env: Overlay
         runtime.dispose();
     });
     ep.onClose(() => paneRoot?.unmount());
+    ep.onClose(stopPaneListeners);
     ep.onClose(stopRects);
     ep.onClose(stopKeys);
     return { client, exposer, ran, measure, stop };

@@ -1480,6 +1480,12 @@ declare namespace TangiTweak {
         keepOpen(): void;
         /** Draw it again with new data. */
         update(data: unknown): void;
+        /**
+         * Run `fn` when the user clicks outside the pane (on the page, toast
+         * chrome or another overlay). Useful for closing custom popups or
+         * menus. Returns an unsubscribe function.
+         */
+        onOutsideClick(fn: () => void): () => void;
     }
 
     /**
@@ -2337,9 +2343,10 @@ declare namespace TangiTweak {
          * Register a pane: a React component that draws the inside of a
          * toast, picked per toast with `tweak.toast({ pane: name, data })`.
          * Call at top level. TangiTweak keeps the corner, the stacking, the
-         * timer and the "from <tweak>" line; the pane gets up to 480 × 480
-         * px. When it can't be drawn the toast shows its `title` and
-         * `message` instead.
+         * timer and the "from <tweak>" line; the card body grows up to 480 px
+         * tall while popups, menus and tooltips can overflow the toast card
+         * anywhere in the viewport. When it can't be drawn the toast shows
+         * its `title` and `message` instead.
          *
          * @see https://github.com/tangistudio/TangiTweak/blob/master/docs/scripting.md#toast-panes
          * @example

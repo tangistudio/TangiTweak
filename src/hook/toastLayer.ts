@@ -29,6 +29,14 @@ export interface ToastLayerHost {
     paneUpdate?(view: ToastView): void;
     /** A drawn pane went away (its toast closed, or it fell back to the default toast). */
     paneRemoved?(key: string): void;
+    /** Slots moved, resized, folded or scrolled: re-sync full-viewport pane frames. */
+    onLayout?(): void;
+    /** User is dragging a stack (`dx, dy` in CSS px), or `null` when drag ends. */
+    onDrag?(drag: { keys: string[]; dx: number; dy: number } | null): void;
+    /** Slots started a 200ms corner-slide transition from `(dx, dy)` to `(0, 0)`. */
+    onSlide?(deltas: Record<string, { dx: number; dy: number }>): void;
+    /** A slot CSS transition (entrance) started: sync pane frames for `ms` ms. */
+    onMotion?(ms?: number): void;
 }
 
 export interface ToastLayer {
@@ -44,6 +52,8 @@ export interface ToastLayer {
     paneClose(key: string): void;
     /** A pane's `ui.keepOpen()`: its timer stops for good. */
     paneKeepOpen(key: string): void;
+    /** Pointer entered or left the full-viewport pane iframe (keeps the toast timer paused). */
+    paneHover(key: string, hovering: boolean): void;
     destroy(): void;
 }
 
@@ -67,10 +77,11 @@ const LAYER_CSS = `
 .stack[data-v=bottom]{bottom:${EDGE}px;flex-direction:column-reverse}
 .stack[data-h=left]{left:${EDGE}px;align-items:flex-start}
 .stack[data-h=right]{right:${EDGE}px;align-items:flex-end}
-.stack[data-h=center]{left:50%;transform:translateX(-50%);align-items:center}
-.stack.narrow{left:${EDGE}px;right:${EDGE}px;transform:none;align-items:stretch}
+.stack[data-h=center]{left:0;right:0;width:fit-content;margin-inline:auto;align-items:center}
+.stack.narrow{left:${EDGE}px;right:${EDGE}px;width:auto;margin-inline:0;align-items:stretch}
 .stack.open{overflow-y:auto;pointer-events:auto}
 .slot{position:relative;pointer-events:auto;overflow:hidden;contain:paint;max-width:calc(100vw - ${2 * EDGE}px);transition:opacity .15s,transform .15s,translate .2s ease-out}
+.slot.shadow-pane{overflow:visible;contain:none}
 .slot.in{opacity:0;transform:translateY(6px)}
 .stack[data-v=top] .slot.in{transform:translateY(-6px)}
 .pill{pointer-events:auto;align-self:inherit;border:1px solid #d0d7de;background:#fff;color:#1f2328;border-radius:999px;padding:2px 10px;font:inherit;font-size:12px;cursor:pointer}
@@ -106,6 +117,10 @@ const TOAST_CSS = `
 [part=progress].run{animation-play-state:running}
 .paned [part=source]{grid-column:1/3;grid-row:1;align-self:center}
 .paned [part=close]{align-self:center}
+.paned-shadow{overflow:visible}
+.paned-shadow .strip{border-radius:var(--tt-radius) 0 0 var(--tt-radius)}
+.paned-shadow [part=progress]{border-radius:0 0 var(--tt-radius) var(--tt-radius)}
+.paned-shadow .pane{max-height:none}
 /* !important: the frame's inline all:initial would reset its grid placement */
 .pane{grid-column:1/-1!important;grid-row:2!important;margin-top:4px!important;max-height:480px}
 @keyframes tt-progress{from{transform:scaleX(1)}to{transform:scaleX(0)}}
@@ -169,6 +184,7 @@ interface Item {
     started: number | null;
     timer: ReturnType<typeof setTimeout> | null;
     hover: boolean;
+    paneHover: boolean;
     /** It timed out: it waits in the pill. */
     missed: boolean;
     /** Its pane's element, while one draws it. */
@@ -189,6 +205,7 @@ export function createToastLayer(h: ToastLayerHost, win: Window = window): Toast
         if (layer && layer.parentNode === root) return layer;
         layer = doc.createElement("div");
         layer.className = "layer";
+        layer.addEventListener("scroll", () => h.onLayout?.(), true);
         const style = doc.createElement("style");
         style.textContent = LAYER_CSS;
         root.appendChild(style);
@@ -199,7 +216,7 @@ export function createToastLayer(h: ToastLayerHost, win: Window = window): Toast
     const visible = () => doc.visibilityState !== "hidden" && !doc.fullscreenElement;
 
     // ── the timer ────────────────────────────────────────────────────────
-    const shouldRun = (it: Item) => !it.missed && it.left !== Infinity && !it.hover && (visible() || it.view.attention === "none");
+    const shouldRun = (it: Item) => !it.missed && it.left !== Infinity && !it.hover && !it.paneHover && (visible() || it.view.attention === "none");
     function tick(it: Item): void {
         const run = shouldRun(it);
         if (run && it.started === null) {
@@ -248,6 +265,7 @@ export function createToastLayer(h: ToastLayerHost, win: Window = window): Toast
         if (pane) {
             pane.classList.add("pane");
             box.classList.add("paned");
+            if (pane.dataset.ttShadowPane === "1") box.classList.add("paned-shadow");
             box.appendChild(pane);
         } else {
             box.appendChild(iconOf(view));
@@ -292,6 +310,7 @@ export function createToastLayer(h: ToastLayerHost, win: Window = window): Toast
         });
         box.addEventListener("keydown", (e) => {
             if (e.key === "Escape") {
+                if (e.defaultPrevented) return;
                 e.stopPropagation();
                 act(view.key, "close", undefined, true);
             } else if (e.key === "Enter" && e.target === box && urlNow()) act(view.key, "click", undefined, true);
@@ -307,6 +326,7 @@ export function createToastLayer(h: ToastLayerHost, win: Window = window): Toast
             started: null,
             timer: null,
             hover: prev?.hover ?? false,
+            paneHover: prev?.paneHover ?? false,
             missed: false,
             paneEl: pane,
         };
@@ -422,6 +442,7 @@ export function createToastLayer(h: ToastLayerHost, win: Window = window): Toast
         // only after every move: a toast going to another corner is never detached on the way
         for (const [stack, kids] of kidsOf) for (const c of [...stack.children]) if (!kids.includes(c as HTMLElement)) c.remove();
         for (const el of [...root.children]) if (!kidsOf.has(el as HTMLElement)) el.remove();
+        h.onLayout?.();
     }
 
     /** `moveBefore` keeps a pane's frame loaded (Chrome 133+, Firefox 144+); `insertBefore` reloads it. */
@@ -437,19 +458,27 @@ export function createToastLayer(h: ToastLayerHost, win: Window = window): Toast
 
     /** Run `change` (a corner change), then slide each toast from where it was. */
     function slide(change: () => void): void {
-        const from = new Map([...items.values()].map((t) => [t.slot, t.slot.getBoundingClientRect()]));
+        const from = new Map([...items.values()].map((t) => [t.slot, { key: t.view.key, r: t.slot.getBoundingClientRect() }]));
         change();
-        for (const [slot, r] of from) {
+        const deltas: Record<string, { dx: number; dy: number }> = {};
+        let slid = false;
+        for (const [slot, { key, r }] of from) {
             if (!slot.isConnected) continue;
             const n = slot.getBoundingClientRect();
             const dx = r.left - n.left;
             const dy = r.top - n.top;
             if (!dx && !dy) continue;
+            slid = true;
+            deltas[key] = { dx, dy };
             slot.style.transition = "none";
             slot.style.translate = `${dx}px ${dy}px`;
             void slot.offsetWidth;
             slot.style.transition = "";
             slot.style.translate = "";
+        }
+        if (slid) {
+            if (h.onSlide) h.onSlide(deltas);
+            else h.onMotion?.(260);
         }
     }
 
@@ -496,30 +525,55 @@ export function createToastLayer(h: ToastLayerHost, win: Window = window): Toast
         const x0 = e.clientX;
         const y0 = e.clientY;
         const stack = it.slot.parentElement;
+        const target = e.currentTarget as HTMLElement | null;
+        try {
+            target?.setPointerCapture?.(e.pointerId);
+        } catch {}
+        let moved = false;
+        let keys: string[] = [];
         const move = (m: PointerEvent) => {
-            stack?.classList.add("dragging");
-            if (stack) stack.style.translate = `${m.clientX - x0}px ${m.clientY - y0}px`;
+            const dx = m.clientX - x0;
+            const dy = m.clientY - y0;
+            if (!moved) {
+                moved = true;
+                keys = stack ? [...stack.children].map((c) => (c as HTMLElement).dataset.key).filter((k): k is string => !!k) : [key];
+                stack?.classList.add("dragging");
+            }
+            if (stack) stack.style.translate = `${dx}px ${dy}px`;
+            h.onDrag?.({ keys, dx, dy });
         };
-        const up = (u: PointerEvent) => {
+        const finish = (u: PointerEvent, cancelled: boolean) => {
             win.removeEventListener("pointermove", move);
             win.removeEventListener("pointerup", up);
+            win.removeEventListener("pointercancel", cancel);
+            try {
+                target?.releasePointerCapture?.(e.pointerId);
+            } catch {}
             const settle = () => {
                 if (!stack) return;
                 stack.classList.remove("dragging");
                 stack.style.translate = "";
             };
-            if (Math.abs(u.clientX - x0) + Math.abs(u.clientY - y0) < 8) return settle();
+            if (cancelled || Math.abs(u.clientX - x0) + Math.abs(u.clientY - y0) < 8) {
+                settle();
+                if (moved) h.onDrag?.(null);
+                return;
+            }
             const position = nearestCorner(u.clientX, u.clientY, win.innerWidth, win.innerHeight);
             h.send("toast.corner", { host: win.location.host, position });
             for (const t of items.values()) t.view = { ...t.view, position, userCorner: true };
             // from where it was dropped, not from its old corner
             slide(() => {
                 settle();
+                if (moved) h.onDrag?.(null);
                 layout();
             });
         };
+        const up = (u: PointerEvent) => finish(u, false);
+        const cancel = (u: PointerEvent) => finish(u, true);
         win.addEventListener("pointermove", move);
         win.addEventListener("pointerup", up);
+        win.addEventListener("pointercancel", cancel);
     }
 
     // ── waiting signals (the tab title and icon, while hidden) ──────────
@@ -625,6 +679,7 @@ export function createToastLayer(h: ToastLayerHost, win: Window = window): Toast
     const onFullscreen = () => layout();
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     const onResize = () => {
+        h.onLayout?.();
         if (resizeTimer) clearTimeout(resizeTimer);
         resizeTimer = setTimeout(layout, 100);
     };
@@ -687,6 +742,7 @@ export function createToastLayer(h: ToastLayerHost, win: Window = window): Toast
                 it.slot.classList.add("in");
                 win.requestAnimationFrame?.(() => it.slot.classList.remove("in"));
                 if (view.attention !== "none") it.strip?.classList.add("pulse");
+                h.onMotion?.(220);
             }
             if (!visible() && view.attention !== "none") unseen = [...unseen.filter((u) => u.view.key !== view.key), it];
             layout();
@@ -718,6 +774,12 @@ export function createToastLayer(h: ToastLayerHost, win: Window = window): Toast
             it.left = Infinity;
             it.progress?.remove();
             it.progress = null;
+            tick(it);
+        },
+        paneHover(key, hovering) {
+            const it = pane(key);
+            if (!it || it.paneHover === hovering) return;
+            it.paneHover = hovering;
             tick(it);
         },
         destroy() {

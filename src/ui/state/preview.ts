@@ -10,12 +10,14 @@
  * fail. It reloads when the script (or what it imports) changes.
  *
  * Preview › Toasts shows one of the script's `tweak.toastPane` panes the
- * same way, in a toast-sized frame, drawn with the pane's `sample` data.
+ * same way, in a full-page frame anchored to the toast card with `clip-path`,
+ * drawn with the pane's `sample` data so popups can overflow the card.
  */
 import { SiteStoreHost, SITE_UP_KINDS } from "../../shared/siteStoreHost";
 import { shippedLibIds } from "../../shared/scriptImports";
 import { proxy } from "valtio";
-import { messagePortEndpoint, portEndpoint, type Endpoint, type ReqOf } from "../../shared/wire";
+import { messagePortEndpoint, portEndpoint, type Endpoint, type PaneRect, type ReqOf } from "../../shared/wire";
+import { clipPathFor, normalizeRects, type Rect } from "../../shared/overlayRects";
 import { isRpcCall, NO_PAGE_IN_PREVIEW } from "../../shared/rpc";
 import { dlogLevel } from "../../shared/debugLog";
 import { persistedProxy } from "./persist";
@@ -57,6 +59,8 @@ export const preview = proxy({
     panes: [] as string[],
     pane: "",
     paneHeight: 0,
+    /** Toasts mode: CSS clip-path for the full-page pane iframe */
+    paneClip: "",
     /** Toasts mode: why the pane can't draw ("" while it can) */
     paneFailed: "",
 });
@@ -69,9 +73,15 @@ const RETRY_MAX_MS = 5000;
 let connect: () => Endpoint = () => portEndpoint(chrome.runtime.connect({ name: PREVIEW_PORT }), { batchMs: 16, debug: (m) => dlogLevel("wire", "debug", `preview: ${m}`) });
 let l5: Endpoint | null = null;
 let frame: Endpoint | null = null;
+let frameProven = false;
 let codeHash = "";
 /** Toasts mode: pane runs have no code hash, so the code itself */
 let paneCode = "";
+let paneRect: PaneRect | null = null;
+let panePage = { w: 0, h: 0 };
+let paneRects: Rect[] = [];
+let lastPaneRect = "";
+let lastPaneOrigin = "";
 let previewLibs = new Set<string>();
 /** the latest `reloadPreview` (an older one's answer is dropped) */
 let gen = 0;
@@ -108,11 +118,52 @@ function link(): Endpoint {
     return ep;
 }
 
+function updatePaneClip(): void {
+    if (modeOf() !== "toasts" || !paneRect || panePage.w <= 0 || panePage.h <= 0) {
+        preview.paneClip = "";
+        return;
+    }
+    if (!paneRect.visible || preview.paneFailed) {
+        preview.paneClip = clipPathFor([]);
+        return;
+    }
+    const base: Rect[] = paneRect.height > 0 ? [[paneRect.x, paneRect.y, paneRect.width, paneRect.height]] : [];
+    const all = paneRects.length ? [...base, ...paneRects] : base;
+    preview.paneClip = clipPathFor(normalizeRects(all, panePage.w, panePage.h));
+}
+
+/** Toasts mode: sync the toast spacer's box relative to `.preview-page`. */
+export function setPreviewPaneRect(rect: PaneRect, pageWidth: number, pageHeight: number): void {
+    paneRect = rect;
+    panePage = { w: pageWidth, h: pageHeight };
+    const origin = `${rect.x},${rect.y}`;
+    if (origin !== lastPaneOrigin) {
+        lastPaneOrigin = origin;
+        paneRects = [];
+    }
+    updatePaneClip();
+    if (!frame || frame.closed || !frameProven || modeOf() !== "toasts") return;
+    const key = JSON.stringify(rect);
+    if (key === lastPaneRect) return;
+    lastPaneRect = key;
+    frame.push("pane.rect", { rect });
+}
+
+/** Toasts mode: pointerdown on `.preview-page` outside the pane iframe. */
+export function notifyPreviewOutsideClick(): void {
+    if (modeOf() === "toasts" && frame && !frame.closed && frameProven) frame.push("pane.outsideClick", {});
+}
+
 function closeFrame(why: string): void {
     frame?.close(why);
     frame = null;
+    frameProven = false;
+    paneRects = [];
+    lastPaneRect = "";
+    lastPaneOrigin = "";
     previewLibs = new Set();
     preview.nonce = "";
+    preview.paneClip = "";
 }
 
 /** preview this script (null: none) */
@@ -239,13 +290,17 @@ export function attachFrame(win: Window | null | undefined): void {
             throw new Error("refused");
         }
         proven = true;
+        if (frame === ep) frameProven = true;
         const init = await up.call("overlay.init", {}, s);
         codeHash = init.codeHash;
         paneCode = init.code;
         previewLibs = new Set(shippedLibIds(init.libs ?? []));
         if (frame === ep) preview.status = "ready";
+        const pane = init.pane && paneRect ? { ...init.pane, rect: paneRect } : init.pane;
+        if (pane && paneRect) lastPaneRect = JSON.stringify(paneRect);
+        updatePaneClip();
         // there's no page to wait for
-        return { ...init, phase: "document_idle" as const };
+        return { ...init, ...(pane ? { pane } : {}), phase: "document_idle" as const };
     });
     ep.on("store.declare", (a, targetS) => proven && up.push("store.declare", a, targetS ?? s));
     ep.on("store.set", (a, targetS) => proven && up.push("store.set", a, targetS ?? s));
@@ -267,17 +322,29 @@ export function attachFrame(win: Window | null | undefined): void {
     // the checkerboard "page" holds the overlay's `tweak.siteStore`s, for the frame's life
     const site = new SiteStoreHost({ post: (m) => !ep.closed && ep.push("site.down", m), log: (_s, msg, level) => up.push("log", { level, msg }, s) });
     ep.on("site.up", (m) => proven && SITE_UP_KINDS.has(m?.kind) && (m.kind === "site.disconnect" || m.s === s) && site.receive(m));
+    ep.on("rects", (a) => {
+        if (!proven || frame !== ep || modeOf() !== "toasts" || !Array.isArray(a?.rects)) return;
+        paneRects = a.rects;
+        updatePaneClip();
+    });
     // the frame fills the "page"; keys pressed in it are matched in it
-    for (const op of ["rects", "focus", "shortcut.add", "shortcut.remove", "rpc.result"] as const) ep.on(op, () => {});
+    for (const op of ["focus", "shortcut.add", "shortcut.remove", "rpc.result"] as const) ep.on(op, () => {});
     // a pane: what the bridge would do to its toast, told in the Log
     const said = (msg: string) => up.push("log", { level: "info", msg: `[preview] toastPane "${preview.pane}": ${msg}` }, s);
     ep.on("pane.size", ({ height }) => proven && frame === ep && (preview.paneHeight = Math.max(0, Math.min(PANE_MAX_HEIGHT, Math.ceil(Number(height) || 0)))));
-    ep.on("pane.failed", ({ why }) => proven && frame === ep && (preview.paneFailed = String(why)));
+    ep.on("pane.failed", ({ why }) => {
+        if (!proven || frame !== ep) return;
+        preview.paneFailed = String(why);
+        updatePaneClip();
+    });
     ep.on("pane.action", ({ actionId, value }) => proven && said(`ui.action("${actionId}"${value === undefined ? "" : `, ${JSON.stringify(value)}`}): the toast's onAction gets it`));
     ep.on("pane.close", () => proven && said("ui.close(): the toast closes"));
     ep.on("pane.keepOpen", () => proven && said("ui.keepOpen(): the toast's timer stops"));
     ep.onClose(() => {
-        if (frame === ep) frame = null;
+        if (frame === ep) {
+            frame = null;
+            frameProven = false;
+        }
     });
     // not the nonce: the frame has to know it
     win.postMessage({ ttOverlay: true }, "*", [port2]);

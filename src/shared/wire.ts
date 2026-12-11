@@ -86,6 +86,7 @@ import type { ShippedLib } from "./scriptImports";
 import type { RpcCall, RpcResult } from "./rpc";
 import type { SiteDown, SiteUp } from "./siteStoreHost";
 import type { ToastPosition, ToastResult, ToastSpec, ToastView } from "./toast";
+import type { PageMetricsSample } from "./pageMetrics";
 
 /** A JSON value: what store data, store ops and most op arguments are made of. */
 export type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
@@ -637,6 +638,14 @@ export interface WireOps {
             reactJs?: string;
         };
     };
+    /** L2: on-demand pull of per-tweak page CPU & DOM/handle metrics from this frame's hook and isolated worlds. */
+    "perf.collect": {
+        req: {};
+        res: {
+            /** Metrics samples reported by running tweaks in this frame. */
+            entries: PageMetricsSample[];
+        };
+    };
     /**
      * Reads script `s`'s `tweak.storage`. Sent by an overlay (L3, the bridge
      * answers through the background), MV3 isolated onPage code (L6) and the
@@ -1053,6 +1062,29 @@ export interface WireOps {
             toast: PaneToast;
         };
     };
+    /** L3: where a full-viewport toast pane draws its card content (viewport CSS px), or hidden when folded/fullscreen. */
+    "pane.rect": {
+        push: {
+            /** The toast spacer's viewport rect and visibility. */
+            rect: PaneRect;
+        };
+    };
+    /** L3: the user clicked outside the pane (host page, toast header or another toast/overlay). */
+    "pane.outsideClick": { push: {} };
+}
+
+/** Where a full-viewport toast pane draws its card content, in its frame's viewport CSS px. */
+export interface PaneRect {
+    /** Distance from the viewport's left edge in CSS pixels. */
+    x: number;
+    /** Distance from the viewport's top edge in CSS pixels. */
+    y: number;
+    /** Width of the pane anchor slot in CSS pixels. */
+    width: number;
+    /** Height of the pane anchor slot in CSS pixels. */
+    height: number;
+    /** False while the toast is hidden (folded into "+N more" or fullscreen). */
+    visible: boolean;
 }
 
 /** What a toast pane's render function gets as `t`. */
@@ -1142,6 +1174,8 @@ export interface OverlayInit {
         name: string;
         /** The toast. */
         toast: PaneToast;
+        /** Initial viewport rect of the toast's pane slot (full-viewport iframe mode). */
+        rect?: PaneRect;
         /** The Editor's preview: draw the pane's `sample` instead of `toast.data`. */
         sample?: boolean;
     };

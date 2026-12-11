@@ -2217,22 +2217,31 @@ tweak.onToastAction(({ actionId, value }) => {
 
 - The pane gets `t` (`id`, `data`, `title`, `message`, `kind`) and `ui`:
   `ui.action(id, value)` reaches `tweak.onToastAction` and leaves the
-  toast open, `ui.close()`, `ui.keepOpen()` stops the timer and
-  `ui.update(data)` draws it again.
-- It runs in its own extension frame, like an [overlay](#overlays--tweakonoverlay),
-  up to 480 × 480 px; the frame grows with its content. With
+  toast open, `ui.close()`, `ui.keepOpen()` stops the timer,
+  `ui.update(data)` draws it again and `ui.onOutsideClick(fn)` runs `fn`
+  when the user clicks outside the pane (returning an unsubscribe
+  function).
+- It runs in a full-viewport transparent extension frame anchored to the
+  toast card, with click-through outside its visible elements just like an
+  [overlay](#overlays--tweakonoverlay). Its in-flow body grows up to 480 px
+  tall (scrolling above that), while dropdowns, context menus, tooltips,
+  `position: fixed` portals and HTML `popover` elements can overflow the
+  toast card freely. Open `popover="auto"` elements also close on clicks
+  outside the pane. With
   [Debugger-friendly overlays](#debugger-friendly-overlays) on, it draws
-  in a closed shadow root in the page instead. TangiTweak keeps
-  the corner, the stacking, the timer, the close button and the "from
-  <tweak>" line.
+  in a closed shadow root in the page with clipping lifted on the toast
+  card so popups escape there too. TangiTweak keeps the corner, the
+  stacking, the timer, the close button and the "from <tweak>" line.
 - `data` must be JSON, up to 32 KB.
 - **Always fill `title` and `message` too.** They show when the pane can't
   be drawn (a page that blocks extension frames, a pane name that doesn't
-  exist, or a debugger extension such as Playwriter removing the pane's
+  exist or a debugger extension such as Playwriter removing the pane's
   frame when it attaches). The Log says why. Problems warns about a `pane`
   name the script doesn't register.
 - `sample` fills the pane in the Editor's **Preview**: pick **Toasts** and
-  a pane. What its `ui` calls would do goes to the Log.
+  a pane. Popups can overflow the toast card over the preview page and
+  clicking the checkerboard outside fires `ui.onOutsideClick`. What its
+  `ui` calls would do goes to the Log.
 
 ### Testing
 
