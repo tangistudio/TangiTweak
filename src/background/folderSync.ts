@@ -40,40 +40,56 @@ import { applyTweakDataFile, getDataFolder, invalidateTweakTargets, tweakDataFil
 import { perf } from "./perfMonitor";
 import { sandboxLink } from "./sandboxLink";
 import { DATA_FOLDER_KEY, STORES_DIR, TWEAK_SETTINGS_FILE } from "../shared/tweakData";
-import { isBundlePackageJson, MANIFEST_FILE } from "../shared/packageMetadata";
 import { storeOwner } from "./engine/stores";
 import { jsonEqual } from "../shared/storeOps";
-import { SETTINGS_FILE, SCHEMA_FILE } from "../shared/settingsJson";
-import { API_DTS_FILE, BUILTIN_TYPINGS_ROOT, ESLINT_CONFIG_FILE, ESLINT_PLUGIN_FILE, GENERATED_NOTE, OLD_TEST_PKG_ROOT, PACKAGE_JSON_FILE, SDK_BUILTIN_TYPINGS, SDK_ROOT, TSCONFIG_FILE, eslintConfigText, eslintPluginText, packageJsonText, tsconfigText } from "../shared/generatedFiles";
+import { SETTINGS_FILE } from "../shared/settingsJson";
 import { broadcastToUi } from "./engine/logs";
 import { dlogLevel } from "../shared/debugLog";
-import { folderPathProblem, isConfigJsonPath, isGitignorePath, isScriptFilePath, scriptFileName, scriptNameFromFile } from "../shared/scriptName";
-import { bytesToImageDataUrl, imageDataUrlToBytes, isDataSpec, isImageDataPath } from "../shared/scriptImports";
+import { imageDataUrlToBytes, isImageDataPath } from "../shared/scriptImports";
 import { ancestorFolders, isInFolder } from "../shared/folders";
-import { PACKAGE_TYPINGS_KEY, TYPINGS_ROOT, type StoredTypings } from "../shared/packageImports";
+import { PACKAGE_TYPINGS_KEY } from "../shared/packageImports";
+import {
+    BACKUP_DIR,
+    FOLDER_SIG,
+    SCAN_CONCURRENCY,
+    SUPPORT_CONCURRENCY,
+    backupFileIn,
+    baseName,
+    canonicalFileName,
+    createEchoTracker,
+    displayNameFromFile,
+    fileHandleAt as fsFileHandleAt,
+    folderExistsIn,
+    isDataFile,
+    isScriptFile,
+    isSyncedFile,
+    parentDir as fsParentDir,
+    readDiskContent as fsReadDiskContent,
+    runPool,
+    sameSig,
+    scanFolderTree,
+    statFileIn,
+    type Owned,
+} from "./folderSync/fsAdapter";
+import {
+    classifyThreeWay,
+    findCaseClash,
+    findDataOwner,
+    findScriptOwner,
+    isIgnoredObserverPath,
+    planObserverBatch,
+    type FsChangeRecord,
+} from "./folderSync/reconcilePlanner";
+import { createSupportFilesManager } from "./folderSync/supportFiles";
+
+export { BACKUP_DIR };
+
 const POLL_MS = 1000;
 const IDLE_POLL_MS = 10_000;
 const IDLE_AFTER_POLLS = 10;
-const SCAN_CONCURRENCY = 24;
 const OBSERVER_DEBOUNCE_MS = 120;
 const POLL_SETTLE_MS = 120;
 const POLL_SETTLE_MAX = 3;
-export const BACKUP_DIR = ".tangitweak-backup";
-
-/** canonical script file name for a display name */
-function canonicalFileName(name: string): string {
-    return scriptFileName(name);
-}
-
-const isScriptFile = isScriptFilePath;
-const isDataFile = (path: string) => (isDataSpec(path) && !isConfigJsonPath(path) && !baseName(path).startsWith(".")) || (isGitignorePath(path) && path.includes("/"));
-const isSyncedFile = (path: string) => isScriptFile(path) || isDataFile(path);
-const baseName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
-/** `known` signature of a folder (they only appear and vanish) */
-const FOLDER_SIG: FileSig = { lastModified: 0, size: 0 };
-
-/** a script's (data file's) file and the content hash both sides last agreed on */
-type Owned = { file: string; hash: string };
 
 let dirHandle: any = null;
 /** script files, data files and folders as last seen on disk (or as we just wrote them) */
@@ -243,98 +259,12 @@ async function clearPersistedState(): Promise<void> {
  * recursively. Dot-entries and node_modules are skipped.
  */
 async function scanFolder(handle: any = dirHandle, prefix = "", seen = new Map<string, FileSig>(), progress?: ProgressReporter): Promise<Map<string, FileSig>> {
-    let inFlight = 0;
-    const waiters: (() => void)[] = [];
-    const limit = async <T>(fn: () => Promise<T>): Promise<T> => {
-        if (inFlight >= SCAN_CONCURRENCY) await new Promise<void>((r) => waiters.push(r));
-        inFlight++;
-        try {
-            return await fn();
-        } finally {
-            inFlight--;
-            waiters.shift()?.();
-        }
-    };
-
-    const walk = async (dir: any, pfx: string): Promise<void> => {
-        const subdirs: { entry: any; path: string }[] = [];
-        const files: { entry: any; path: string }[] = [];
-        let hasManifest = false;
-        await limit(async () => {
-            for await (const entry of dir.values()) {
-                checkCancel();
-                const path = pfx + entry.name;
-                if (entry.kind === "directory") {
-                    if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "__tests__" || folderPathProblem(path)) continue;
-                    subdirs.push({ entry, path });
-                } else if (entry.kind === "file") {
-                    if (entry.name === MANIFEST_FILE) hasManifest = true;
-                    if (isSyncedFile(path)) files.push({ entry, path });
-                }
-            }
-        });
-        let tweakDir: boolean | null = null;
-        const tasks: Promise<void>[] = [];
-        for (const { entry, path } of files) {
-            tasks.push(
-                limit(async () => {
-                    checkCancel();
-                    let f: File;
-                    try {
-                        f = await entry.getFile();
-                    } catch (e: any) {
-                        // removed/renamed between listing and reading (editor atomic save)
-                        if (e?.name === "NotFoundError") return;
-                        throw e;
-                    }
-                    seen.set(path, { lastModified: f.lastModified, size: f.size });
-                    progress?.step("listing", seen.size);
-                })
-            );
-        }
-        for (const { entry, path } of subdirs) {
-            if (entry.name === dataFolder && hasManifest) {
-                tweakDir ??= await limit(() => isTweakDir(dir));
-                if (tweakDir) continue;
-            }
-            seen.set(path + "/", FOLDER_SIG);
-            tasks.push(walk(entry, path + "/"));
-        }
-        await Promise.all(tasks);
-    };
-
-    await walk(handle, prefix);
-    return seen;
+    return scanFolderTree(handle, { dataFolder, checkCancel, prefix, seen, progress });
 }
 
-/** a folder with a tweak's package.json (its data folder isn't scanned) */
-async function isTweakDir(handle: any): Promise<boolean> {
-    try {
-        return isBundlePackageJson(await (await (await handle.getFileHandle(MANIFEST_FILE)).getFile()).text());
-    } catch {
-        return false;
-    }
-}
-
-/** the folder holding `path` (relative to `root`); missing folders are created when `create` */
-async function parentDir(path: string, create = false, root: any = dirHandle): Promise<any> {
-    let d = root;
-    for (const seg of path.split("/").slice(0, -1)) d = await d.getDirectoryHandle(seg, create ? { create: true } : undefined);
-    return d;
-}
-
-async function fileHandleAt(path: string, create = false, root: any = dirHandle): Promise<any> {
-    return (await parentDir(path, create, root)).getFileHandle(baseName(path), create ? { create: true } : undefined);
-}
-
-async function readDiskContent(fileName: string, handle: any = dirHandle): Promise<string> {
-    const f = await (await fileHandleAt(fileName, false, handle)).getFile();
-    if (isImageDataPath(fileName)) {
-        const bytes = typeof f.arrayBuffer === "function" ? new Uint8Array(await f.arrayBuffer()) : new TextEncoder().encode(await f.text());
-        return bytesToImageDataUrl(fileName, bytes);
-    }
-    return await f.text();
-}
+const parentDir = (path: string, create = false, root: any = dirHandle) => fsParentDir(path, create, root);
+const fileHandleAt = (path: string, create = false, root: any = dirHandle) => fsFileHandleAt(path, create, root);
+const readDiskContent = (fileName: string, handle: any = dirHandle) => fsReadDiskContent(fileName, handle);
 
 async function readText(fileName: string): Promise<string> {
     return readDiskContent(fileName);
@@ -349,14 +279,7 @@ async function readTextOrNull(fileName: string): Promise<string | null> {
     }
 }
 
-async function statFile(fileName: string): Promise<FileSig | null> {
-    try {
-        const f = await (await fileHandleAt(fileName)).getFile();
-        return { lastModified: f.lastModified, size: f.size };
-    } catch {
-        return null;
-    }
-}
+const statFile = (fileName: string) => statFileIn(fileName, dirHandle);
 
 /**
  * Write a file (its missing folders are created). For script and data
@@ -379,30 +302,15 @@ async function writeFile(fileName: string, content: string, track = true): Promi
         const sig = await statFile(fileName);
         if (sig) known.set(fileName, sig);
         for (const f of ancestorFolders(fileName)) known.set(f + "/", FOLDER_SIG);
-        noteOwnWrite(fileName, content);
+        echoTracker.note(fileName, content);
     }
     return true;
 }
 
-// Slow or cloud-backed drives can report one of our earlier writes back
-// after a newer one (two quick saves). Such a stale echo is not an edit on
-// disk: storage keeps its text and the file is rewritten.
-const ECHO_MS = 60_000;
-const recentWrites = new Map<string, { hash: string; at: number }[]>();
+const echoTracker = createEchoTracker();
 /** script ids whose file must be rewritten even though `owned` says in sync */
 const rewrite = new Set<string>();
-
-function noteOwnWrite(file: string, content: string): void {
-    const now = Date.now();
-    const list = (recentWrites.get(file) ?? []).filter((w) => now - w.at < ECHO_MS).slice(-7);
-    list.push({ hash: contentHash(content), at: now });
-    recentWrites.set(file, list);
-}
-
-function isStaleEcho(file: string, hash: string): boolean {
-    const now = Date.now();
-    return !!recentWrites.get(file)?.some((w) => w.hash === hash && now - w.at < ECHO_MS);
-}
+const isStaleEcho = (file: string, hash: string): boolean => echoTracker.isStaleEcho(file, hash);
 
 /** remove a script or data file */
 async function removeFile(fileName: string): Promise<void> {
@@ -413,51 +321,11 @@ async function removeFile(fileName: string): Promise<void> {
     known.delete(fileName);
 }
 
-async function folderExists(path: string): Promise<boolean> {
-    try {
-        await parentDir(path + "/x");
-        return true;
-    } catch {
-        return false;
-    }
-}
+const folderExists = (path: string) => folderExistsIn(path, dirHandle);
+const backup = (fileName: string, content: string, why: string) => backupFileIn(dirHandle, fileName, content, why);
 
-/** keep a copy of a version about to be overwritten (both sides had changed) — at the same relative path in the backup folder */
-async function backup(fileName: string, content: string, why: string): Promise<void> {
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const dot = fileName.lastIndexOf(".");
-    const name = dot > fileName.lastIndexOf("/") + 1 ? `${fileName.slice(0, dot)} ${stamp}${fileName.slice(dot)}.bak` : `${fileName} ${stamp}.bak`;
-    try {
-        const d = await parentDir(name, true, await dirHandle.getDirectoryHandle(BACKUP_DIR, { create: true }));
-        const w = await (await d.getFileHandle(baseName(name), { create: true })).createWritable();
-        await w.write(isImageDataPath(fileName) ? (imageDataUrlToBytes(content) as BlobPart) : content);
-        await w.close();
-        dlogLevel("sync", "warn", `Folder sync: ${why} — the other version was saved to ${BACKUP_DIR}/${name}`);
-    } catch (e: any) {
-        dlogLevel("sync", "warn", `Folder sync: ${why} — keeping a backup failed: ${e?.message || e}`);
-    }
-}
-
-function displayNameFromFile(fileName: string): string {
-    return scriptNameFromFile(fileName);
-}
-
-/** the script owning a file: by the recorded ownership, else by name */
-function ownerOf(file: string, scripts: Script[]): Script | undefined {
-    for (const [id, rec] of owned) {
-        if (rec.file !== file) continue;
-        const s = scripts.find((x) => x.id === id);
-        if (s) return s;
-    }
-    return scripts.find((s) => canonicalFileName(s.meta.name) === file && !owned.has(s.id)) ??
-        scripts.find((s) => canonicalFileName(s.meta.name) === file);
-}
-
-/** another script's file differs from `file` only by case (a clash on macOS/Windows) */
-function caseClash(file: string, scripts: Script[], except?: string): Script | undefined {
-    const key = file.toLowerCase();
-    return scripts.find((s) => s.id !== except && canonicalFileName(s.meta.name).toLowerCase() === key);
-}
+const ownerOf = (file: string, scripts: Script[]) => findScriptOwner(file, scripts, owned);
+const caseClash = (file: string, scripts: Script[], except?: string) => findCaseClash(file, scripts, except);
 
 // ---- disk → storage ----
 
@@ -697,14 +565,7 @@ async function applyFolderEvents(events: ReturnType<typeof computeEvents>, progr
 }
 
 /** the data file owning a file: by the recorded ownership, else by path */
-function dataOwnerOf(file: string, files: DataFile[]): DataFile | undefined {
-    for (const [id, rec] of ownedData) {
-        if (rec.file !== file) continue;
-        const d = files.find((x) => x.id === id);
-        if (d) return d;
-    }
-    return files.find((d) => d.path.toLowerCase() === file.toLowerCase());
-}
+const dataOwnerOf = (file: string, files: DataFile[]) => findDataOwner(file, files, ownedData);
 
 /** save a data file read from disk; false (and a warning) when the store refuses it (clash, too big) */
 async function storeDataFile(partial: { id: string; path?: string; text?: string }, file: string, text: string): Promise<boolean> {
@@ -1067,21 +928,15 @@ async function reconcile(opts: { dry?: boolean; handle?: any; base?: Map<string,
         }
         const hd = contentHash(text);
         const hs = contentHash(s.code);
-        if (hd === hs) {
+        const rec = (opts.base ?? owned).get(s.id);
+        const decision = classifyThreeWay(hd, hs, rec && rec.file === fileName ? rec.hash : null, sig.lastModified, s.updatedAt);
+        if (decision.kind === "in-sync") {
             if (!dry) owned.set(s.id, { file: fileName, hash: hd });
             continue;
         }
-        const rec = (opts.base ?? owned).get(s.id);
-        const base = rec && rec.file === fileName ? rec.hash : null;
-        let pull: boolean;
-        let conflict = false;
-        if (base === hs) pull = true; // only the file changed
-        else if (base === hd) pull = false; // only the script changed
-        else {
-            pull = sig.lastModified > s.updatedAt;
-            conflict = true;
-            out.conflicts.push({ name: s.meta.name, winner: pull ? "file" : "script" });
-        }
+        const conflict = decision.kind === "conflict";
+        const pull = decision.kind === "pull" || (conflict && decision.winner === "file");
+        if (conflict) out.conflicts.push({ name: s.meta.name, winner: decision.winner });
         if (dry) continue;
         if (pull) {
             if (conflict) await backup(fileName, s.code, `script "${s.meta.name}" and "${fileName}" both changed; the newer file wins`);
@@ -1147,21 +1002,15 @@ async function initialSyncData(
         }
         const hd = contentHash(text);
         const hs = contentHash(d.text);
-        if (hd === hs) {
+        const rec = base.get(d.id);
+        const decision = classifyThreeWay(hd, hs, rec && rec.file === fileName ? rec.hash : null, sig.lastModified, d.savedAt);
+        if (decision.kind === "in-sync") {
             if (!dry) ownedData.set(d.id, { file: fileName, hash: hd });
             continue;
         }
-        const rec = base.get(d.id);
-        const merge = rec && rec.file === fileName ? rec.hash : null;
-        let pull: boolean;
-        let conflict = false;
-        if (merge === hs) pull = true;
-        else if (merge === hd) pull = false;
-        else {
-            pull = sig.lastModified > d.savedAt;
-            conflict = true;
-            out.conflicts.push({ name: d.path, winner: pull ? "file" : "script" });
-        }
+        const conflict = decision.kind === "conflict";
+        const pull = decision.kind === "pull" || (conflict && decision.winner === "file");
+        if (conflict) out.conflicts.push({ name: d.path, winner: decision.winner });
         if (dry) continue;
         if (pull) {
             if (conflict) await backup(fileName, d.text, `data file "${d.path}" and "${fileName}" both changed; the newer file wins`);
@@ -1223,8 +1072,6 @@ let dataBroken = new Set<string>();
 let dataTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingDataScripts: Set<string> | "all" | null = null;
 let applyingDiskData = false;
-
-const sameSig = (a: FileSig | null | undefined, b: FileSig | null | undefined): boolean => !!a && !!b && a.lastModified === b.lastModified && a.size === b.size;
 
 /** the settings.json and stores/*.json files in each bundle's data folder on disk */
 async function scanDataFolders(roots: readonly string[]): Promise<Map<string, FileSig>> {
@@ -1507,274 +1354,26 @@ async function exportSettings(force = false): Promise<void> {
     }
 }
 
-/** write a TangiTweak-owned file unless it already has exactly this content */
-async function ensureFile(fileName: string, content: string): Promise<void> {
-    if (!dirHandle) return;
-    try {
-        const f = await (await dirHandle.getFileHandle(fileName)).getFile();
-        if ((await f.text()) === content) return;
-    } catch {
-        // missing → write below
-    }
-    await writeFile(fileName, content);
-}
+const supportFiles = createSupportFilesManager({
+    getDirHandle: () => dirHandle,
+    readTextOrNull,
+    writeFile,
+    removeFile,
+    storageLocal,
+    signalWrite: () => signal(writeKind),
+    getSdkHash: () => sdkHash,
+    setSdkHash: (h) => {
+        sdkHash = h;
+    },
+    getTypingsHashes: () => typingsHashes,
+    setTypingsHashes: (m) => {
+        typingsHashes = m;
+    },
+    persistState,
+});
 
-/** a file TangiTweak no longer writes (settings.schema.json, tt-api.d.ts): the one it wrote goes, a user's own stays */
-async function removeOldGeneratedFile(fileName: string): Promise<void> {
-    const text = await readTextOrNull(fileName);
-    if (text?.includes(GENERATED_NOTE)) await removeFile(fileName);
-}
-
-async function ensurePackageJsonFile(): Promise<void> {
-    if (!dirHandle) return;
-    const raw = await readTextOrNull(PACKAGE_JSON_FILE);
-    let existing: Record<string, any> | undefined;
-    if (raw && raw.trim()) {
-        try {
-            const parsed = JSON.parse(raw);
-            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-                dlogLevel("sync", "warn", `Folder sync: ${PACKAGE_JSON_FILE} on disk is not a JSON object — leaving it untouched`);
-                return;
-            }
-            existing = parsed;
-        } catch {
-            dlogLevel("sync", "warn", `Folder sync: ${PACKAGE_JSON_FILE} on disk has a JSON error — leaving it untouched until fixed`);
-            return;
-        }
-    }
-    const next = packageJsonText(existing);
-    if (raw !== next) await writeFile(PACKAGE_JSON_FILE, next);
-}
-
-/** the SDK this build ships (lib/tangitweak-sdk.json), read once */
-let sdkBundle: Promise<Record<string, string>> | null = null;
-function sdkBundleFiles(): Promise<Record<string, string>> {
-    if (typeof chrome === "undefined" || !chrome.runtime?.getURL) return Promise.resolve({});
-    sdkBundle ??= Promise.resolve()
-        .then(() => fetch(chrome.runtime.getURL("lib/tangitweak-sdk.json")))
-        .then((r) => {
-            if (!r.ok) throw new Error(`HTTP ${r.status}`);
-            return r.json();
-        })
-        .catch((e: any) => {
-            sdkBundle = null;
-            dlogLevel("sync", "warn", `Folder sync: could not read the SDK's files: ${e?.message || e}`);
-            return {};
-        });
-    return sdkBundle;
-}
-
-const SUPPORT_CONCURRENCY = 16;
-
-function makeDirLookup(root: any): (dir: string) => Promise<any> {
-    const cache = new Map<string, Promise<any>>([["", Promise.resolve(root)]]);
-    const get = (dir: string): Promise<any> => {
-        const hit = cache.get(dir);
-        if (hit) return hit;
-        const i = dir.lastIndexOf("/");
-        const parent = i === -1 ? "" : dir.slice(0, i);
-        const name = i === -1 ? dir : dir.slice(i + 1);
-        const p = get(parent).then((d) => d.getDirectoryHandle(name, { create: true }));
-        cache.set(dir, p);
-        return p;
-    };
-    return get;
-}
-
-async function runPool<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
-    if (!items.length) return;
-    let i = 0;
-    await Promise.all(
-        Array.from({ length: Math.min(limit, items.length) }, async () => {
-            while (i < items.length) await fn(items[i++]);
-        })
-    );
-}
-
-async function ensureFileIn(getDir: (dir: string) => Promise<any>, path: string, text: string): Promise<boolean> {
-    try {
-        const i = path.lastIndexOf("/");
-        const dir = await getDir(i === -1 ? "" : path.slice(0, i));
-        const name = i === -1 ? path : path.slice(i + 1);
-        try {
-            const existing = await (await dir.getFileHandle(name)).getFile();
-            if ((await existing.text()) === text) return true;
-        } catch {
-            // missing → write below
-        }
-        const fh = await dir.getFileHandle(name, { create: true });
-        const w = await fh.createWritable();
-        await w.write(text);
-        await w.close();
-        signal(writeKind);
-        return true;
-    } catch (e: any) {
-        dlogLevel("sync", "warn", `Folder sync: writing "${path}" failed: ${e?.message || e}`);
-        return false;
-    }
-}
-
-function filesFingerprint(entries: Iterable<[string, string]>): string {
-    return contentHash(
-        [...entries]
-            .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-            .map(([p, t]) => `${p}\0${contentHash(t)}`)
-            .join("\n")
-    );
-}
-
-/**
- * The SDK under SDK_ROOT, the same files as the npm package `tangitweak`
- * (its typings of the built-ins come from lib/builtin-types.json). The
- * `@tangitweak/test` harness that came before it goes.
- */
-async function ensureSdkFiles(): Promise<{ changed: boolean; summary: string }> {
-    if (!dirHandle) return { changed: false, summary: "none" };
-    const t0 = Date.now();
-    const files = Object.entries(await sdkBundleFiles());
-    if (!files.length) return { changed: false, summary: "none" };
-    for (const [p, text] of Object.entries(await builtinTypingFiles())) files.push([`${SDK_BUILTIN_TYPINGS}/${p}`, text]);
-    const hash = filesFingerprint(files);
-    if (sdkHash === hash && (await folderExists(SDK_ROOT))) return { changed: false, summary: "skipped" };
-    const getDir = makeDirLookup(dirHandle);
-    let allOk = true;
-    await runPool(files, SUPPORT_CONCURRENCY, async ([p, text]) => {
-        if (!(await ensureFileIn(getDir, `${SDK_ROOT}/${p}`, text))) allOk = false;
-    });
-    try {
-        await (await parentDir(OLD_TEST_PKG_ROOT)).removeEntry(baseName(OLD_TEST_PKG_ROOT), { recursive: true });
-    } catch {
-        // not there
-    }
-    const summary = `${files.length} checked ${Date.now() - t0} ms`;
-    if (!allOk) return { changed: false, summary };
-    sdkHash = hash;
-    return { changed: true, summary };
-}
-
-/**
- * tsconfig + the SDK (with the API typings) for VS Code, refreshed on every
- * start — so an extension update (new APIs) reaches an already-synced folder.
- */
-async function ensureSupportFiles(): Promise<string> {
-    await Promise.all([
-        ensureFile(TSCONFIG_FILE, tsconfigText()),
-        ensurePackageJsonFile(),
-        ensureFile(ESLINT_CONFIG_FILE, eslintConfigText()),
-        ensureEslintPlugin(),
-        removeOldGeneratedFile(SCHEMA_FILE),
-        removeOldGeneratedFile(API_DTS_FILE),
-    ]);
-    const sdk = await ensureSdkFiles();
-    const typings = await ensurePackageTypingsFiles();
-    if (sdk.changed || typings.changed) await persistState();
-    return `sdk ${sdk.summary}, typings ${typings.summary}`;
-}
-
-/** scriptLint's rules as an ESLint plugin, for external editors (in .tangitweak/, so ensureFile's top-level read doesn't reach it) */
-async function ensureEslintPlugin(): Promise<void> {
-    try {
-        const text = eslintPluginText();
-        if ((await readTextOrNull(ESLINT_PLUGIN_FILE)) !== text) await writeFile(ESLINT_PLUGIN_FILE, text);
-    } catch (e: any) {
-        dlogLevel("sync", "warn", `Folder sync: could not write ${ESLINT_PLUGIN_FILE}: ${e?.message || e}`);
-    }
-}
-
-/** the built-in modules' typings (lib/builtin-types.json), read once */
-let builtinTypings: Promise<Record<string, string>> | null = null;
-function builtinTypingFiles(): Promise<Record<string, string>> {
-    builtinTypings ??= Promise.resolve()
-        .then(() => fetch(chrome.runtime.getURL("lib/builtin-types.json")))
-        .then((r) => {
-            if (!r.ok) throw new Error(`HTTP ${r.status}`);
-            return r.json();
-        })
-        .catch((e: any) => {
-            builtinTypings = null;
-            dlogLevel("sync", "warn", `Folder sync: could not read the built-in modules' typings: ${e?.message || e}`);
-            return {};
-        });
-    return builtinTypings;
-}
-
-/**
- * The package imports' typings under .tangitweak/types/ (the tsconfig maps
- * package URLs there), as stored, and the built-ins' (valtio, React) under
- * .tangitweak/types/builtin/; package typings no script needs any more go.
- * Dot folders aren't scanned, so these never come back as scripts or data.
- */
-async function ensurePackageTypingsFiles(): Promise<{ changed: boolean; summary: string }> {
-    const area = storageLocal();
-    if (!dirHandle || !area) return { changed: false, summary: "none" };
-    const t0 = Date.now();
-    const stored: StoredTypings | undefined = (await new Promise<any>((r) => area.get(PACKAGE_TYPINGS_KEY, r)))?.[PACKAGE_TYPINGS_KEY];
-    const want = new Map(Object.entries(stored?.files ?? {}).map(([p, text]) => [`${TYPINGS_ROOT}/${p}`, text]));
-    for (const [p, text] of Object.entries(await builtinTypingFiles())) want.set(`${BUILTIN_TYPINGS_ROOT}/${p}`, text);
-    const wantHashes = new Map<string, string>();
-    for (const [path, text] of want) wantHashes.set(path, contentHash(text));
-    if (typingsHashes && typingsHashes.size > 0 && !(await folderExists(TYPINGS_ROOT))) typingsHashes = null;
-    const prev = typingsHashes;
-    const toWrite = [...want].filter(([path]) => prev?.get(path) !== wantHashes.get(path));
-    const hasRemoved = prev === null || [...prev.keys()].some((path) => !want.has(path));
-    if (prev !== null && !toWrite.length && !hasRemoved) return { changed: false, summary: "skipped" };
-    const next = new Map(prev ?? []);
-    let allOk = true;
-    let pruned = 0;
-    try {
-        if (toWrite.length) {
-            const getDir = makeDirLookup(dirHandle);
-            await runPool(toWrite, SUPPORT_CONCURRENCY, async ([path, text]) => {
-                if (await ensureFileIn(getDir, path, text)) next.set(path, wantHashes.get(path)!);
-                else allOk = false;
-            });
-        }
-        if (hasRemoved) {
-            let root: any;
-            try {
-                root = await parentDir(`${TYPINGS_ROOT}/x`);
-            } catch {
-                const summary = `${toWrite.length} checked, 0 pruned ${Date.now() - t0} ms`;
-                if (allOk) {
-                    for (const p of [...next.keys()]) if (!want.has(p)) next.delete(p);
-                    typingsHashes = next;
-                    return { changed: true, summary };
-                }
-                return { changed: false, summary };
-            }
-            const prune = async (dir: any, prefix: string): Promise<boolean> => {
-                const entries: any[] = [];
-                for await (const e of dir.values()) entries.push(e);
-                let kept = false;
-                await runPool(entries, SUPPORT_CONCURRENCY, async (e) => {
-                    const path = prefix + e.name;
-                    if (e.kind === "directory" ? await prune(await dir.getDirectoryHandle(e.name), path + "/") : want.has(path)) kept = true;
-                    else {
-                        await dir.removeEntry(e.name, e.kind === "directory" ? { recursive: true } : undefined);
-                        next.delete(path);
-                        pruned++;
-                        signal(writeKind);
-                    }
-                });
-                return kept;
-            };
-            if (!(await prune(root, `${TYPINGS_ROOT}/`))) {
-                // no typings left: drop the folder, and .tangitweak too when that empties it
-                const owner = await parentDir(TYPINGS_ROOT);
-                await owner.removeEntry(baseName(TYPINGS_ROOT), { recursive: true });
-                if (owner !== dirHandle && (await owner.values().next()).done) await (await parentDir(TYPINGS_ROOT.slice(0, TYPINGS_ROOT.lastIndexOf("/")))).removeEntry(owner.name);
-            }
-            for (const p of [...next.keys()]) if (!want.has(p)) next.delete(p);
-        }
-        const summary = `${toWrite.length} checked, ${pruned} pruned ${Date.now() - t0} ms`;
-        if (!allOk) return { changed: false, summary };
-        typingsHashes = next;
-        return { changed: true, summary };
-    } catch (e: any) {
-        dlogLevel("sync", "warn", `Folder sync: could not update the package typings in ${TYPINGS_ROOT}/: ${e?.message || e}`);
-        return { changed: false, summary: "failed" };
-    }
-}
+const ensureSupportFiles = () => supportFiles.ensureSupportFiles();
+const ensurePackageTypingsFiles = () => supportFiles.ensurePackageTypingsFiles();
 
 /** settings.json was saved in the Editor: export canonical settings to disk */
 export function exportSettingsFrom(_text?: string): Promise<void> {
@@ -1910,7 +1509,6 @@ async function pollNow(): Promise<void> {
 
 // ---- FileSystemObserver (Chrome 133+): OS-level watching with zero idle polling ----
 
-type FsChangeRecord = { type: string; path: string };
 type ObserverMode = "none" | "direct" | "offscreen";
 let observerMode: ObserverMode = "none";
 let directObserver: any = null;
@@ -1918,19 +1516,6 @@ let observerTimer: ReturnType<typeof setTimeout> | null = null;
 let observerPending: FsChangeRecord[] = [];
 let observerNeedsFull = false;
 let observerEpoch = 0;
-
-function isIgnoredObserverPath(path: string): boolean {
-    if (!path) return false;
-    if (path.endsWith(".crswap") || path === ".DS_Store" || path.endsWith("/.DS_Store")) return true;
-    const seg0 = path.split("/", 1)[0];
-    if (seg0 === ".git" || seg0 === ".tangitweak" || seg0 === BACKUP_DIR || seg0 === "node_modules" || seg0 === "__tests__") return true;
-    if (path === TSCONFIG_FILE || path === ESLINT_CONFIG_FILE || path === PACKAGE_JSON_FILE || path === SCHEMA_FILE || path === API_DTS_FILE) return true;
-    return false;
-}
-
-function isTweakDataPath(path: string): boolean {
-    return path.startsWith(`${dataFolder}/`) || path.includes(`/${dataFolder}/`);
-}
 
 function clearObserverPending(): void {
     if (observerTimer) clearTimeout(observerTimer);
@@ -1995,30 +1580,12 @@ async function processObserverBatch(): Promise<void> {
     observerPending = [];
     observerNeedsFull = false;
     if (!dirHandle) return;
-    if (forceFull) {
+    const plan = planObserverBatch(batch, { forceFull, dataFolder, hasKnown: (p) => known.has(p) });
+    if (plan.kind === "full-poll") {
         await pollNow();
         return;
     }
-    let checkSettings = false;
-    const modifiedFiles = new Set<string>();
-    const dataPaths = new Set<string>();
-    for (const r of batch) {
-        if (r.path === SETTINGS_FILE) {
-            checkSettings = true;
-            continue;
-        }
-        if (isTweakDataPath(r.path)) {
-            dataPaths.add(r.path);
-            continue;
-        }
-        const maybeOwnWrite = r.type === "modified" || r.type === "appeared" || r.type === "moved";
-        if (maybeOwnWrite && isSyncedFile(r.path) && known.has(r.path)) {
-            modifiedFiles.add(r.path);
-            continue;
-        }
-        await pollNow();
-        return;
-    }
+    const { checkSettings, modifiedFiles, dataPaths } = plan;
     const t0 = Date.now();
     try {
         let tSettings = 0;
@@ -2030,9 +1597,9 @@ async function processObserverBatch(): Promise<void> {
             if (await pollSettings()) anyExternal = true;
             tSettings = Date.now() - ts0;
         }
-        if (modifiedFiles.size) {
+        if (modifiedFiles.length) {
             const tf0 = Date.now();
-            const entries = await Promise.all([...modifiedFiles].map(async (path) => ({ path, sig: await statFile(path) })));
+            const entries = await Promise.all(modifiedFiles.map(async (path) => ({ path, sig: await statFile(path) })));
             if (entries.some((e) => !e.sig)) {
                 await pollNow();
                 return;
@@ -2051,10 +1618,10 @@ async function processObserverBatch(): Promise<void> {
             }
             tFiles = Date.now() - tf0;
         }
-        if (dataPaths.size) {
+        if (dataPaths.length) {
             const td0 = Date.now();
             const checks = await Promise.all(
-                [...dataPaths].map(async (path) => {
+                dataPaths.map(async (path) => {
                     const tracked = dataSigs.get(path);
                     if (!tracked) return false;
                     return sameSig(tracked, await statFile(path));
@@ -2066,7 +1633,7 @@ async function processObserverBatch(): Promise<void> {
             tData = Date.now() - td0;
         }
         lastPollError = "";
-        if (anyExternal) perf.poll(Date.now() - t0, { settings: tSettings, files: tFiles, tweakData: tData, fileCount: modifiedFiles.size || known.size });
+        if (anyExternal) perf.poll(Date.now() - t0, { settings: tSettings, files: tFiles, tweakData: tData, fileCount: modifiedFiles.length || known.size });
     } catch (e: any) {
         if (e?.name === "NotAllowedError" || e?.name === "SecurityError") {
             pause(`Folder sync paused: lost access to "${displayPath}" — open the Editor and click the folder button to re-grant`);
@@ -2435,7 +2002,7 @@ async function stopNow(): Promise<void> {
     ownedData = new Map();
     sdkHash = null;
     typingsHashes = null;
-    recentWrites.clear();
+    echoTracker.clear();
     rewrite.clear();
     await clearPersistedState();
     stopKeepAlive();
