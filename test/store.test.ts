@@ -628,3 +628,98 @@ describe("tweak.tabStore", () => {
         expect(compileScript(`import { tweak } from "tangitweak"; tweak.tabStore({ a: 1 }); tweak.pageStore({ a: 1 });`).error).toBeNull();
     });
 });
+
+describe("per-store session snapshots & fast-path size guard", () => {
+    it("writes only dirty per-store session keys, removes dropped keys, and hydrates both v2 and legacy v1 snapshots", async () => {
+        const session = new Map<string, any>();
+        const writes: Record<string, any>[] = [];
+        const removes: string[][] = [];
+        const alive = new Set(["1.1.a", "2.1.b"]);
+        const mkDeps = (): StoreOwnerDeps => ({
+            storageAll: async () => ({}),
+            storageSet: async () => {},
+            storageDelete: async () => {},
+            sessionGet: async (k) => structuredClone(session.get(k)),
+            sessionSet: async (k, v) => void session.set(k, structuredClone(v)),
+            sessionGetMany: async (keys) => {
+                const out: Record<string, any> = {};
+                for (const k of keys) if (session.has(k)) out[k] = structuredClone(session.get(k));
+                return out;
+            },
+            sessionSetMany: async (items) => {
+                writes.push(structuredClone(items));
+                for (const [k, v] of Object.entries(items)) session.set(k, structuredClone(v));
+            },
+            sessionRemove: async (keys) => {
+                removes.push([...keys]);
+                for (const k of keys) session.delete(k);
+            },
+            pageAlive: (k) => alive.has(k),
+            persistDelayMs: 1,
+            sessionDelayMs: 1,
+        });
+
+        const owner1 = new StoreOwner(mkDeps());
+        const [a1, b1] = endpointPair();
+        owner1.attach(a1, { all: true });
+        const h1 = new ReplicaHub({ ctx: "bg" });
+        h1.attach(b1);
+        const ps = h1.pageStore("s1", "net", { count: 0 });
+        withPage("1.1.a", () => (ps.count = 1));
+        withPage("2.1.b", () => (ps.count = 10));
+        await settle();
+        await new Promise((r) => setTimeout(r, 10));
+
+        const k1 = "net\x001.1.a";
+        const k2 = "net\x002.1.b";
+
+        // Initial flush writes manifest + both per-store keys
+        expect(session.get("ttStores.s1")).toEqual({ v: 2, keys: expect.arrayContaining([k1, k2]) });
+        expect(session.get(`ttStores.s1.${k1}`)?.data).toEqual({ count: 1 });
+        expect(session.get(`ttStores.s1.${k2}`)?.data).toEqual({ count: 10 });
+
+        // Mutating only 1.1.a writes ONLY ttStores.s1.<k1> (not k2, not the manifest)
+        writes.length = 0;
+        withPage("1.1.a", () => (ps.count = 2));
+        await settle();
+        await new Promise((r) => setTimeout(r, 10));
+        expect(writes).toHaveLength(1);
+        expect(Object.keys(writes[0])).toEqual([`ttStores.s1.${k1}`]);
+
+        // Dropping page 2.1.b removes its session key and updates the manifest
+        alive.delete("2.1.b");
+        owner1.dropPage("2.1.b");
+        await settle();
+        await new Promise((r) => setTimeout(r, 10));
+        expect(removes.flat()).toContain(`ttStores.s1.${k2}`);
+        expect(session.has(`ttStores.s1.${k2}`)).toBe(false);
+
+        // Fresh StoreOwner after worker restart rehydrates v2 state
+        const owner2 = new StoreOwner(mkDeps());
+        const init2 = await owner2.init(["s1"], { page: "1.1.a" });
+        expect(init2.s1[k1]?.data).toEqual({ count: 2 });
+
+        // Legacy v1 single-blob snapshot still hydrates cleanly
+        session.clear();
+        session.set("ttStores.legacy", { [k1]: { rev: 5, data: { count: 77 } } });
+        const owner3 = new StoreOwner(mkDeps());
+        const init3 = await owner3.init(["legacy"], { page: "1.1.a" });
+        expect(init3.legacy[k1]?.data).toEqual({ count: 77 });
+    });
+
+    it("enforces STORE_MAX_BYTES and rolls back on overflow while using the fast path under cap", async () => {
+        const t = setup();
+        const bg = t.hub("bg");
+        const s = bg.hub.store("s1", "big", { items: [] as string[] });
+        // Several small mutations under cap succeed
+        for (let i = 0; i < 5; i++) s.items.push(`row-${i}`);
+        await settle();
+        expect(s.items).toHaveLength(5);
+
+        // Pushing a >1 MiB payload is rejected and leaves existing data intact
+        s.items.push("x".repeat(1024 * 1024 + 128));
+        await settle();
+        expect(s.items).toHaveLength(5);
+        expect(t.logs.some((l) => /1 MB|limit/i.test(l))).toBe(true);
+    });
+});

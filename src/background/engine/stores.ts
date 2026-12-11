@@ -27,7 +27,10 @@ export const storeOwner = new StoreOwner({
     ...((globalThis as any).chrome?.storage?.session
         ? {
               sessionGet: async (k: string) => (await chrome.storage.session.get(k))?.[k],
+              sessionGetMany: (keys: string[]) => chrome.storage.session.get(keys),
               sessionSet: (k: string, v: unknown) => chrome.storage.session.set({ [k]: v }),
+              sessionSetMany: (items: Record<string, unknown>) => chrome.storage.session.set(items),
+              sessionRemove: (keys: string | string[]) => chrome.storage.session.remove(keys),
           }
         : {}),
     log: ownerLog,

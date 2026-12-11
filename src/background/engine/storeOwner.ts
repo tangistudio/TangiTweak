@@ -39,7 +39,10 @@ export interface StoreOwnerDeps {
     storageDelete?(scriptId: string, key: string): Promise<void>;
     /** chrome.storage.session (MV3); absent: state lives as long as this context */
     sessionGet?(key: string): Promise<any>;
+    sessionGetMany?(keys: string[]): Promise<Record<string, any>>;
     sessionSet?(key: string, value: unknown): Promise<void>;
+    sessionSetMany?(items: Record<string, unknown>): Promise<void>;
+    sessionRemove?(keys: string | string[]): Promise<void>;
     log?(scriptId: string, msg: string, level: "info" | "warn" | "error"): void;
     /** a page still shows (src/background/engine/pages.ts); absent: every page does */
     pageAlive?(page: string): boolean;
@@ -49,6 +52,31 @@ export interface StoreOwnerDeps {
     sessionDelayMs?: number;
 }
 
+/**
+ * Conservative upper bound on how many serialized JSON bytes `ops` can add to
+ * a store, inspecting only the incoming ops rather than cloning/stringifying
+ * the whole store. When `cachedBytes + opsMaxGrowth(ops) <= STORE_MAX_BYTES`,
+ * `set()` applies ops in place without deep-cloning the store.
+ */
+function opsMaxGrowth(ops: StoreOp[]): number {
+    let growth = 0;
+    for (const o of ops) {
+        if (o[0] !== "set") continue;
+        for (const seg of o[1]) {
+            if (typeof seg === "number") {
+                // sparse array write can pad `null,` (5 bytes) up to index
+                growth += Math.max(1, seg) * 5 + 4;
+            } else {
+                growth += seg.length + 6;
+            }
+        }
+        growth += jsonBytes(o[2]) + 2;
+    }
+    return growth;
+}
+
+const sessionEntryKey = (scriptId: string, key: string): string => `${SESSION_PREFIX}${scriptId}.${key}`;
+
 interface Entry {
     rev: number;
     data: Json;
@@ -56,6 +84,9 @@ interface Entry {
     ring: string[];
     /** endpoints subscribed to this store (others get only their own script's L1 broadcast) */
     subs: Set<Endpoint>;
+    /** cached serialized size (exact after measure, upper bound between recalibrations) */
+    bytes?: number;
+    opsSinceMeasure: number;
 }
 
 interface ScriptState {
@@ -65,6 +96,12 @@ interface ScriptState {
     globalTemplates: Map<string, Json>;
     /** `tweak.pageStore` names → the initial state of each page's copy */
     templates: Map<string, Json>;
+    /** store keys with dirty session snapshots waiting for the next flush */
+    dirtySession: Set<string>;
+    /** store keys removed since the last session flush */
+    removedSession: Set<string>;
+    /** true when the script's session key list changed (add/drop/delete) */
+    sessionManifestDirty: boolean;
     chain: Promise<unknown>;
     loaded: Promise<void> | null;
 }
@@ -73,7 +110,7 @@ export class StoreOwner {
     private readonly scripts = new Map<string, ScriptState>();
     /** endpoints that get every patch (the contexts running all scripts) */
     private readonly broadcast = new Set<Endpoint>();
-    private readonly changeFns: ((s: string, name: string, page?: string) => void)[] = [];
+    private readonly changeFns: ((s: string, name: string, page?: string, bytes?: number) => void)[] = [];
     private persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
     private sessionTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -100,7 +137,7 @@ export class StoreOwner {
     }
 
     /** a store changed (any context's write, or a declare's merge); `page`: a page's copy changed or was dropped */
-    onChange(fn: (scriptId: string, name: string, page?: string) => void): () => void {
+    onChange(fn: (scriptId: string, name: string, page?: string, bytes?: number) => void): () => void {
         this.changeFns.push(fn);
         return () => {
             const i = this.changeFns.indexOf(fn);
@@ -174,6 +211,9 @@ export class StoreOwner {
             for (const [k, e] of [...st.stores]) {
                 if (!k.endsWith(suffix)) continue;
                 st.stores.delete(k);
+                st.dirtySession.delete(k);
+                st.removedSession.add(k);
+                st.sessionManifestDirty = true;
                 names.push(splitStoreKey(k).name);
                 for (const ep of e.subs) told.add(ep);
             }
@@ -186,13 +226,23 @@ export class StoreOwner {
 
     /** the script was deleted: forget its stores */
     forget(scriptId: string): void {
+        const st = this.scripts.get(scriptId);
         this.scripts.delete(scriptId);
+        const t = this.sessionTimers.get(scriptId);
+        if (t) {
+            clearTimeout(t);
+            this.sessionTimers.delete(scriptId);
+        }
+        if (st && this.deps.sessionRemove) {
+            const keys = [SESSION_PREFIX + scriptId, ...[...st.stores.keys()].map((k) => sessionEntryKey(scriptId, k))];
+            void this.deps.sessionRemove(keys).catch(() => {});
+        }
     }
 
     /** forget every script not in `scriptIds` (the stored scripts) */
     retain(scriptIds: Iterable<string>): void {
         const keep = new Set(scriptIds);
-        for (const s of [...this.scripts.keys()]) if (!keep.has(s)) this.scripts.delete(s);
+        for (const s of [...this.scripts.keys()]) if (!keep.has(s)) this.forget(s);
     }
 
     /** write pending persistence now */
@@ -242,7 +292,8 @@ export class StoreOwner {
             if (!isPlainObject(nextData)) throw new Error("store value must be a JSON object ({ … })");
             const bad = badValue(nextData);
             if (bad) throw new Error(bad);
-            if (jsonBytes(nextData) > STORE_MAX_BYTES) throw new Error(`store exceeds ${STORE_MAX_BYTES / 1024 / 1024} MB`);
+            const bytes = jsonBytes(nextData);
+            if (bytes > STORE_MAX_BYTES) throw new Error(`store exceeds ${STORE_MAX_BYTES / 1024 / 1024} MB`);
             if (pg && !this.alive(pg)) throw new Error("that tab's page is no longer open");
             const e = this.entry(scriptId, name, pg);
             const cur: Record<string, any> = isPlainObject(e.data) ? e.data : {};
@@ -258,8 +309,10 @@ export class StoreOwner {
             }
             if (!isPlainObject(e.data)) e.data = {};
             const applied = applyOps(e.data, ops);
+            e.bytes = bytes;
+            e.opsSinceMeasure = 0;
             if (applied.length) {
-                this.commit(scriptId, name, e, applied, undefined, pg);
+                this.commit(scriptId, name, e, applied, undefined, pg, bytes);
             }
             if (!pg && e.persist !== false) {
                 const timerKey = `${scriptId}\u0000${name}`;
@@ -292,6 +345,9 @@ export class StoreOwner {
                 if (tpl && this.alive(pg)) {
                     await this.replace(scriptId, name, cloneJson(tpl), pg);
                 } else if (st.stores.delete(key)) {
+                    st.dirtySession.delete(key);
+                    st.removedSession.add(key);
+                    st.sessionManifestDirty = true;
                     this.scheduleSession(scriptId);
                     this.changed(scriptId, name, pg);
                 }
@@ -314,14 +370,20 @@ export class StoreOwner {
                 for (const [k, v] of Object.entries(tplRec)) if (!jsonEqual(cur[k], v)) ops.push(["set", [k], cloneJson(v)]);
                 if (ops.length) {
                     applyOps(e.data, ops);
+                    e.bytes = undefined;
+                    e.opsSinceMeasure = 0;
                     e.rev++;
                     const patch = { name, rev: e.rev, ops };
                     for (const ep of this.broadcast) ep.push("store.patch", patch, scriptId);
                     for (const ep of e.subs) if (!ep.closed) ep.push("store.patch", patch, scriptId);
                 }
+                st.dirtySession.add(name);
                 this.scheduleSession(scriptId);
                 this.changed(scriptId, name);
             } else if (st.stores.delete(name)) {
+                st.dirtySession.delete(name);
+                st.removedSession.add(name);
+                st.sessionManifestDirty = true;
                 this.scheduleSession(scriptId);
                 this.changed(scriptId, name);
             }
@@ -331,23 +393,28 @@ export class StoreOwner {
     /** persisted globalStore objects for `scripts`, keyed by script name → store name → JSON */
     async exportPersisted(scripts: readonly { id: string; name: string }[]): Promise<Record<string, Record<string, Json>>> {
         const out: Record<string, Record<string, Json>> = {};
-        for (const s of scripts) {
-            const perScript = await this.run(s.id, async () => {
-                const st = this.state(s.id);
-                const saved = (await this.deps.storageAll(s.id)) ?? {};
-                const stores: Record<string, Json> = {};
-                for (const [key, e] of st.stores) {
-                    const { name, page: pg } = splitStoreKey(key);
-                    if (pg || e.persist === false) continue;
-                    const part = persistedPart(e.data, e.persist ?? true);
-                    const inStorage = Object.prototype.hasOwnProperty.call(saved, STORE_KEY_PREFIX + name);
-                    if (isPlainObject(part) && (Object.keys(part).length > 0 || inStorage)) {
-                        stores[name] = cloneJson(part);
+        const results = await Promise.all(
+            scripts.map(async (s) => {
+                const perScript = await this.run(s.id, async () => {
+                    const st = this.state(s.id);
+                    const saved = (await this.deps.storageAll(s.id)) ?? {};
+                    const stores: Record<string, Json> = {};
+                    for (const [key, e] of st.stores) {
+                        const { name, page: pg } = splitStoreKey(key);
+                        if (pg || e.persist === false) continue;
+                        const part = persistedPart(e.data, e.persist ?? true);
+                        const inStorage = Object.prototype.hasOwnProperty.call(saved, STORE_KEY_PREFIX + name);
+                        if (isPlainObject(part) && (Object.keys(part).length > 0 || inStorage)) {
+                            stores[name] = cloneJson(part);
+                        }
                     }
-                }
-                return stores;
-            });
-            if (Object.keys(perScript).length > 0) out[s.name] = perScript;
+                    return stores;
+                });
+                return [s.name, perScript] as const;
+            })
+        );
+        for (const [name, perScript] of results) {
+            if (Object.keys(perScript).length > 0) out[name] = perScript;
         }
         return out;
     }
@@ -357,7 +424,16 @@ export class StoreOwner {
     private state(s: string): ScriptState {
         let st = this.scripts.get(s);
         if (!st) {
-            st = { stores: new Map(), globalTemplates: new Map(), templates: new Map(), chain: Promise.resolve(), loaded: null };
+            st = {
+                stores: new Map(),
+                globalTemplates: new Map(),
+                templates: new Map(),
+                dirtySession: new Set(),
+                removedSession: new Set(),
+                sessionManifestDirty: false,
+                chain: Promise.resolve(),
+                loaded: null,
+            };
             this.scripts.set(s, st);
         }
         return st;
@@ -377,17 +453,56 @@ export class StoreOwner {
             await this.deps.ready?.();
             const sess = await this.deps.sessionGet?.(SESSION_PREFIX + s);
             if (sess && typeof sess === "object") {
+                if (sess.v === 2 && Array.isArray(sess.keys)) {
+                    const aliveKeys: string[] = [];
+                    const deadKeys: string[] = [];
+                    for (const key of sess.keys) {
+                        if (typeof key !== "string") continue;
+                        const pg = splitStoreKey(key).page;
+                        if (pg && !this.alive(pg)) deadKeys.push(key);
+                        else aliveKeys.push(key);
+                    }
+                    if (aliveKeys.length) {
+                        const storageKeys = aliveKeys.map((k) => sessionEntryKey(s, k));
+                        let fetched: Record<string, any> = {};
+                        if (this.deps.sessionGetMany) {
+                            fetched = (await this.deps.sessionGetMany(storageKeys)) ?? {};
+                        } else if (this.deps.sessionGet) {
+                            const entries = await Promise.all(storageKeys.map(async (k) => [k, await this.deps.sessionGet!(k)] as const));
+                            for (const [k, v] of entries) fetched[k] = v;
+                        }
+                        for (let i = 0; i < aliveKeys.length; i++) {
+                            const key = aliveKeys[i];
+                            const v = fetched[storageKeys[i]];
+                            const pg = splitStoreKey(key).page;
+                            if (v && typeof v.rev === "number" && !st.stores.has(key)) {
+                                st.stores.set(key, { rev: v.rev, data: v.data ?? {}, persist: pg ? undefined : v.persist, ring: [], subs: new Set(), opsSinceMeasure: 0 });
+                            }
+                        }
+                    }
+                    if (deadKeys.length) {
+                        for (const k of deadKeys) st.removedSession.add(k);
+                        st.sessionManifestDirty = true;
+                        this.scheduleSession(s);
+                    }
+                    return;
+                }
+                // Legacy v1 single-blob snapshot — migrate to v2 on next write
                 for (const [key, v] of Object.entries<any>(sess)) {
                     const pg = splitStoreKey(key).page;
                     if (pg && !this.alive(pg)) continue;
-                    if (v && typeof v.rev === "number" && !st.stores.has(key)) st.stores.set(key, { rev: v.rev, data: v.data ?? {}, persist: pg ? undefined : v.persist, ring: [], subs: new Set() });
+                    if (v && typeof v.rev === "number" && !st.stores.has(key)) {
+                        st.stores.set(key, { rev: v.rev, data: v.data ?? {}, persist: pg ? undefined : v.persist, ring: [], subs: new Set(), opsSinceMeasure: 0 });
+                        st.dirtySession.add(key);
+                    }
                 }
+                st.sessionManifestDirty = true;
                 return;
             }
             const all = (await this.deps.storageAll(s)) ?? {};
             for (const [k, v] of Object.entries(all))
                 if (k.startsWith(STORE_KEY_PREFIX) && isPlainObject(v) && !st.stores.has(k.slice(STORE_KEY_PREFIX.length)))
-                    st.stores.set(k.slice(STORE_KEY_PREFIX.length), { rev: 0, data: v, persist: undefined, ring: [], subs: new Set() });
+                    st.stores.set(k.slice(STORE_KEY_PREFIX.length), { rev: 0, data: v, persist: undefined, ring: [], subs: new Set(), opsSinceMeasure: 0 });
         } catch (e: any) {
             this.deps.log?.(s, `stores: couldn't load the saved state: ${e?.message || e}`, "warn");
         }
@@ -403,8 +518,10 @@ export class StoreOwner {
         const key = storeKey(name, page);
         let e = st.stores.get(key);
         if (!e) {
-            e = { rev: 0, data: page ? cloneJson(st.templates.get(name) ?? {}) : {}, persist: undefined, ring: [], subs: new Set() };
+            e = { rev: 0, data: page ? cloneJson(st.templates.get(name) ?? {}) : {}, persist: undefined, ring: [], subs: new Set(), opsSinceMeasure: 0 };
             st.stores.set(key, e);
+            st.removedSession.delete(key);
+            st.sessionManifestDirty = true;
         }
         return e;
     }
@@ -421,6 +538,8 @@ export class StoreOwner {
             const ops = missingOps(e.data, initial);
             if (!ops.length) continue;
             applyOps(e.data, ops);
+            e.bytes = undefined;
+            e.opsSinceMeasure = 0;
             this.commit(s, name, e, ops, undefined, k.slice(prefix.length));
         }
     }
@@ -439,6 +558,8 @@ export class StoreOwner {
         const ops = missingOps(e.data, initial);
         if (ops.length) {
             applyOps(e.data, ops);
+            e.bytes = undefined;
+            e.opsSinceMeasure = 0;
             this.commit(s, name, e, ops);
         } else if (persistChanged) this.schedulePersist(s, name);
     }
@@ -455,13 +576,30 @@ export class StoreOwner {
             const bad = badPath(o[1]) || (o[0] === "set" ? badValue(o[2]) : null);
             if (bad) return reject(bad);
         }
-        const next = cloneJson(e.data);
-        const applied = applyOps(next, ops);
-        if (jsonBytes(next) > STORE_MAX_BYTES) return reject(`over ${STORE_MAX_BYTES / 1024 / 1024} MB`);
-        e.data = next;
+        const growth = opsMaxGrowth(ops);
+        if (e.bytes === undefined || e.opsSinceMeasure >= 64 || e.bytes + growth > STORE_MAX_BYTES) {
+            e.bytes = jsonBytes(e.data);
+            e.opsSinceMeasure = 0;
+        }
+        let applied: StoreOp[];
+        let bytes: number;
+        if (e.bytes + growth <= STORE_MAX_BYTES) {
+            applied = applyOps(e.data, ops);
+            bytes = e.bytes + growth;
+            e.bytes = bytes;
+            e.opsSinceMeasure++;
+        } else {
+            const next = cloneJson(e.data);
+            applied = applyOps(next, ops);
+            bytes = jsonBytes(next);
+            if (bytes > STORE_MAX_BYTES) return reject(`over ${STORE_MAX_BYTES / 1024 / 1024} MB`);
+            e.data = next;
+            e.bytes = bytes;
+            e.opsSinceMeasure = 0;
+        }
         e.ring.push(op);
         if (e.ring.length > RING) e.ring.splice(0, e.ring.length - RING);
-        this.commit(s, name, e, applied, op, page);
+        this.commit(s, name, e, applied, op, page, bytes);
     }
 
     private sub(ep: Endpoint, s: string, name: string, rev: number | undefined, page?: string): { rev: number; data?: Json; ops: string[] } {
@@ -471,20 +609,23 @@ export class StoreOwner {
         return rev === e.rev ? { rev: e.rev, ops: [...e.ring] } : { rev: e.rev, data: cloneJson(e.data), ops: [...e.ring] };
     }
 
-    private commit(s: string, name: string, e: Entry, ops: StoreOp[], op?: string, page?: string): void {
+    private commit(s: string, name: string, e: Entry, ops: StoreOp[], op?: string, page?: string, bytes?: number): void {
         e.rev++;
         const patch = { name, rev: e.rev, ops, ...(op ? { op } : {}), ...(page ? { page } : {}) };
         for (const ep of this.broadcast) ep.push("store.patch", patch, s);
         for (const ep of e.subs) if (!ep.closed) ep.push("store.patch", patch, s);
         if (!page) this.schedulePersist(s, name);
+        const st = this.state(s);
+        st.dirtySession.add(storeKey(name, page));
         this.scheduleSession(s);
-        this.changed(s, name, page);
+        this.changed(s, name, page, bytes);
     }
 
-    private changed(s: string, name: string, page?: string): void {
+    private changed(s: string, name: string, page?: string, bytes?: number): void {
         for (const fn of this.changeFns) {
             try {
-                fn(s, name, page);
+                if (bytes === undefined) fn(s, name, page);
+                else fn(s, name, page, bytes);
             } catch {}
         }
     }
@@ -517,23 +658,42 @@ export class StoreOwner {
     }
 
     private scheduleSession(s: string): void {
-        if (!this.deps.sessionSet || this.sessionTimers.has(s)) return;
+        if ((!this.deps.sessionSet && !this.deps.sessionSetMany) || this.sessionTimers.has(s)) return;
         this.sessionTimers.set(
             s,
             setTimeout(() => {
                 this.sessionTimers.delete(s);
                 void this.writeSession(s);
-            }, this.deps.sessionDelayMs ?? 50)
+            }, this.deps.sessionDelayMs ?? 1500)
         );
     }
 
     private async writeSession(s: string): Promise<void> {
         const st = this.scripts.get(s);
-        if (!st || !this.deps.sessionSet) return;
-        const out: Record<string, { rev: number; persist: StorePersist | undefined; data: Json }> = {};
-        for (const [key, e] of st.stores) out[key] = { rev: e.rev, persist: e.persist, data: e.data };
+        if (!st || (!this.deps.sessionSet && !this.deps.sessionSetMany)) return;
+        const dirty = [...st.dirtySession];
+        const removed = [...st.removedSession];
+        const manifestDirty = st.sessionManifestDirty;
+        st.dirtySession.clear();
+        st.removedSession.clear();
+        st.sessionManifestDirty = false;
+        const items: Record<string, unknown> = {};
+        for (const key of dirty) {
+            const e = st.stores.get(key);
+            if (e) items[sessionEntryKey(s, key)] = { rev: e.rev, persist: e.persist, data: e.data };
+        }
+        if (manifestDirty) {
+            items[SESSION_PREFIX + s] = { v: 2, keys: [...st.stores.keys()] };
+        }
         try {
-            await this.deps.sessionSet(SESSION_PREFIX + s, out);
+            const writeKeys = Object.keys(items);
+            if (writeKeys.length) {
+                if (this.deps.sessionSetMany) await this.deps.sessionSetMany(items);
+                else if (this.deps.sessionSet) await Promise.all(writeKeys.map((k) => this.deps.sessionSet!(k, items[k])));
+            }
+            if (removed.length && this.deps.sessionRemove) {
+                await this.deps.sessionRemove(removed.map((k) => sessionEntryKey(s, k)));
+            }
         } catch {}
     }
 }
