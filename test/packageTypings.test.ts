@@ -15,13 +15,13 @@ const store: Record<string, any> = {};
 (globalThis as any).chrome = {
     storage: {
         local: {
+            onChanged: { addListener: () => {} },
             get: (k: any, cb: any) => {
                 const keys = Array.isArray(k) ? k : [k];
                 cb(Object.fromEntries(keys.filter((x: string) => x in store).map((x: string) => [x, structuredClone(store[x])])));
             },
             set: (o: any, cb?: any) => (Object.assign(store, structuredClone(o)), cb?.()),
         },
-        onChanged: { addListener: () => {} },
     },
     runtime: { lastError: undefined, sendMessage: () => {} },
 };

@@ -1961,7 +1961,7 @@ async function startWork(handle: FileSystemDirectoryHandle, opts: { fresh?: bool
         storeOwner.onChange((scriptId, _name, page) => {
             if (!page) scheduleDataExport(scriptId);
         });
-        chrome.storage.onChanged.addListener((c) => {
+        chrome.storage.local.onChanged.addListener((c) => {
             if (c.resLogLevel || c.resLogCap || c.resTextTypes || c.resBodyCap || c.resDebuggerOverlays || c[DATA_FOLDER_KEY]) scheduleReconcile();
             if (c[DATA_FOLDER_KEY] && dirHandle) void serial(() => whileBusy(async () => renameDataFolders(await getDataFolder()), "folderSync:renameDataFolders"));
             if (c[PACKAGE_TYPINGS_KEY] && dirHandle) void serial(() => whileBusy(async () => {

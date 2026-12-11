@@ -186,10 +186,10 @@ export const chromePopupApi: PopupApi = {
         return out;
     },
     onChange(fn) {
-        const l = (c: Record<string, chrome.storage.StorageChange>, area: string) => {
-            if (area === "local" && (c.resScripts || c.resScriptOrder || c.resParams || c.resScriptLayers || c.resDataFiles || c[PACKAGES_KEY])) fn();
+        const l = (c: Record<string, chrome.storage.StorageChange>) => {
+            if (c.resScripts || c.resScriptOrder || c.resParams || c.resScriptLayers || c.resDataFiles || c[PACKAGES_KEY]) fn();
         };
-        chrome.storage.onChanged.addListener(l);
-        return () => chrome.storage.onChanged.removeListener(l);
+        chrome.storage.local.onChanged.addListener(l);
+        return () => chrome.storage.local.onChanged.removeListener(l);
     },
 };

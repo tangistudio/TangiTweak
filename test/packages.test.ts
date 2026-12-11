@@ -5,6 +5,7 @@ const changed = new Set<(c: Record<string, unknown>, area: string) => void>();
 (globalThis as any).chrome = {
     storage: {
         local: {
+            onChanged: { addListener: (fn: any) => changed.add(fn) },
             get: (k: any, cb: any) => {
                 const keys = k === null ? Object.keys(store) : Array.isArray(k) ? k : typeof k === "string" ? [k] : Object.keys(k);
                 const out = Object.fromEntries(keys.filter((x: string) => x in store).map((x: string) => [x, structuredClone(store[x])]));
@@ -16,7 +17,6 @@ const changed = new Set<(c: Record<string, unknown>, area: string) => void>();
                 return cb ? cb() : Promise.resolve();
             },
         },
-        onChanged: { addListener: (fn: any) => changed.add(fn) },
     },
     runtime: { lastError: undefined, sendMessage: () => {} },
 };

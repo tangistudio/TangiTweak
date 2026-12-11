@@ -30,8 +30,8 @@ export function watchTheme(onChange?: (t: Theme, pref: ThemePref) => void): void
     };
     apply();
     chrome.storage.local.get(THEME_KEY, (d) => set(d?.[THEME_KEY]));
-    chrome.storage.onChanged.addListener((c, area) => {
-        if (area === "local" && THEME_KEY in c) set(c[THEME_KEY].newValue);
+    chrome.storage.local.onChanged.addListener((c) => {
+        if (THEME_KEY in c) set(c[THEME_KEY].newValue);
     });
     mq.addEventListener("change", apply);
 }

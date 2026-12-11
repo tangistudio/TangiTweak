@@ -6,6 +6,7 @@ let hold: (() => void)[] | null = null;
 (globalThis as any).chrome = {
     storage: {
         local: {
+            onChanged: { addListener: () => {} },
             get: (k: any, cb: any) => {
                 reads++;
                 const keys = Array.isArray(k) ? k : [k];
@@ -15,7 +16,6 @@ let hold: (() => void)[] | null = null;
             },
             set: (o: any, cb?: any) => (Object.assign(store, structuredClone(o)), cb?.()),
         },
-        onChanged: { addListener: () => {} },
     },
     runtime: { lastError: undefined, sendMessage: () => {} },
 };

@@ -1438,8 +1438,7 @@ export function createPipeline(
         invalidateSnapshot();
         void reload();
     });
-    const onStorage = (changes: Record<string, any>, area: string) => {
-        if (area !== "local") return;
+    const onStorage = (changes: Record<string, any>) => {
         if (changes[DEBUGGER_OVERLAYS_KEY]) {
             const on = changes[DEBUGGER_OVERLAYS_KEY].newValue === true;
             invalidateSnapshot();
@@ -1469,7 +1468,7 @@ export function createPipeline(
             if (moved.some((x) => (x.meta.routes || []).some((r) => isShadowOverlay(r, true) && routeMayMatch(r, t.url!)))) chrome.tabs.reload(t.id, {}, () => void (chrome.runtime as any).lastError);
         }
     }
-    chrome.storage.onChanged.addListener(onStorage);
+    chrome.storage.local.onChanged.addListener(onStorage);
     const ready = reload();
 
     return {
@@ -1481,7 +1480,7 @@ export function createPipeline(
             off();
             offStores();
             offProcess();
-            chrome.storage.onChanged.removeListener(onStorage);
+            chrome.storage.local.onChanged.removeListener(onStorage);
             chrome.tabs?.onRemoved?.removeListener(onSiteTabRemoved);
             chrome.tabs?.onActivated?.removeListener(onTabActivated);
             chrome.tabs?.onRemoved?.removeListener(onTabGone);

@@ -33,8 +33,8 @@ export function setBodyCap(kb: unknown): void {
     maxBody = (isBodyCap(kb) ? kb : DEFAULT_BODY_CAP) * 1024;
 }
 globalThis.chrome?.storage?.local?.get(BODY_CAP_KEY, (d) => setBodyCap(d?.[BODY_CAP_KEY]));
-globalThis.chrome?.storage?.onChanged?.addListener((c, area) => {
-    if (area === "local" && c[BODY_CAP_KEY]) setBodyCap(c[BODY_CAP_KEY].newValue);
+globalThis.chrome?.storage?.local?.onChanged?.addListener((c) => {
+    if (c[BODY_CAP_KEY]) setBodyCap(c[BODY_CAP_KEY].newValue);
 });
 const FLUSH_MS = 120;
 const MATCH_WINDOW_MS = 120_000;

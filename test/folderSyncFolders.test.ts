@@ -9,6 +9,7 @@ const storageListeners: ((c: Record<string, any>) => void)[] = [];
 (globalThis as any).chrome = {
     storage: {
         local: {
+            onChanged: { addListener: (fn: any) => storageListeners.push(fn) },
             get: (k: any, cb: any) => {
                 const keys = k === null ? Object.keys(store) : Array.isArray(k) ? k : [k];
                 cb(Object.fromEntries(keys.filter((x: string) => x in store).map((x: string) => [x, structuredClone(store[x])])));
@@ -22,7 +23,6 @@ const storageListeners: ((c: Record<string, any>) => void)[] = [];
             },
             remove: (k: any, cb?: any) => ((Array.isArray(k) ? k : [k]).forEach((x: string) => delete store[x]), cb?.()),
         },
-        onChanged: { addListener: (fn: any) => storageListeners.push(fn) },
     },
     runtime: { lastError: undefined, sendMessage: () => {} },
 };

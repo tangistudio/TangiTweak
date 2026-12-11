@@ -64,6 +64,7 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
             },
             storage: {
                 local: {
+                    onChanged: { addListener: () => {}, removeListener: () => {} },
                     get: (k: any, cb?: any) => {
                         const res = typeof k === "string" ? { [k]: storageLocal[k] } : { ...storageLocal };
                         cb?.(res);
@@ -75,7 +76,6 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
                         return Promise.resolve();
                     },
                 },
-                onChanged: { addListener: () => {}, removeListener: () => {} },
             },
             tabs: {
                 onRemoved: { addListener: () => {}, removeListener: () => {} },

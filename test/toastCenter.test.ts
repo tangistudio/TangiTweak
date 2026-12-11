@@ -54,7 +54,7 @@ beforeEach(() => {
             onRemoved: ev(),
         },
         windows: { get: async () => ({ focused: true }), update: async () => {} },
-        storage: { local: { get: (_k: any, cb: any) => cb({ ...local }), set: (o: any, cb: any) => (Object.assign(local, o), cb?.()) }, onChanged: ev() },
+        storage: { local: { get: (_k: any, cb: any) => cb({ ...local }), set: (o: any, cb: any) => (Object.assign(local, o), cb?.()), onChanged: ev() } },
     });
     startToastCenter({ script: async (s) => scripts[s], runAction: async (s, e) => void actions.push([s, e]) });
 });

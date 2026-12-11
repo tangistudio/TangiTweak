@@ -193,8 +193,8 @@ export function startToastCenter(h: ToastCenterHost): void {
         if (unread.delete(tabId)) notifyUnread();
         queue = queue.filter((w) => w.tabId !== tabId);
     });
-    chrome.storage?.onChanged?.addListener((changes, area) => {
-        if (area === "local" && changes[TOAST_PREFS_KEY]) prefs = cleanPrefs(changes[TOAST_PREFS_KEY].newValue);
+    chrome.storage?.local?.onChanged?.addListener((changes) => {
+        if (changes[TOAST_PREFS_KEY]) prefs = cleanPrefs(changes[TOAST_PREFS_KEY].newValue);
     });
 }
 

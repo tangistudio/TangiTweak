@@ -58,8 +58,8 @@ function dropListCache(): void {
     listCache = null;
 }
 try {
-    chrome.storage.onChanged.addListener((changes, area) => {
-        if (area === "local" && LIST_KEYS.some((k) => k in changes)) dropListCache();
+    chrome.storage.local.onChanged.addListener((changes) => {
+        if (LIST_KEYS.some((k) => k in changes)) dropListCache();
     });
 } catch {}
 

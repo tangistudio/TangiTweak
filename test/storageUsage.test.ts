@@ -93,9 +93,8 @@ describe("storageUsage", () => {
         (globalThis as any).chrome = {
             runtime: { lastError: undefined, getURL: (p: string) => `chrome-extension://test/${p}` },
             storage: {
-                local: local.area,
+                local: { ...local.area, onChanged: { addListener: () => {} } },
                 session: session.area,
-                onChanged: { addListener: () => {} },
             },
             tabs: { query: (_q: any, cb: any) => cb([]) },
         };

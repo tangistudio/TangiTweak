@@ -1,3 +1,4 @@
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
     STORAGE_KEYS,
@@ -63,5 +64,15 @@ describe("storageRegistry", () => {
             new Set(["live"])
         );
         expect(orphans.sort()).toEqual(["resStore.deleted1", "resStore.deleted2"]);
+    });
+
+    // Chrome serializes every storage change (old and new value) to every
+    // context only while someone listens on `storage.onChanged`; a single
+    // any-area listener makes each session write pay for it too.
+    it("listens on storage.local.onChanged, never the any-area storage.onChanged", () => {
+        const offenders = (readdirSync("src", { recursive: true }) as string[])
+            .filter((f) => /\.tsx?$/.test(f))
+            .filter((f) => /storage\??\.onChanged/.test(readFileSync(`src/${f}`, "utf8").replace(/\/\/.*$/gm, "")));
+        expect(offenders).toEqual([]);
     });
 });

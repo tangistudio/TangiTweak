@@ -10,6 +10,7 @@ const later = (f: () => void) => setTimeout(f, Math.random() * 5);
 (globalThis as any).chrome = {
     storage: {
         local: {
+            onChanged: { addListener: () => {} },
             get: (k: any, cb: any) => {
                 const keys = k === null ? Object.keys(store) : Array.isArray(k) ? k : [k];
                 const out = Object.fromEntries(keys.filter((x: string) => x in store).map((x: string) => [x, structuredClone(store[x])]));
@@ -17,7 +18,6 @@ const later = (f: () => void) => setTimeout(f, Math.random() * 5);
             },
             set: (o: any, cb?: any) => later(() => (Object.assign(store, structuredClone(o)), cb?.())),
         },
-        onChanged: { addListener: () => {} },
     },
     runtime: { lastError: undefined, sendMessage: () => {} },
 };

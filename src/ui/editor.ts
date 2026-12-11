@@ -1523,7 +1523,7 @@ function setupSettings(): void {
         settings.editorUrl = d?.resEditorUrl || "";
         updateOpenVscode();
     });
-    chrome.storage.onChanged.addListener((c) => {
+    chrome.storage.local.onChanged.addListener((c) => {
         if (c[BODY_CAP_KEY]) settings.bodyCap = bodyCap(c[BODY_CAP_KEY].newValue);
         if (c[DEBUGGER_OVERLAYS_KEY]) settings.debuggerOverlays = c[DEBUGGER_OVERLAYS_KEY].newValue === true;
         if (c[DATA_FOLDER_KEY]) settings.dataFolder = dataFolderName(c[DATA_FOLDER_KEY].newValue);
@@ -1993,7 +1993,7 @@ async function importZip(file: File): Promise<void> {
     const failed: string[] = r?.error ? [r.error] : r?.failed ?? [];
     await refresh();
     const parts = [plural(pickedScripts.length, "script"), ...(pickedData.length ? [plural(pickedData.length, "data file")] : []), ...(pickedFolders.length ? [plural(pickedFolders.length, "folder")] : []), ...(pickedGone.length ? [`${plural(pickedGone.length, "file")} deleted`] : [])];
-    // settings apply through the real path; storage.onChanged refreshes the settings UI
+    // settings apply through the real path; storage.local.onChanged refreshes the settings UI
     if (withSettings) {
         let res: any;
         try {

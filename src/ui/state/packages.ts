@@ -56,8 +56,8 @@ export function watchPackages(): void {
         apply(d?.[PACKAGES_KEY]);
         void recheckLocal();
     });
-    chrome.storage.onChanged.addListener((c, area) => {
-        if (area === "local" && c[PACKAGES_KEY]) apply(c[PACKAGES_KEY].newValue);
+    chrome.storage.local.onChanged.addListener((c) => {
+        if (c[PACKAGES_KEY]) apply(c[PACKAGES_KEY].newValue);
     });
     window.addEventListener("focus", () => void recheckLocal());
 }

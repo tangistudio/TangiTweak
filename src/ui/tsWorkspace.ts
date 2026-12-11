@@ -779,13 +779,13 @@ export function createMonacoTsWorkspace(opts: {
                 })
             ),
         subscribePackageStore: (onChange) => {
-            const listener = (c: Record<string, chrome.storage.StorageChange>, area: string) => {
-                if (area !== "local" || !(c[PACKAGE_MODULES_KEY] || c[PACKAGE_TYPINGS_KEY])) return;
+            const listener = (c: Record<string, chrome.storage.StorageChange>) => {
+                if (!(c[PACKAGE_MODULES_KEY] || c[PACKAGE_TYPINGS_KEY])) return;
                 const typings = c[PACKAGE_TYPINGS_KEY] ? ((c[PACKAGE_TYPINGS_KEY].newValue as StoredTypings | undefined)?.files ?? {}) : undefined;
                 onChange(typings);
             };
-            chrome.storage.onChanged.addListener(listener);
-            return { dispose: () => chrome.storage.onChanged.removeListener(listener) };
+            chrome.storage.local.onChanged.addListener(listener);
+            return { dispose: () => chrome.storage.local.onChanged.removeListener(listener) };
         },
         onChecked,
         ignoredCodes: () => tsDefaults.getDiagnosticsOptions()?.diagnosticCodesToIgnore ?? [],
