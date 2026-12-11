@@ -268,4 +268,23 @@ describe("a tweak's data folder in the synced folder", () => {
         spy.mockRestore();
         await sync.stop();
     }, 20000);
+    it("turning a tweak back on after the folder turned it off writes it, so the folder doesn't keep it off", async () => {
+        const sync = await import("../src/background/folderSync");
+        const ss = await import("../src/background/engine/scriptStore");
+        await seedBundle("a");
+        const a = ss.newId();
+        await ss.saveScript({ id: a, name: "a/index", code: CODE });
+        await sync.startFromStoredHandle({ fresh: true });
+        await sleep(600);
+
+        // another browser syncing the folder (or an editor) turns it off
+        files.set("a/.tweak/settings.json", { text: JSON.stringify({ enabled: false }), t: clock++ });
+        await sync.flush();
+        expect((await ss.getScript(a))!.enabled).toBe(false);
+
+        await ss.setEnabled(a, true);
+        await sleep(600);
+        expect(json("a/.tweak/settings.json").enabled).toBe(true);
+        await sync.stop();
+    }, 20000);
 });

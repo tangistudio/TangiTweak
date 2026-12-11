@@ -1183,6 +1183,8 @@ async function pollTweakData(): Promise<boolean> {
         if (applied) {
             // re-read targets after applyDiskData so settings.json renders the newly applied state, not the pre-apply snapshot
             const fresh = appliedRoots.size ? (await tweakTargets()).filter((t) => appliedRoots.has(t.root)) : undefined;
+            // the disk holds what was applied (its reconcile was skipped): turning it back must still write
+            if (exportedSettings) for (const [r, t] of await tweakSettingsTexts()) if (appliedRoots.has(r)) exportedSettings.set(r, t);
             await writingAs("receiving", () => exportTweakDataNow(false, fresh?.length ? fresh : undefined));
         }
         if (sigsChanged || applied) await persistState();
