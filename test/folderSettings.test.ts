@@ -211,4 +211,41 @@ describe("a tweak's data folder in the synced folder", () => {
         expect((await ss.getParamValues(a)).n).toBe(5);
         await sync.stop();
     }, 20000);
+
+    it("resuming or re-calling startFromStoredHandle skips unchanged settings and .tweak files, while applying edits made while stopped", async () => {
+        const sync = await import("../src/background/folderSync");
+        const ss = await import("../src/background/engine/scriptStore");
+        const { clearDebugBuffer, getDebugBuffer } = await import("../src/shared/debugLog");
+        await seedBundle("s");
+        const id = ss.newId();
+        await ss.saveScript({ id, name: "s/index", code: CODE });
+        await ss.setParamValue(id, "n", 3);
+        await sync.startFromStoredHandle({ fresh: true });
+        await sleep(200);
+
+        // redundant startFromStoredHandle while already watching (resumingSame) is a no-op
+        clearDebugBuffer();
+        await sync.startFromStoredHandle();
+        expect(getDebugBuffer().filter((e) => e.src === "sync" && /changed on disk/.test(e.msg))).toEqual([]);
+
+        // clean resume after worker halt: unchanged settings.json and .tweak/settings.json are not re-applied
+        sync.halt();
+        clearDebugBuffer();
+        const { onBusyChange } = await import("../src/background/engine/busy");
+        const busyTransitions: boolean[] = [];
+        const offBusy = onBusyChange((b) => busyTransitions.push(b));
+        await sync.startFromStoredHandle();
+        offBusy();
+        expect(busyTransitions).toEqual([true, false]);
+        expect(getDebugBuffer().filter((e) => e.src === "sync" && /changed on disk/.test(e.msg))).toEqual([]);
+
+        // edit made on disk while worker was stopped IS applied once on resume
+        sync.halt();
+        files.set("s/.tweak/settings.json", { text: JSON.stringify({ enabled: true, params: { n: 8 } }), t: clock++ });
+        clearDebugBuffer();
+        await sync.startFromStoredHandle();
+        expect((await ss.getParamValues(id)).n).toBe(8);
+        expect(getDebugBuffer().filter((e) => e.src === "sync" && /s\/\.tweak\/settings\.json changed on disk/.test(e.msg))).toHaveLength(1);
+        await sync.stop();
+    }, 20000);
 });

@@ -11,6 +11,42 @@
  */
 import { packBytes, unpackBytes } from "../shared/bytesPack";
 import { watchCall, type CallWatch } from "../shared/callWatch";
+import { loadSavedHandle } from "../shared/folderSync";
+
+// ---- FileSystemObserver bridge (Chrome MV3: Window context has FileSystemObserver) ----
+let fsObserver: any = null;
+
+function stopFsWatch(): void {
+    try {
+        fsObserver?.disconnect();
+    } catch {}
+    fsObserver = null;
+}
+
+async function startFsWatch(handleKey: string): Promise<{ ok: boolean; reason?: string }> {
+    const Observer = (globalThis as any).FileSystemObserver;
+    if (typeof Observer !== "function") return { ok: false, reason: "unsupported" };
+    stopFsWatch();
+    const handle = await loadSavedHandle(handleKey);
+    if (!handle) return { ok: false, reason: "no handle" };
+    try {
+        const perm = await handle.queryPermission?.({ mode: "readwrite" });
+        if (perm && perm !== "granted") return { ok: false, reason: `permission ${perm}` };
+        const obs = new Observer((records: any[]) => {
+            const slim = records.map((r) => ({
+                type: String(r?.type || "unknown"),
+                path: Array.isArray(r?.relativePathComponents) ? r.relativePathComponents.join("/") : "",
+            }));
+            chrome.runtime.sendMessage({ type: "__resFsChange", records: slim }, () => void chrome.runtime.lastError);
+        });
+        await obs.observe(handle, { recursive: true });
+        fsObserver = obs;
+        return { ok: true };
+    } catch (e: any) {
+        stopFsWatch();
+        return { ok: false, reason: String(e?.message || e) };
+    }
+}
 
 const pending = new Map<string, Pending>();
 let seq = 0;
@@ -75,6 +111,19 @@ function reqIdOf(msg: any): string {
 }
 
 chrome.runtime.onMessage.addListener((msg: any, _sender, sendResponse) => {
+    if (msg?.type === "__resFsWatchStart") {
+        void startFsWatch(msg.handleKey || "scriptFolder").then(sendResponse);
+        return true;
+    }
+    if (msg?.type === "__resFsWatchStop") {
+        stopFsWatch();
+        sendResponse({ ok: true });
+        return false;
+    }
+    if (msg?.type === "__resFsWatchAlive?") {
+        sendResponse({ alive: !!fsObserver });
+        return false;
+    }
     if (msg?.type === "__resSandboxWire") {
         // the SW's side of the L1 wire link (store patches, call results)
         document.querySelector<HTMLIFrameElement>("#sb")?.contentWindow?.postMessage({ kind: "wire", msg: unpackBytes(msg.msg) }, "*");

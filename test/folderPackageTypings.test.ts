@@ -131,4 +131,64 @@ describe("folder sync package typings", () => {
         expect(root.entries.has("tsconfig.json")).toBe(true);
         sync.halt();
     });
+
+    it("skips reading unchanged typings on resume, writes only deltas, and rebuilds if the folder was deleted", async () => {
+        store[PACKAGE_TYPINGS_KEY] = {
+            files: {
+                "unpkg.com/a@1.0.0/index.d.ts": "export declare const a: number;\n",
+                "unpkg.com/b@1.0.0/index.d.ts": "export declare const b: number;\n",
+            },
+            tops: {},
+        };
+        const sync = await import("../src/background/folderSync");
+        await sync.startFromStoredHandle({ fresh: true });
+        await sync.flush();
+
+        // Count reads and directory listings inside .tangitweak/types on a clean resume
+        const typesDir = ((root.entries.get(".tangitweak") as any).dir.entries.get("types") as any).dir as Dir;
+        let typesValuesCalls = 0;
+        let aReads = 0;
+        const origValues = typesDir.values.bind(typesDir);
+        typesDir.values = async function* () {
+            typesValuesCalls++;
+            yield* origValues();
+        };
+        const aDir = ((typesDir.entries.get("unpkg.com") as any).dir.entries.get("a@1.0.0") as any).dir as Dir;
+        const origAGetFile = aDir.getFileHandle.bind(aDir);
+        aDir.getFileHandle = async (n: string, o?: any) => {
+            aReads++;
+            return origAGetFile(n, o);
+        };
+
+        // Unchanged resume: skips reading files and skips pruning walk
+        sync.halt();
+        await sync.startFromStoredHandle();
+        await sync.flush();
+        expect(typesValuesCalls).toBe(0);
+        expect(aReads).toBe(0);
+
+        // Adding a new file touches only the delta, leaving unchanged files unread and skipping prune
+        store[PACKAGE_TYPINGS_KEY] = {
+            files: {
+                ...store[PACKAGE_TYPINGS_KEY].files,
+                "unpkg.com/c@1.0.0/index.d.ts": "export declare const c: number;\n",
+            },
+            tops: {},
+        };
+        sync.halt();
+        await sync.startFromStoredHandle();
+        await sync.flush();
+        expect(typesValuesCalls).toBe(0);
+        expect(aReads).toBe(0);
+        expect(typingsOnDisk()[".tangitweak/types/unpkg.com/c@1.0.0/index.d.ts"]).toBe("export declare const c: number;\n");
+
+        // Deleting .tangitweak/types on disk while stopped forces a full rebuild on resume
+        await (root.entries.get(".tangitweak") as any).dir.removeEntry("types", { recursive: true });
+        expect(typingsOnDisk()).toEqual({});
+        sync.halt();
+        await sync.startFromStoredHandle();
+        await sync.flush();
+        expect(typingsOnDisk()).toEqual(Object.fromEntries(Object.entries(store[PACKAGE_TYPINGS_KEY].files).map(([p, t]) => [`.tangitweak/types/${p}`, t])));
+        sync.halt();
+    });
 });

@@ -33,9 +33,12 @@ import {
     listDataFiles, saveDataFile, deleteDataFile, newDataFileId, listFolders, createFolder, deleteFolder,
 } from "./engine/scriptStore";
 import { progressReporter, type ProgressReporter } from "./engine/progress";
+import { beginBusy, whileBusy } from "./engine/busy";
 import type { DataFile } from "./engine/dataFiles";
 import { getSettingsText, applySettingsText, settingsTextParses } from "./settingsFile";
-import { applyTweakDataFile, getDataFolder, tweakDataFiles, tweakTargets } from "./tweakDataFiles";
+import { applyTweakDataFile, getDataFolder, invalidateTweakTargets, tweakDataFiles, tweakTargets, type TweakTarget } from "./tweakDataFiles";
+import { perf } from "./perfMonitor";
+import { sandboxLink } from "./sandboxLink";
 import { DATA_FOLDER_KEY, STORES_DIR, TWEAK_SETTINGS_FILE } from "../shared/tweakData";
 import { isBundlePackageJson, MANIFEST_FILE } from "../shared/packageMetadata";
 import { storeOwner } from "./engine/stores";
@@ -49,6 +52,12 @@ import { bytesToImageDataUrl, imageDataUrlToBytes, isDataSpec, isImageDataPath }
 import { ancestorFolders, isInFolder } from "../shared/folders";
 import { PACKAGE_TYPINGS_KEY, TYPINGS_ROOT, type StoredTypings } from "../shared/packageImports";
 const POLL_MS = 1000;
+const IDLE_POLL_MS = 10_000;
+const IDLE_AFTER_POLLS = 10;
+const SCAN_CONCURRENCY = 24;
+const OBSERVER_DEBOUNCE_MS = 120;
+const POLL_SETTLE_MS = 120;
+const POLL_SETTLE_MAX = 3;
 export const BACKUP_DIR = ".tangitweak-backup";
 
 /** canonical script file name for a display name */
@@ -73,7 +82,12 @@ let known = new Map<string, FileSig>();
 let owned = new Map<string, Owned>();
 /** data file id → the file it owns + merge base */
 let ownedData = new Map<string, Owned>();
-let timer: ReturnType<typeof setInterval> | null = null;
+/** fingerprint of the SDK tree last synced under SDK_ROOT */
+let sdkHash: string | null = null;
+/** path → contentHash last synced under TYPINGS_ROOT (null before first sync) */
+let typingsHashes: Map<string, string> | null = null;
+let timer: ReturnType<typeof setTimeout> | null = null;
+let quietPolls = 0;
 let displayPath = "";
 let settingsHooked = false;
 /** each tweak's data folder name (the "Tweak data folder" setting) */
@@ -178,21 +192,42 @@ function storageLocal(): chrome.storage.LocalStorageArea | null {
 async function persistState(): Promise<void> {
     const area = storageLocal();
     if (!area) return;
-    const state = { files: Object.fromEntries(known), owned: Object.fromEntries(owned), ownedData: Object.fromEntries(ownedData) };
+    const state = {
+        files: Object.fromEntries(known),
+        owned: Object.fromEntries(owned),
+        ownedData: Object.fromEntries(ownedData),
+        settingsSig,
+        dataSigs: Object.fromEntries(dataSigs),
+        sdkHash,
+        typingsHashes: typingsHashes ? Object.fromEntries(typingsHashes) : null,
+    };
     await new Promise<void>((r) => area.set({ [KNOWN_KEY]: state }, () => r()));
 }
 
-async function loadPersistedState(): Promise<{ files: Map<string, FileSig>; owned: Map<string, Owned>; ownedData: Map<string, Owned> } | null> {
+async function loadPersistedState(): Promise<{
+    files: Map<string, FileSig>;
+    owned: Map<string, Owned>;
+    ownedData: Map<string, Owned>;
+    settingsSig: FileSig | null;
+    dataSigs: Map<string, FileSig>;
+    sdkHash: string | null;
+    typingsHashes: Map<string, string> | null;
+} | null> {
     const area = storageLocal();
     if (!area) return null;
     const obj: any = await new Promise((r) => area.get(KNOWN_KEY, r));
     const st = obj?.[KNOWN_KEY];
     if (!st || typeof st !== "object") return null;
     const files = st.files && typeof st.files === "object" ? st.files : {};
+    const sig = st.settingsSig && typeof st.settingsSig === "object" && typeof st.settingsSig.lastModified === "number" && typeof st.settingsSig.size === "number" ? (st.settingsSig as FileSig) : null;
     return {
         files: new Map(Object.entries(files) as [string, FileSig][]),
         owned: new Map(Object.entries(st.owned && typeof st.owned === "object" ? st.owned : {}) as [string, Owned][]),
         ownedData: new Map(Object.entries(st.ownedData && typeof st.ownedData === "object" ? st.ownedData : {}) as [string, Owned][]),
+        settingsSig: sig,
+        dataSigs: new Map(Object.entries(st.dataSigs && typeof st.dataSigs === "object" ? st.dataSigs : {}) as [string, FileSig][]),
+        sdkHash: typeof st.sdkHash === "string" ? st.sdkHash : null,
+        typingsHashes: st.typingsHashes && typeof st.typingsHashes === "object" ? new Map(Object.entries(st.typingsHashes) as [string, string][]) : null,
     };
 }
 
@@ -208,28 +243,67 @@ async function clearPersistedState(): Promise<void> {
  * recursively. Dot-entries and node_modules are skipped.
  */
 async function scanFolder(handle: any = dirHandle, prefix = "", seen = new Map<string, FileSig>(), progress?: ProgressReporter): Promise<Map<string, FileSig>> {
-    for await (const entry of handle.values()) {
-        checkCancel();
-        const path = prefix + entry.name;
-        if (entry.kind === "directory") {
-            if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "__tests__" || folderPathProblem(path)) continue;
-            if (entry.name === dataFolder && (await isTweakDir(handle))) continue;
-            seen.set(path + "/", FOLDER_SIG);
-            await scanFolder(entry, path + "/", seen, progress);
-            continue;
-        }
-        progress?.step("listing", seen.size);
-        if (entry.kind !== "file" || !isSyncedFile(path)) continue;
-        let f: File;
+    let inFlight = 0;
+    const waiters: (() => void)[] = [];
+    const limit = async <T>(fn: () => Promise<T>): Promise<T> => {
+        if (inFlight >= SCAN_CONCURRENCY) await new Promise<void>((r) => waiters.push(r));
+        inFlight++;
         try {
-            f = await entry.getFile();
-        } catch (e: any) {
-            // removed/renamed between listing and reading (editor atomic save)
-            if (e?.name === "NotFoundError") continue;
-            throw e;
+            return await fn();
+        } finally {
+            inFlight--;
+            waiters.shift()?.();
         }
-        seen.set(path, { lastModified: f.lastModified, size: f.size });
-    }
+    };
+
+    const walk = async (dir: any, pfx: string): Promise<void> => {
+        const subdirs: { entry: any; path: string }[] = [];
+        const files: { entry: any; path: string }[] = [];
+        let hasManifest = false;
+        await limit(async () => {
+            for await (const entry of dir.values()) {
+                checkCancel();
+                const path = pfx + entry.name;
+                if (entry.kind === "directory") {
+                    if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "__tests__" || folderPathProblem(path)) continue;
+                    subdirs.push({ entry, path });
+                } else if (entry.kind === "file") {
+                    if (entry.name === MANIFEST_FILE) hasManifest = true;
+                    if (isSyncedFile(path)) files.push({ entry, path });
+                }
+            }
+        });
+        let tweakDir: boolean | null = null;
+        const tasks: Promise<void>[] = [];
+        for (const { entry, path } of files) {
+            tasks.push(
+                limit(async () => {
+                    checkCancel();
+                    let f: File;
+                    try {
+                        f = await entry.getFile();
+                    } catch (e: any) {
+                        // removed/renamed between listing and reading (editor atomic save)
+                        if (e?.name === "NotFoundError") return;
+                        throw e;
+                    }
+                    seen.set(path, { lastModified: f.lastModified, size: f.size });
+                    progress?.step("listing", seen.size);
+                })
+            );
+        }
+        for (const { entry, path } of subdirs) {
+            if (entry.name === dataFolder && hasManifest) {
+                tweakDir ??= await limit(() => isTweakDir(dir));
+                if (tweakDir) continue;
+            }
+            seen.set(path + "/", FOLDER_SIG);
+            tasks.push(walk(entry, path + "/"));
+        }
+        await Promise.all(tasks);
+    };
+
+    await walk(handle, prefix);
     return seen;
 }
 
@@ -472,17 +546,19 @@ async function pullChange(file: string, text: string, s: Script): Promise<boolea
 
 async function applyEvents(events: ReturnType<typeof computeEvents>): Promise<void> {
     if (!events.changed.length && !events.added.length && !events.removed.length) return;
-    const progress = progressReporter("sync");
-    try {
-        await writingAs("receiving", async () => {
-            if (!(await syncPass(progress, () => applyFolderEvents(events, progress)))) return;
-            // the store's settings.json / schema follow the scripts now, as part
-            // of receiving — the store-change reconcile then finds nothing to write
-            await exportSettings();
-        });
-    } finally {
-        progress.end();
-    }
+    await whileBusy(async () => {
+        const progress = progressReporter("sync");
+        try {
+            await writingAs("receiving", async () => {
+                if (!(await syncPass(progress, () => applyFolderEvents(events, progress)))) return;
+                // the store's settings.json / schema follow the scripts now, as part
+                // of receiving — the store-change reconcile then finds nothing to write
+                await exportSettings();
+            });
+        } finally {
+            progress.end();
+        }
+    }, "folderSync:applyEvents");
 }
 
 /** apply disk changes to the store; true when a script, data file or folder changed */
@@ -901,7 +977,7 @@ export interface FolderPreview {
  * otherwise — or when both changed — the newer one wins and the other copy
  * is kept in the backup folder. `dry`: only report what would happen.
  */
-async function initialSync(opts: { dry?: boolean; handle?: any; base?: Map<string, Owned> } = {}): Promise<FolderPreview> {
+async function initialSync(opts: { dry?: boolean; handle?: any; base?: Map<string, Owned>; skipUnchanged?: boolean; seen?: Map<string, FileSig> } = {}): Promise<FolderPreview> {
     const progress = progressReporter(opts.dry ? "check" : "sync");
     try {
         if (opts.dry) return await reconcile(opts, progress);
@@ -925,11 +1001,32 @@ async function initialSync(opts: { dry?: boolean; handle?: any; base?: Map<strin
  * every file, then apply them (data files and folders first; the scripts
  * are staged and compile together when the pass ends).
  */
-async function reconcile(opts: { dry?: boolean; handle?: any; base?: Map<string, Owned> }, progress: ProgressReporter): Promise<FolderPreview> {
+async function reconcile(opts: { dry?: boolean; handle?: any; base?: Map<string, Owned>; skipUnchanged?: boolean; seen?: Map<string, FileSig> }, progress: ProgressReporter): Promise<FolderPreview> {
     const dry = !!opts.dry;
     const handle = opts.handle ?? dirHandle;
-    const all = await scanFolder(handle, "", undefined, progress);
-    const files = [...all.keys()].filter((f) => isScriptFile(f) || isDataFile(f));
+    const all = opts.seen ?? (await scanFolder(handle, "", undefined, progress));
+    const seen = new Map([...all].filter(([f]) => isScriptFile(f)));
+    const scripts = await listScripts();
+    const byFile = new Map(scripts.map((s) => [canonicalFileName(s.meta.name), s]));
+    const dataFiles = await listDataFiles();
+    const dataByFile = new Map(dataFiles.map((d) => [d.path.toLowerCase(), d]));
+    const skip = new Set<string>();
+    if (!dry && opts.skipUnchanged) {
+        const base = opts.base ?? owned;
+        for (const [fileName, sig] of seen) {
+            const s = byFile.get(fileName);
+            const rec = s ? base.get(s.id) : undefined;
+            if (s && rec && rec.file === fileName && sameSig(known.get(fileName), sig) && rec.hash === contentHash(s.code)) skip.add(fileName);
+        }
+        const dataBase = opts.base ? new Map<string, Owned>() : ownedData;
+        for (const [fileName, sig] of all) {
+            if (!isDataFile(fileName)) continue;
+            const d = dataByFile.get(fileName.toLowerCase());
+            const rec = d ? dataBase.get(d.id) : undefined;
+            if (d && rec && rec.file === fileName && sameSig(known.get(fileName), sig) && rec.hash === contentHash(d.text)) skip.add(fileName);
+        }
+    }
+    const files = [...all.keys()].filter((f) => (isScriptFile(f) || isDataFile(f)) && !skip.has(f));
     const texts = new Map<string, string>();
     for (const [i, f] of files.entries()) {
         checkCancel();
@@ -937,18 +1034,16 @@ async function reconcile(opts: { dry?: boolean; handle?: any; base?: Map<string,
         texts.set(f, await readDiskContent(f, handle));
     }
     progress.step("reading", files.length, files.length);
-    const seen = new Map([...all].filter(([f]) => isScriptFile(f)));
-    const scripts = await listScripts();
-    const byFile = new Map(scripts.map((s) => [canonicalFileName(s.meta.name), s]));
     const out: FolderPreview = { imported: [], written: [], conflicts: [] };
     const readFrom = async (name: string) => texts.get(name) ?? readDiskContent(name, handle);
     /** files of scripts renamed while the folder wasn't watched (unchanged on disk since): script id → old file */
     const movedFrom = new Map<string, string>();
     for (const [fileName, sig] of seen) {
         checkCancel();
-        const text = await readFrom(fileName);
         const s = byFile.get(fileName);
         byFile.delete(fileName);
+        if (skip.has(fileName)) continue;
+        const text = await readFrom(fileName);
         if (!s) {
             const hd = contentHash(text);
             const renamed = [...(opts.base ?? owned)].find(([id, r]) => r.file === fileName && r.hash === hd && scripts.some((x) => x.id === id && canonicalFileName(x.meta.name) !== fileName));
@@ -1012,7 +1107,7 @@ async function reconcile(opts: { dry?: boolean; handle?: any; base?: Map<string,
             dlogLevel("sync", "info", `Folder sync: "${old}" → "${fileName}" (script renamed while the folder wasn't watched)`);
         }
     }
-    await initialSyncData(all, readFrom, out, dry, opts.base ? new Map() : ownedData);
+    await initialSyncData(all, readFrom, out, dry, opts.base ? new Map() : ownedData, dataFiles, skip);
     if (dry) return out;
     // folders: both sides get every folder (empty ones too)
     const folders = await listFolders();
@@ -1029,14 +1124,22 @@ async function reconcile(opts: { dry?: boolean; handle?: any; base?: Map<string,
 }
 
 /** the data-file part of initialSync (same rules as for scripts) */
-async function initialSyncData(all: Map<string, FileSig>, readFrom: (f: string) => Promise<string>, out: FolderPreview, dry: boolean, base: Map<string, Owned>): Promise<void> {
-    const files = await listDataFiles();
+async function initialSyncData(
+    all: Map<string, FileSig>,
+    readFrom: (f: string) => Promise<string>,
+    out: FolderPreview,
+    dry: boolean,
+    base: Map<string, Owned>,
+    files: Awaited<ReturnType<typeof listDataFiles>>,
+    skip: Set<string>
+): Promise<void> {
     const byFile = new Map(files.map((d) => [d.path.toLowerCase(), d]));
     for (const [fileName, sig] of all) {
         if (!isDataFile(fileName)) continue;
-        const text = await readFrom(fileName);
         const d = byFile.get(fileName.toLowerCase());
         byFile.delete(fileName.toLowerCase());
+        if (skip.has(fileName)) continue;
+        const text = await readFrom(fileName);
         if (!d) {
             out.imported.push(fileName);
             if (!dry) await storeDataFile({ id: newDataFileId(), path: fileName, text }, fileName, text);
@@ -1082,7 +1185,7 @@ export async function previewStoredHandle(token?: string): Promise<FolderPreview
     const handle = await loadSavedHandle("pendingFolder");
     if (!handle) return null;
     // a newly picked folder has no merge base
-    return serial(() => asPick(token, () => initialSync({ dry: true, handle, base: new Map() })));
+    return serial(() => whileBusy(() => asPick(token, () => initialSync({ dry: true, handle, base: new Map() })), "folderSync:preview"));
 }
 
 // ---- settings.json: canonical text generated from storage ----
@@ -1090,6 +1193,15 @@ export async function previewStoredHandle(token?: string): Promise<FolderPreview
 let settingsSig: FileSig | null = null;
 let settingsBroken = false;
 let reconcileTimer: ReturnType<typeof setTimeout> | null = null;
+
+async function statSettingsFile(): Promise<FileSig | null> {
+    try {
+        const f = await (await dirHandle.getFileHandle(SETTINGS_FILE)).getFile();
+        return { lastModified: f.lastModified, size: f.size };
+    } catch {
+        return null;
+    }
+}
 
 async function readSettingsFile(): Promise<{ text: string; sig: FileSig } | null> {
     try {
@@ -1104,9 +1216,12 @@ async function readSettingsFile(): Promise<{ text: string; sig: FileSig } | null
 
 /** data folder files as we last wrote or read them */
 let dataSigs = new Map<string, FileSig>();
+/** contentHash of the canonical rendered text last verified at each path's dataSigs entry */
+let dataHashes = new Map<string, string>();
 /** data folder files on disk that are invalid: not applied, and not overwritten until fixed */
 let dataBroken = new Set<string>();
 let dataTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingDataScripts: Set<string> | "all" | null = null;
 let applyingDiskData = false;
 
 const sameSig = (a: FileSig | null | undefined, b: FileSig | null | undefined): boolean => !!a && !!b && a.lastModified === b.lastModified && a.size === b.size;
@@ -1114,12 +1229,12 @@ const sameSig = (a: FileSig | null | undefined, b: FileSig | null | undefined): 
 /** the settings.json and stores/*.json files in each bundle's data folder on disk */
 async function scanDataFolders(roots: readonly string[]): Promise<Map<string, FileSig>> {
     const out = new Map<string, FileSig>();
-    for (const root of roots) {
+    await runPool([...roots], SCAN_CONCURRENCY, async (root) => {
         let dir: any;
         try {
             dir = await parentDir(`${root}${dataFolder}/x`);
         } catch {
-            continue;
+            return;
         }
         const add = async (path: string, fh: any) => {
             try {
@@ -1127,14 +1242,17 @@ async function scanDataFolders(roots: readonly string[]): Promise<Map<string, Fi
                 out.set(path, { lastModified: f.lastModified, size: f.size });
             } catch {}
         };
-        try {
-            await add(`${root}${dataFolder}/${TWEAK_SETTINGS_FILE}`, await dir.getFileHandle(TWEAK_SETTINGS_FILE));
-        } catch {}
-        try {
-            for await (const e of (await dir.getDirectoryHandle(STORES_DIR)).values())
-                if (e.kind === "file" && e.name.endsWith(".json")) await add(`${root}${dataFolder}/${STORES_DIR}/${e.name}`, e);
-        } catch {}
-    }
+        await Promise.all([
+            dir.getFileHandle(TWEAK_SETTINGS_FILE).then((fh: any) => add(`${root}${dataFolder}/${TWEAK_SETTINGS_FILE}`, fh), () => {}),
+            dir.getDirectoryHandle(STORES_DIR).then(async (sd: any) => {
+                const tasks: Promise<void>[] = [];
+                for await (const e of sd.values()) {
+                    if (e.kind === "file" && e.name.endsWith(".json")) tasks.push(add(`${root}${dataFolder}/${STORES_DIR}/${e.name}`, e));
+                }
+                await Promise.all(tasks);
+            }, () => {}),
+        ]);
+    });
     return out;
 }
 
@@ -1159,26 +1277,71 @@ async function applyDiskData(path: string, text: string | null): Promise<boolean
 }
 
 /** data folder files on disk → storage: new and edited files apply, a deleted one resets what it held */
-async function pollTweakData(): Promise<void> {
-    if (!dirHandle) return;
-    const roots = (await tweakTargets()).map((t) => t.root);
-    const inTweak = (p: string) => roots.some((r) => p.startsWith(`${r}${dataFolder}/`));
+async function pollTweakData(): Promise<boolean> {
+    if (!dirHandle) return false;
+    const targets = await tweakTargets();
+    const roots = targets.map((t) => t.root);
+    const targetFor = (p: string) => targets.find((t) => p.startsWith(`${t.root}${dataFolder}/`));
     const seen = await scanDataFolders(roots);
+    const currentByRoot = new Map<string, Map<string, string>>();
+    const appliedRoots = new Set<string>();
     let applied = false;
-    for (const [path, sig] of seen) {
-        if (sameSig(dataSigs.get(path), sig)) continue;
-        dataSigs.set(path, sig);
-        const text = await readTextOrNull(path);
-        if (text !== null && (await applyDiskData(path, text))) applied = true;
+    let sigsChanged = false;
+    let endBusy: (() => void) | undefined;
+    try {
+        for (const [path, sig] of seen) {
+            if (sameSig(dataSigs.get(path), sig)) continue;
+            dataSigs.set(path, sig);
+            dataHashes.delete(path);
+            sigsChanged = true;
+            const text = await readTextOrNull(path);
+            if (text === null) continue;
+            const target = targetFor(path);
+            let current: Map<string, string> | undefined;
+            if (target) {
+                current = currentByRoot.get(target.root);
+                if (!current) {
+                    current = new Map((await tweakDataFiles([target])).map((f) => [f.path, f.text]));
+                    currentByRoot.set(target.root, current);
+                }
+            }
+            if (current && current.has(path) && sameData(text, current.get(path)!)) {
+                dataBroken.delete(path);
+                dataHashes.set(path, contentHash(current.get(path)!));
+                continue;
+            }
+            if (!endBusy) endBusy = beginBusy("folderSync:pollTweakData");
+            if (await applyDiskData(path, text)) {
+                applied = true;
+                if (target) appliedRoots.add(target.root);
+            }
+        }
+        for (const path of [...dataSigs.keys()]) {
+            if (seen.has(path)) continue;
+            dataSigs.delete(path);
+            dataHashes.delete(path);
+            dataBroken.delete(path);
+            sigsChanged = true;
+            // its tweak is gone or moved: nothing to reset
+            const target = targetFor(path);
+            if (target) {
+                if (!endBusy) endBusy = beginBusy("folderSync:pollTweakData");
+                if (await applyDiskData(path, null)) {
+                    applied = true;
+                    appliedRoots.add(target.root);
+                }
+            }
+        }
+        if (applied) {
+            // re-read targets after applyDiskData so settings.json renders the newly applied state, not the pre-apply snapshot
+            const fresh = appliedRoots.size ? (await tweakTargets()).filter((t) => appliedRoots.has(t.root)) : undefined;
+            await writingAs("receiving", () => exportTweakDataNow(false, fresh?.length ? fresh : undefined));
+        }
+        if (sigsChanged || applied) await persistState();
+        return sigsChanged || applied;
+    } finally {
+        if (endBusy) endBusy();
     }
-    for (const path of [...dataSigs.keys()]) {
-        if (seen.has(path)) continue;
-        dataSigs.delete(path);
-        dataBroken.delete(path);
-        // its tweak is gone or moved: nothing to reset
-        if (inTweak(path) && (await applyDiskData(path, null))) applied = true;
-    }
-    if (applied) await writingAs("receiving", () => exportTweakDataNow());
 }
 
 /**
@@ -1198,26 +1361,37 @@ function sameData(disk: string | null, text: string): boolean {
     }
 }
 
-async function exportTweakDataNow(force = false): Promise<void> {
+async function exportTweakDataNow(force = false, only?: TweakTarget[]): Promise<void> {
     if (!dirHandle) return;
+    const t0 = Date.now();
     try {
-        const want = new Map((await tweakDataFiles()).map((f) => [f.path, f.text]));
-        for (const [path, text] of want) {
+        const want = new Map((await tweakDataFiles(only)).map((f) => [f.path, f.text]));
+        const scopeRoots = only ? only.map((t) => `${t.root}${dataFolder}/`) : null;
+        const inScope = (p: string) => !scopeRoots || scopeRoots.some((r) => p.startsWith(r));
+        await runPool([...want], SUPPORT_CONCURRENCY, async ([path, text]) => {
             const sig = await statFile(path);
             const tracked = dataSigs.get(path);
-            if (!force && ((sig && !sameSig(sig, tracked)) || dataBroken.has(path))) continue;
+            if (!force && ((sig && !sameSig(sig, tracked)) || dataBroken.has(path))) return;
+            const hash = contentHash(text);
+            if (!force && sig && sameSig(sig, tracked) && dataHashes.get(path) === hash) return;
+            let wrote = false;
             if (!sig || !sameData(await readTextOrNull(path), text)) {
-                if (!(await writeFile(path, text, false))) continue;
+                if (!(await writeFile(path, text, false))) return;
+                wrote = true;
             }
             dataBroken.delete(path);
-            const now = await statFile(path);
-            if (now) dataSigs.set(path, now);
-        }
+            const now = wrote ? await statFile(path) : sig;
+            if (now) {
+                dataSigs.set(path, now);
+                dataHashes.set(path, hash);
+            }
+        });
         const dirs = new Set<string>();
         for (const [path, tracked] of [...dataSigs]) {
-            if (want.has(path)) continue;
+            if (!inScope(path) || want.has(path)) continue;
             if (sameSig(await statFile(path), tracked)) await removeFile(path);
             dataSigs.delete(path);
+            dataHashes.delete(path);
             dataBroken.delete(path);
             dirs.add(path.slice(0, path.lastIndexOf("/")));
         }
@@ -1229,6 +1403,7 @@ async function exportTweakDataNow(force = false): Promise<void> {
                 } catch {}
             }
         }
+        perf.exportTweakData(Date.now() - t0, want.size);
     } catch (e: any) {
         dlogLevel("sync", "warn", `Folder sync: writing the tweaks' ${dataFolder} folders failed: ${e?.message || e}`);
     }
@@ -1236,15 +1411,31 @@ async function exportTweakDataNow(force = false): Promise<void> {
 
 /** a data folder file was saved in the Editor: write the data folders now */
 export function exportTweakData(): Promise<void> {
-    return serial(() => exportTweakDataNow(true));
+    markSyncActive();
+    return serial(() => whileBusy(() => exportTweakDataNow(true), "folderSync:exportTweakData"));
 }
 
-function scheduleDataExport(): void {
+function scheduleDataExport(scriptId?: string): void {
     if (!dirHandle || applyingDiskData) return;
+    markSyncActive();
+    if (scriptId === undefined) pendingDataScripts = "all";
+    else if (pendingDataScripts !== "all") {
+        if (!pendingDataScripts) pendingDataScripts = new Set();
+        pendingDataScripts.add(scriptId);
+    }
     if (dataTimer) clearTimeout(dataTimer);
     dataTimer = setTimeout(() => {
         dataTimer = null;
-        void serial(() => exportTweakDataNow());
+        const pending = pendingDataScripts;
+        pendingDataScripts = null;
+        void serial(async () => {
+            if (!pending || pending === "all") {
+                await exportTweakDataNow();
+                return;
+            }
+            const targets = (await tweakTargets()).filter((t) => pending.has(t.script.id));
+            if (targets.length) await exportTweakDataNow(false, targets);
+        });
     }, 500);
 }
 
@@ -1286,6 +1477,7 @@ async function renameDataFolders(to: string): Promise<void> {
     }
     dataFolder = to;
     dataSigs = new Map();
+    dataHashes = new Map();
     dataBroken = new Set();
     await pollTweakData();
     await exportTweakDataNow();
@@ -1372,40 +1564,111 @@ function sdkBundleFiles(): Promise<Record<string, string>> {
     return sdkBundle;
 }
 
+const SUPPORT_CONCURRENCY = 16;
+
+function makeDirLookup(root: any): (dir: string) => Promise<any> {
+    const cache = new Map<string, Promise<any>>([["", Promise.resolve(root)]]);
+    const get = (dir: string): Promise<any> => {
+        const hit = cache.get(dir);
+        if (hit) return hit;
+        const i = dir.lastIndexOf("/");
+        const parent = i === -1 ? "" : dir.slice(0, i);
+        const name = i === -1 ? dir : dir.slice(i + 1);
+        const p = get(parent).then((d) => d.getDirectoryHandle(name, { create: true }));
+        cache.set(dir, p);
+        return p;
+    };
+    return get;
+}
+
+async function runPool<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+    if (!items.length) return;
+    let i = 0;
+    await Promise.all(
+        Array.from({ length: Math.min(limit, items.length) }, async () => {
+            while (i < items.length) await fn(items[i++]);
+        })
+    );
+}
+
+async function ensureFileIn(getDir: (dir: string) => Promise<any>, path: string, text: string): Promise<boolean> {
+    try {
+        const i = path.lastIndexOf("/");
+        const dir = await getDir(i === -1 ? "" : path.slice(0, i));
+        const name = i === -1 ? path : path.slice(i + 1);
+        try {
+            const existing = await (await dir.getFileHandle(name)).getFile();
+            if ((await existing.text()) === text) return true;
+        } catch {
+            // missing → write below
+        }
+        const fh = await dir.getFileHandle(name, { create: true });
+        const w = await fh.createWritable();
+        await w.write(text);
+        await w.close();
+        signal(writeKind);
+        return true;
+    } catch (e: any) {
+        dlogLevel("sync", "warn", `Folder sync: writing "${path}" failed: ${e?.message || e}`);
+        return false;
+    }
+}
+
+function filesFingerprint(entries: Iterable<[string, string]>): string {
+    return contentHash(
+        [...entries]
+            .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+            .map(([p, t]) => `${p}\0${contentHash(t)}`)
+            .join("\n")
+    );
+}
+
 /**
  * The SDK under SDK_ROOT, the same files as the npm package `tangitweak`
  * (its typings of the built-ins come from lib/builtin-types.json). The
  * `@tangitweak/test` harness that came before it goes.
  */
-async function ensureSdkFiles(): Promise<void> {
-    if (!dirHandle) return;
+async function ensureSdkFiles(): Promise<{ changed: boolean; summary: string }> {
+    if (!dirHandle) return { changed: false, summary: "none" };
+    const t0 = Date.now();
     const files = Object.entries(await sdkBundleFiles());
-    if (!files.length) return;
+    if (!files.length) return { changed: false, summary: "none" };
     for (const [p, text] of Object.entries(await builtinTypingFiles())) files.push([`${SDK_BUILTIN_TYPINGS}/${p}`, text]);
-    for (const [p, text] of files) {
-        const path = `${SDK_ROOT}/${p}`;
-        if ((await readTextOrNull(path)) !== text) await writeFile(path, text);
-    }
+    const hash = filesFingerprint(files);
+    if (sdkHash === hash && (await folderExists(SDK_ROOT))) return { changed: false, summary: "skipped" };
+    const getDir = makeDirLookup(dirHandle);
+    let allOk = true;
+    await runPool(files, SUPPORT_CONCURRENCY, async ([p, text]) => {
+        if (!(await ensureFileIn(getDir, `${SDK_ROOT}/${p}`, text))) allOk = false;
+    });
     try {
         await (await parentDir(OLD_TEST_PKG_ROOT)).removeEntry(baseName(OLD_TEST_PKG_ROOT), { recursive: true });
     } catch {
         // not there
     }
+    const summary = `${files.length} checked ${Date.now() - t0} ms`;
+    if (!allOk) return { changed: false, summary };
+    sdkHash = hash;
+    return { changed: true, summary };
 }
 
 /**
  * tsconfig + the SDK (with the API typings) for VS Code, refreshed on every
  * start — so an extension update (new APIs) reaches an already-synced folder.
  */
-async function ensureSupportFiles(): Promise<void> {
-    await ensureFile(TSCONFIG_FILE, tsconfigText());
-    await ensurePackageJsonFile();
-    await ensureFile(ESLINT_CONFIG_FILE, eslintConfigText());
-    await ensureEslintPlugin();
-    await removeOldGeneratedFile(SCHEMA_FILE);
-    await removeOldGeneratedFile(API_DTS_FILE);
-    await ensureSdkFiles();
-    await ensurePackageTypingsFiles();
+async function ensureSupportFiles(): Promise<string> {
+    await Promise.all([
+        ensureFile(TSCONFIG_FILE, tsconfigText()),
+        ensurePackageJsonFile(),
+        ensureFile(ESLINT_CONFIG_FILE, eslintConfigText()),
+        ensureEslintPlugin(),
+        removeOldGeneratedFile(SCHEMA_FILE),
+        removeOldGeneratedFile(API_DTS_FILE),
+    ]);
+    const sdk = await ensureSdkFiles();
+    const typings = await ensurePackageTypingsFiles();
+    if (sdk.changed || typings.changed) await persistState();
+    return `sdk ${sdk.summary}, typings ${typings.summary}`;
 }
 
 /** scriptLint's rules as an ESLint plugin, for external editors (in .tangitweak/, so ensureFile's top-level read doesn't reach it) */
@@ -1417,9 +1680,6 @@ async function ensureEslintPlugin(): Promise<void> {
         dlogLevel("sync", "warn", `Folder sync: could not write ${ESLINT_PLUGIN_FILE}: ${e?.message || e}`);
     }
 }
-
-/** what ensurePackageTypingsFiles last wrote or found in this folder (path → text) */
-let typingsOnDisk: { dir: any; files: Map<string, string> } = { dir: null, files: new Map() };
 
 /** the built-in modules' typings (lib/builtin-types.json), read once */
 let builtinTypings: Promise<Record<string, string>> | null = null;
@@ -1444,66 +1704,96 @@ function builtinTypingFiles(): Promise<Record<string, string>> {
  * .tangitweak/types/builtin/; package typings no script needs any more go.
  * Dot folders aren't scanned, so these never come back as scripts or data.
  */
-async function ensurePackageTypingsFiles(): Promise<void> {
+async function ensurePackageTypingsFiles(): Promise<{ changed: boolean; summary: string }> {
     const area = storageLocal();
-    if (!dirHandle || !area) return;
-    if (typingsOnDisk.dir !== dirHandle) typingsOnDisk = { dir: dirHandle, files: new Map() };
-    const seen = typingsOnDisk.files;
+    if (!dirHandle || !area) return { changed: false, summary: "none" };
+    const t0 = Date.now();
     const stored: StoredTypings | undefined = (await new Promise<any>((r) => area.get(PACKAGE_TYPINGS_KEY, r)))?.[PACKAGE_TYPINGS_KEY];
     const want = new Map(Object.entries(stored?.files ?? {}).map(([p, text]) => [`${TYPINGS_ROOT}/${p}`, text]));
     for (const [p, text] of Object.entries(await builtinTypingFiles())) want.set(`${BUILTIN_TYPINGS_ROOT}/${p}`, text);
+    const wantHashes = new Map<string, string>();
+    for (const [path, text] of want) wantHashes.set(path, contentHash(text));
+    if (typingsHashes && typingsHashes.size > 0 && !(await folderExists(TYPINGS_ROOT))) typingsHashes = null;
+    const prev = typingsHashes;
+    const toWrite = [...want].filter(([path]) => prev?.get(path) !== wantHashes.get(path));
+    const hasRemoved = prev === null || [...prev.keys()].some((path) => !want.has(path));
+    if (prev !== null && !toWrite.length && !hasRemoved) return { changed: false, summary: "skipped" };
+    const next = new Map(prev ?? []);
+    let allOk = true;
+    let pruned = 0;
     try {
-        for (const [path, text] of want) {
-            if (seen.get(path) === text) continue;
-            if ((await readTextOrNull(path)) === text || (await writeFile(path, text))) seen.set(path, text);
+        if (toWrite.length) {
+            const getDir = makeDirLookup(dirHandle);
+            await runPool(toWrite, SUPPORT_CONCURRENCY, async ([path, text]) => {
+                if (await ensureFileIn(getDir, path, text)) next.set(path, wantHashes.get(path)!);
+                else allOk = false;
+            });
         }
-        let root: any;
-        try {
-            root = await parentDir(`${TYPINGS_ROOT}/x`);
-        } catch {
-            return;
-        }
-        const prune = async (dir: any, prefix: string): Promise<boolean> => {
-            const entries: any[] = [];
-            for await (const e of dir.values()) entries.push(e);
-            let kept = false;
-            for (const e of entries) {
-                const path = prefix + e.name;
-                if (e.kind === "directory" ? await prune(await dir.getDirectoryHandle(e.name), path + "/") : want.has(path)) kept = true;
-                else {
-                    await dir.removeEntry(e.name, e.kind === "directory" ? { recursive: true } : undefined);
-                    seen.delete(path);
-                    signal(writeKind);
+        if (hasRemoved) {
+            let root: any;
+            try {
+                root = await parentDir(`${TYPINGS_ROOT}/x`);
+            } catch {
+                const summary = `${toWrite.length} checked, 0 pruned ${Date.now() - t0} ms`;
+                if (allOk) {
+                    for (const p of [...next.keys()]) if (!want.has(p)) next.delete(p);
+                    typingsHashes = next;
+                    return { changed: true, summary };
                 }
+                return { changed: false, summary };
             }
-            return kept;
-        };
-        if (await prune(root, `${TYPINGS_ROOT}/`)) return;
-        // no typings left: drop the folder, and .tangitweak too when that empties it
-        const owner = await parentDir(TYPINGS_ROOT);
-        await owner.removeEntry(baseName(TYPINGS_ROOT), { recursive: true });
-        if (owner !== dirHandle && (await owner.values().next()).done) await (await parentDir(TYPINGS_ROOT.slice(0, TYPINGS_ROOT.lastIndexOf("/")))).removeEntry(owner.name);
+            const prune = async (dir: any, prefix: string): Promise<boolean> => {
+                const entries: any[] = [];
+                for await (const e of dir.values()) entries.push(e);
+                let kept = false;
+                await runPool(entries, SUPPORT_CONCURRENCY, async (e) => {
+                    const path = prefix + e.name;
+                    if (e.kind === "directory" ? await prune(await dir.getDirectoryHandle(e.name), path + "/") : want.has(path)) kept = true;
+                    else {
+                        await dir.removeEntry(e.name, e.kind === "directory" ? { recursive: true } : undefined);
+                        next.delete(path);
+                        pruned++;
+                        signal(writeKind);
+                    }
+                });
+                return kept;
+            };
+            if (!(await prune(root, `${TYPINGS_ROOT}/`))) {
+                // no typings left: drop the folder, and .tangitweak too when that empties it
+                const owner = await parentDir(TYPINGS_ROOT);
+                await owner.removeEntry(baseName(TYPINGS_ROOT), { recursive: true });
+                if (owner !== dirHandle && (await owner.values().next()).done) await (await parentDir(TYPINGS_ROOT.slice(0, TYPINGS_ROOT.lastIndexOf("/")))).removeEntry(owner.name);
+            }
+            for (const p of [...next.keys()]) if (!want.has(p)) next.delete(p);
+        }
+        const summary = `${toWrite.length} checked, ${pruned} pruned ${Date.now() - t0} ms`;
+        if (!allOk) return { changed: false, summary };
+        typingsHashes = next;
+        return { changed: true, summary };
     } catch (e: any) {
         dlogLevel("sync", "warn", `Folder sync: could not update the package typings in ${TYPINGS_ROOT}/: ${e?.message || e}`);
+        return { changed: false, summary: "failed" };
     }
 }
 
 /** settings.json was saved in the Editor: export canonical settings to disk */
 export function exportSettingsFrom(_text?: string): Promise<void> {
-    return serial(() => exportSettings(true));
+    markSyncActive();
+    return serial(() => whileBusy(() => exportSettings(true), "folderSync:exportSettings"));
 }
 
 function scheduleReconcile(): void {
-    if (!dirHandle) return;
+    if (!dirHandle || applyingDiskData) return;
+    markSyncActive();
     if (reconcileTimer) clearTimeout(reconcileTimer);
     reconcileTimer = setTimeout(() => {
         reconcileTimer = null;
-        void serial(async () => {
+        void serial(() => whileBusy(async () => {
             // first: a tweak deleted or moved takes its data folder files along, so its old folder can go
             await exportTweakDataNow();
             await reconcileToDisk();
             await exportSettings();
-        });
+        }, "folderSync:reconcile"));
     }, 300);
 }
 
@@ -1524,19 +1814,31 @@ export async function flush(): Promise<void> {
 }
 
 /** file → storage, when settings.json changed on disk; then re-canonicalize */
-async function pollSettings(): Promise<void> {
+async function pollSettings(): Promise<boolean> {
+    const sig = await statSettingsFile();
+    if (!sig) return false;
+    if (sameSig(settingsSig, sig)) return false;
     const f = await readSettingsFile();
-    if (!f) return;
-    if (settingsSig && settingsSig.lastModified === f.sig.lastModified && settingsSig.size === f.sig.size) return;
+    if (!f) return false;
     settingsSig = f.sig;
-    const { error } = await applySettingsText(f.text);
-    if (error) {
-        dlogLevel("sync", "warn", `Folder sync: ${SETTINGS_FILE} has an error and was not applied: ${error}`);
-        return;
+    if (sameData(f.text, await getSettingsText())) {
+        settingsBroken = false;
+        await persistState();
+        return true;
     }
-    signal("receiving");
-    dlogLevel("sync", "info", `Folder sync: ${SETTINGS_FILE} changed on disk — reloaded the whole file`);
-    await writingAs("receiving", () => exportSettings());
+    await whileBusy(async () => {
+        const { error } = await applySettingsText(f.text);
+        if (error) {
+            dlogLevel("sync", "warn", `Folder sync: ${SETTINGS_FILE} has an error and was not applied: ${error}`);
+            return;
+        }
+        settingsBroken = false;
+        signal("receiving");
+        dlogLevel("sync", "info", `Folder sync: ${SETTINGS_FILE} changed on disk — reloaded the whole file`);
+        await writingAs("receiving", () => exportSettings());
+        await persistState();
+    }, "folderSync:pollSettings");
+    return true;
 }
 
 let pollQueued = false;
@@ -1552,35 +1854,343 @@ function pollOnce(): Promise<void> {
     });
 }
 
+/** scan script/data files and apply external diffs; returns `seen` when nothing changed on disk */
+async function pollFiles(): Promise<Map<string, FileSig> | undefined> {
+    let seen = await scanFolder();
+    let events = computeEvents(known, seen);
+    if (events.changed.length || events.added.length || events.removed.length) {
+        // Brief settle check so multi-file edits on disk batch into one saveScriptsBatch
+        // instead of compiling a half-updated bundle.
+        for (let i = 0; i < POLL_SETTLE_MAX; i++) {
+            await new Promise((r) => setTimeout(r, POLL_SETTLE_MS));
+            if (!dirHandle) return;
+            const next = await scanFolder();
+            const delta = computeEvents(seen, next);
+            seen = next;
+            if (!delta.changed.length && !delta.added.length && !delta.removed.length) break;
+        }
+        events = computeEvents(known, seen);
+    }
+    known = seen;
+    await applyEvents(events);
+    const changed = !!(events.changed.length || events.added.length || events.removed.length);
+    if (changed) await persistState();
+    return changed ? undefined : seen;
+}
+
 async function pollNow(): Promise<void> {
     if (!dirHandle) return;
+    const t0 = Date.now();
     try {
-        await pollSettings();
-        const seen = await scanFolder();
-        const events = computeEvents(known, seen);
-        known = seen;
-        await applyEvents(events);
-        if (events.changed.length || events.added.length || events.removed.length) await persistState();
+        const ts0 = Date.now();
+        const settingsChanged = await pollSettings();
+        const tSettings = Date.now() - ts0;
+        const tf0 = Date.now();
+        const cleanSeen = await pollFiles();
+        const tFiles = Date.now() - tf0;
         // after the scan: a tweak folder moved on disk has its scripts moved by now, and its data folder with it
-        await pollTweakData();
+        const td0 = Date.now();
+        const dataChanged = await pollTweakData();
+        const tData = Date.now() - td0;
         lastPollError = "";
+        if (settingsChanged || !cleanSeen || dataChanged) quietPolls = 0;
+        else quietPolls++;
+        perf.poll(Date.now() - t0, { settings: tSettings, files: tFiles, tweakData: tData, fileCount: known.size });
     } catch (e: any) {
         if (e?.name === "NotAllowedError" || e?.name === "SecurityError") {
             pause(`Folder sync paused: lost access to "${displayPath}" — open the Editor and click the folder button to re-grant`);
         } else {
             const msg = String(e?.message || e);
-            // the same failure repeats every second; report it once
+            // the same failure repeats every poll; report it once
             if (msg !== lastPollError) dlogLevel("sync", "warn", `Folder sync: scanning "${displayPath}" failed: ${msg}`);
             lastPollError = msg;
         }
     }
 }
 
+// ---- FileSystemObserver (Chrome 133+): OS-level watching with zero idle polling ----
+
+type FsChangeRecord = { type: string; path: string };
+type ObserverMode = "none" | "direct" | "offscreen";
+let observerMode: ObserverMode = "none";
+let directObserver: any = null;
+let observerTimer: ReturnType<typeof setTimeout> | null = null;
+let observerPending: FsChangeRecord[] = [];
+let observerNeedsFull = false;
+let observerEpoch = 0;
+
+function isIgnoredObserverPath(path: string): boolean {
+    if (!path) return false;
+    if (path.endsWith(".crswap") || path === ".DS_Store" || path.endsWith("/.DS_Store")) return true;
+    const seg0 = path.split("/", 1)[0];
+    if (seg0 === ".git" || seg0 === ".tangitweak" || seg0 === BACKUP_DIR || seg0 === "node_modules" || seg0 === "__tests__") return true;
+    if (path === TSCONFIG_FILE || path === ESLINT_CONFIG_FILE || path === PACKAGE_JSON_FILE || path === SCHEMA_FILE || path === API_DTS_FILE) return true;
+    return false;
+}
+
+function isTweakDataPath(path: string): boolean {
+    return path.startsWith(`${dataFolder}/`) || path.includes(`/${dataFolder}/`);
+}
+
+function clearObserverPending(): void {
+    if (observerTimer) clearTimeout(observerTimer);
+    observerTimer = null;
+    observerPending = [];
+    observerNeedsFull = false;
+}
+
+function stopObserver(): void {
+    observerEpoch++;
+    clearObserverPending();
+    try {
+        directObserver?.disconnect();
+    } catch {}
+    directObserver = null;
+    if (observerMode === "offscreen") {
+        try {
+            chrome.runtime?.sendMessage?.({ type: "__resFsWatchStop" }, () => void chrome.runtime.lastError);
+        } catch {}
+    }
+    observerMode = "none";
+}
+
+function fallbackToPolling(reason: string): void {
+    if (!dirHandle) return;
+    stopObserver();
+    dlogLevel("sync", "warn", `Folder sync: ${reason} — falling back to polling`);
+    startPolling();
+    void pollOnce();
+}
+
+function onObserverRecords(records: FsChangeRecord[]): void {
+    if (!dirHandle || observerMode === "none") return;
+    if (records.some((r) => r.type === "errored")) {
+        fallbackToPolling("FileSystemObserver errored");
+        return;
+    }
+    const relevant = records.filter((r) => !isIgnoredObserverPath(r.path));
+    if (!relevant.length) return;
+    for (const r of relevant) {
+        if (r.type === "unknown" || !r.path || observerPending.length >= 32) {
+            observerNeedsFull = true;
+            break;
+        }
+        observerPending.push(r);
+    }
+    if (observerTimer) clearTimeout(observerTimer);
+    observerTimer = setTimeout(() => {
+        observerTimer = null;
+        void serial(processObserverBatch);
+    }, OBSERVER_DEBOUNCE_MS);
+}
+
+/**
+ * Apply coalesced FileSystemObserver events. Known-file modifications and our
+ * own writes take a targeted single-file stat fast path (~1 ms); additions,
+ * deletions, moves or unknown events run a full parallel poll (~15 ms).
+ */
+async function processObserverBatch(): Promise<void> {
+    const batch = observerPending;
+    const forceFull = observerNeedsFull;
+    observerPending = [];
+    observerNeedsFull = false;
+    if (!dirHandle) return;
+    if (forceFull) {
+        await pollNow();
+        return;
+    }
+    let checkSettings = false;
+    const modifiedFiles = new Set<string>();
+    const dataPaths = new Set<string>();
+    for (const r of batch) {
+        if (r.path === SETTINGS_FILE) {
+            checkSettings = true;
+            continue;
+        }
+        if (isTweakDataPath(r.path)) {
+            dataPaths.add(r.path);
+            continue;
+        }
+        const maybeOwnWrite = r.type === "modified" || r.type === "appeared" || r.type === "moved";
+        if (maybeOwnWrite && isSyncedFile(r.path) && known.has(r.path)) {
+            modifiedFiles.add(r.path);
+            continue;
+        }
+        await pollNow();
+        return;
+    }
+    const t0 = Date.now();
+    try {
+        let tSettings = 0;
+        let tFiles = 0;
+        let tData = 0;
+        let anyExternal = false;
+        if (checkSettings) {
+            const ts0 = Date.now();
+            if (await pollSettings()) anyExternal = true;
+            tSettings = Date.now() - ts0;
+        }
+        if (modifiedFiles.size) {
+            const tf0 = Date.now();
+            const entries = await Promise.all([...modifiedFiles].map(async (path) => ({ path, sig: await statFile(path) })));
+            if (entries.some((e) => !e.sig)) {
+                await pollNow();
+                return;
+            }
+            const changed: string[] = [];
+            for (const { path, sig } of entries) {
+                if (sig && !sameSig(known.get(path), sig)) {
+                    known.set(path, sig);
+                    changed.push(path);
+                }
+            }
+            if (changed.length) {
+                anyExternal = true;
+                await applyEvents({ changed, added: [], removed: [] });
+                await persistState();
+            }
+            tFiles = Date.now() - tf0;
+        }
+        if (dataPaths.size) {
+            const td0 = Date.now();
+            const checks = await Promise.all(
+                [...dataPaths].map(async (path) => {
+                    const tracked = dataSigs.get(path);
+                    if (!tracked) return false;
+                    return sameSig(tracked, await statFile(path));
+                })
+            );
+            if (checks.some((same) => !same)) {
+                if (await pollTweakData()) anyExternal = true;
+            }
+            tData = Date.now() - td0;
+        }
+        lastPollError = "";
+        if (anyExternal) perf.poll(Date.now() - t0, { settings: tSettings, files: tFiles, tweakData: tData, fileCount: modifiedFiles.size || known.size });
+    } catch (e: any) {
+        if (e?.name === "NotAllowedError" || e?.name === "SecurityError") {
+            pause(`Folder sync paused: lost access to "${displayPath}" — open the Editor and click the folder button to re-grant`);
+        } else {
+            const msg = String(e?.message || e);
+            if (msg !== lastPollError) dlogLevel("sync", "warn", `Folder sync: watching "${displayPath}" failed: ${msg}`);
+            lastPollError = msg;
+        }
+    }
+}
+
+async function startObserver(handle: FileSystemDirectoryHandle): Promise<ObserverMode> {
+    stopObserver();
+    const epoch = observerEpoch;
+    const DirectObserver = (globalThis as any).FileSystemObserver;
+    if (typeof DirectObserver === "function") {
+        try {
+            const obs = new DirectObserver((records: any[]) => {
+                if (epoch !== observerEpoch) return;
+                onObserverRecords(
+                    records.map((r) => ({
+                        type: String(r?.type || "unknown"),
+                        path: Array.isArray(r?.relativePathComponents) ? r.relativePathComponents.join("/") : "",
+                    }))
+                );
+            });
+            await obs.observe(handle, { recursive: true });
+            if (epoch !== observerEpoch) {
+                try {
+                    obs.disconnect();
+                } catch {}
+                return "none";
+            }
+            directObserver = obs;
+            observerMode = "direct";
+            return "direct";
+        } catch (e: any) {
+            dlogLevel("sync", "debug", `Folder sync: direct FileSystemObserver unavailable (${e?.message || e})`);
+        }
+    }
+    if (!__FIREFOX__ && typeof chrome !== "undefined" && !!(chrome as any).offscreen && typeof chrome.runtime?.sendMessage === "function") {
+        try {
+            await sandboxLink().ensure();
+            if (epoch !== observerEpoch) return "none";
+            const resp = await new Promise<any>((resolve) => {
+                chrome.runtime.sendMessage({ type: "__resFsWatchStart", handleKey: "scriptFolder" }, (r: any) => {
+                    if (chrome.runtime.lastError) resolve({ ok: false, reason: chrome.runtime.lastError.message });
+                    else resolve(r);
+                });
+            });
+            if (epoch !== observerEpoch) {
+                if (resp?.ok) chrome.runtime.sendMessage({ type: "__resFsWatchStop" }, () => void chrome.runtime.lastError);
+                return "none";
+            }
+            if (resp?.ok) {
+                observerMode = "offscreen";
+                return "offscreen";
+            }
+            dlogLevel("sync", "debug", `Folder sync: offscreen FileSystemObserver unavailable (${resp?.reason || "unknown"})`);
+        } catch (e: any) {
+            dlogLevel("sync", "debug", `Folder sync: offscreen FileSystemObserver failed (${e?.message || e})`);
+        }
+    }
+    return "none";
+}
+
+let checkingObserver = false;
+async function checkObserverHealth(): Promise<void> {
+    if (!dirHandle || observerMode !== "offscreen" || checkingObserver) return;
+    checkingObserver = true;
+    try {
+        const alive = await new Promise<boolean>((resolve) => {
+            chrome.runtime.sendMessage({ type: "__resFsWatchAlive?" }, (r: any) => {
+                resolve(!chrome.runtime.lastError && !!r?.alive);
+            });
+        });
+        if (alive || !dirHandle || observerMode !== "offscreen") return;
+        dlogLevel("sync", "debug", "Folder sync: offscreen FileSystemObserver lost — reconnecting");
+        const mode = await startObserver(dirHandle);
+        if (mode === "none" && dirHandle) startPolling();
+        await pollOnce();
+    } finally {
+        checkingObserver = false;
+    }
+}
+
+{
+    if (typeof chrome !== "undefined" && chrome.runtime?.onMessage?.addListener) {
+        chrome.runtime.onMessage.addListener((msg: any) => {
+            if (msg?.type === "__resFsChange" && Array.isArray(msg.records)) onObserverRecords(msg.records);
+            return false;
+        });
+    }
+}
+
+function stopPolling(): void {
+    if (timer) clearTimeout(timer);
+    timer = null;
+}
+
+function scheduleNextPoll(): void {
+    stopPolling();
+    if (!dirHandle || observerMode !== "none") return;
+    const delay = quietPolls >= IDLE_AFTER_POLLS ? IDLE_POLL_MS : POLL_MS;
+    timer = setTimeout(() => {
+        timer = null;
+        void pollOnce().finally(() => {
+            if (dirHandle && observerMode === "none") scheduleNextPoll();
+        });
+    }, delay);
+}
+
+/** Return to active 1s polling immediately when changes happen on either side. */
+function markSyncActive(): void {
+    const wasIdle = quietPolls >= IDLE_AFTER_POLLS;
+    quietPolls = 0;
+    if (wasIdle && dirHandle && timer) scheduleNextPoll();
+}
+
 /** stop watching but keep the saved handle so the manager can re-grant */
 function pause(reason: string): void {
     paused = true;
-    if (timer) clearInterval(timer);
-    timer = null;
+    stopObserver();
+    stopPolling();
     dirHandle = null;
     stopKeepAlive();
     const alarms = alarmsApi();
@@ -1590,8 +2200,8 @@ function pause(reason: string): void {
 }
 
 function startPolling(): void {
-    if (timer) clearInterval(timer);
-    timer = setInterval(() => void pollOnce(), POLL_MS);
+    quietPolls = 0;
+    scheduleNextPoll();
 }
 
 // ---- background liveness ----
@@ -1610,6 +2220,7 @@ function startKeepAlive(): void {
     if (keepAliveTimer) return;
     keepAliveTimer = setInterval(() => {
         (globalThis as any).chrome?.runtime?.getPlatformInfo?.(() => void chrome.runtime.lastError);
+        if (observerMode === "offscreen") void checkObserverHealth();
     }, 25_000);
 }
 
@@ -1626,7 +2237,9 @@ function stopKeepAlive(): void {
     const alarms = alarmsApi();
     if (alarms) {
         alarms.onAlarm.addListener((a) => {
-            if (a.name === SYNC_ALARM && dirHandle) void pollOnce();
+            if (a.name !== SYNC_ALARM || !dirHandle) return;
+            if (observerMode === "offscreen") void checkObserverHealth();
+            else if (observerMode === "none") void pollOnce();
         });
     }
 }
@@ -1661,73 +2274,138 @@ export function startFromStoredHandle(opts: { fresh?: boolean; token?: string } 
 async function start(opts: { fresh?: boolean }): Promise<boolean> {
     const handle = await loadSavedHandle();
     if (!handle) return false;
-    const resumingSame = !opts.fresh && dirHandle !== null && timer !== null;
+    const resumingSame = !opts.fresh && dirHandle !== null && (timer !== null || observerMode !== "none");
+    if (resumingSame) {
+        paused = false;
+        broadcastStatus();
+        return true;
+    }
+    return whileBusy(() => startWork(handle, opts), "folderSync:start");
+}
+
+async function startWork(handle: FileSystemDirectoryHandle, opts: { fresh?: boolean }): Promise<boolean> {
+    const t0 = Date.now();
     dirHandle = handle;
     paused = false;
     displayPath = await describeHandle(handle);
     lastPollError = "";
     clashWarned = new Set();
+    settingsBroken = false;
+    dataHashes = new Map();
+    dataBroken = new Set();
+    const persisted = opts.fresh ? null : await loadPersistedState();
+    if (persisted) {
+        known = persisted.files;
+        owned = persisted.owned;
+        ownedData = persisted.ownedData;
+        settingsSig = persisted.settingsSig;
+        dataSigs = persisted.dataSigs;
+        sdkHash = persisted.sdkHash;
+        typingsHashes = persisted.typingsHashes;
+    } else {
+        if (opts.fresh) {
+            owned = new Map(); // a different folder: no merge base
+            ownedData = new Map();
+        }
+        settingsSig = null;
+        dataSigs = new Map();
+        sdkHash = null;
+        typingsHashes = null;
+    }
+    invalidateTweakTargets();
+    const tSettings0 = Date.now();
+    dataFolder = await getDataFolder();
+    let settingsSynced = false;
+    if (!opts.fresh && (await statSettingsFile())) {
+        await pollSettings();
+        dataFolder = await getDataFolder();
+        settingsSynced = true;
+    }
+    let tSettings = Date.now() - tSettings0;
+    checkCancel();
+    let tPoll = 0;
+    let tReconcile = 0;
     if (opts.fresh) {
-        owned = new Map(); // a different folder: no merge base
-        ownedData = new Map();
+        const tr0 = Date.now();
         await initialSync();
         checkCancel();
         await refreshKnown();
-    } else if (!resumingSame) {
-        const persisted = await loadPersistedState();
+        tReconcile = Date.now() - tr0;
+    } else {
+        let cleanSeen: Map<string, FileSig> | undefined;
         if (persisted) {
-            known = persisted.files;
-            owned = persisted.owned;
-            ownedData = persisted.ownedData;
-            await pollNow(); // catch up on changes made while not watching
+            const tp0 = Date.now();
+            cleanSeen = await pollFiles(); // catch up on script/data-file changes made while not watching
+            tPoll = Date.now() - tp0;
         }
         // reconcile what the snapshot can't see: files whose script is gone
         // (or never existed in this profile) and scripts with no file
-        await initialSync();
-        await refreshKnown();
+        const tr0 = Date.now();
+        const out = await initialSync({ skipUnchanged: !!cleanSeen, seen: cleanSeen });
+        if (!cleanSeen || out.imported.length || out.written.length || out.conflicts.length) await refreshKnown();
+        tReconcile = Date.now() - tr0;
     }
-    startPolling();
+    if (!settingsSynced) {
+        const ts2 = Date.now();
+        if (await statSettingsFile()) {
+            await pollSettings();
+            dataFolder = await getDataFolder();
+        } else {
+            await exportSettings();
+        }
+        tSettings += Date.now() - ts2;
+    }
+    // the data folders on disk win; then the missing files are written
+    checkCancel();
+    const td0 = Date.now();
+    await pollTweakData();
+    await exportTweakDataNow();
+    await persistState();
+    const tData = Date.now() - td0;
+    checkCancel();
+    const ts0 = Date.now();
+    const supportSummary = await ensureSupportFiles();
+    const tSupport = Date.now() - ts0;
+    const mode = await startObserver(handle);
+    if (mode === "none") startPolling();
     startKeepAlive();
     void ensureSyncAlarm();
     if (!settingsHooked) {
         settingsHooked = true;
         onScriptsChanged(scheduleReconcile);
-        storeOwner.onChange((_s, _name, page) => {
-            if (!page) scheduleDataExport();
+        storeOwner.onChange((scriptId, _name, page) => {
+            if (!page) scheduleDataExport(scriptId);
         });
         chrome.storage.onChanged.addListener((c) => {
             if (c.resLogLevel || c.resLogCap || c.resTextTypes || c.resBodyCap || c.resDebuggerOverlays || c[DATA_FOLDER_KEY]) scheduleReconcile();
-            if (c[DATA_FOLDER_KEY] && dirHandle) void serial(async () => renameDataFolders(await getDataFolder()));
-            if (c[PACKAGE_TYPINGS_KEY] && dirHandle) void serial(ensurePackageTypingsFiles);
+            if (c[DATA_FOLDER_KEY] && dirHandle) void serial(() => whileBusy(async () => renameDataFolders(await getDataFolder()), "folderSync:renameDataFolders"));
+            if (c[PACKAGE_TYPINGS_KEY] && dirHandle) void serial(() => whileBusy(async () => {
+                const res = await ensurePackageTypingsFiles();
+                if (res.changed) {
+                    await persistState();
+                    dlogLevel("sync", "debug", `Folder sync: typings updated (${res.summary})`);
+                }
+            }, "folderSync:typings"));
         });
     }
-    settingsSig = null;
-    settingsBroken = false;
-    dataFolder = await getDataFolder();
-    dataSigs = new Map();
-    dataBroken = new Set();
-    if (await readSettingsFile()) await pollSettings();
-    else await exportSettings();
-    // the data folders on disk win; then the missing files are written
-    checkCancel();
-    await pollTweakData();
-    await exportTweakDataNow();
-    checkCancel();
-    await ensureSupportFiles();
     broadcastStatus();
-    dlogLevel("sync", "info", `Folder sync: watching "${displayPath}"`);
+    const watchMode = mode === "none" ? "polling" : `FileSystemObserver/${mode}`;
+    dlogLevel("sync", "debug", `Folder sync: start timing — ${Date.now() - t0} ms (settings ${tSettings}, poll ${tPoll}, reconcile ${tReconcile}, tweakData ${tData}, support ${tSupport} [${supportSummary}], watch ${watchMode})`);
+    dlogLevel("sync", "info", `Folder sync: watching "${displayPath}" (${watchMode})`);
     return true;
 }
 
 /** Stop timers and detach handle, keeping persisted state — as when the worker dies (test seam). */
 export function halt(): void {
     dirHandle = null;
-    if (timer) clearInterval(timer);
-    timer = null;
+    stopObserver();
+    stopPolling();
+    quietPolls = 0;
     if (reconcileTimer) clearTimeout(reconcileTimer);
     reconcileTimer = null;
     if (dataTimer) clearTimeout(dataTimer);
     dataTimer = null;
+    pendingDataScripts = null;
     stopKeepAlive();
 }
 
@@ -1736,21 +2414,27 @@ export function stop(): Promise<void> {
 }
 
 async function stopNow(): Promise<void> {
-    if (timer) clearInterval(timer);
-    timer = null;
+    stopObserver();
+    stopPolling();
+    quietPolls = 0;
     if (reconcileTimer) clearTimeout(reconcileTimer);
     reconcileTimer = null;
     if (dataTimer) clearTimeout(dataTimer);
     dataTimer = null;
+    pendingDataScripts = null;
+    invalidateTweakTargets();
     dirHandle = null;
     paused = false;
     displayPath = "";
     settingsSig = null;
     dataSigs = new Map();
+    dataHashes = new Map();
     dataBroken = new Set();
     known = new Map();
     owned = new Map();
     ownedData = new Map();
+    sdkHash = null;
+    typingsHashes = null;
     recentWrites.clear();
     rewrite.clear();
     await clearPersistedState();

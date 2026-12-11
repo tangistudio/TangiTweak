@@ -16,6 +16,7 @@
 import { transform } from "sucrase";
 import { importSpecs } from "../../shared/scriptImports";
 import { dlogLevel } from "../../shared/debugLog";
+import { beginBusy, whileBusy } from "./busy";
 import {
     PACKAGE_MODULES_KEY,
     PACKAGE_ORIGIN,
@@ -475,12 +476,13 @@ async function ensureUrls(tops: string[], opts?: { retry?: boolean }, fallbacks?
     const queued = tops.filter((u) => due(u) && !downloading.has(u));
     for (const u of queued) downloading.add(u);
     if (tops.some(due))
-        changed = await serial(async () => {
+        changed = await whileBusy(() => serial(async () => {
             const todo = tops.filter(due);
             if (!todo.length) return false;
             const into = { aliases: {} as Record<string, string>, modules: {} as Record<string, PackageModule> };
             await Promise.all(
                 todo.map(async (u) => {
+                    const t0 = Date.now();
                     const own = { aliases: {} as Record<string, string>, modules: {} as Record<string, PackageModule> };
                     try {
                         const f = await downloadGraph(u, own, fallbacks?.get(u));
@@ -494,7 +496,7 @@ async function ensureUrls(tops: string[], opts?: { retry?: boolean }, fallbacks?
                         for (const m of Object.keys(own.modules)) stale.delete(m);
                         rebuildSnapshot();
                         failed.delete(u);
-                        dlogLevel("packages", "info", `downloaded ${u}`);
+                        dlogLevel("packages", "info", `downloaded ${u} (${Object.keys(own.modules).length} module(s), ${Date.now() - t0} ms)`);
                     } catch (e: any) {
                         failed.set(u, { reason: `download failed (${e?.message ?? e})`, at: Date.now() });
                         dlogLevel("packages", "warn", `downloading ${u} failed: ${e?.message ?? e}`);
@@ -506,7 +508,7 @@ async function ensureUrls(tops: string[], opts?: { retry?: boolean }, fallbacks?
             if (Object.keys(into.modules).length || Object.keys(into.aliases).length) await storageSet({ [PACKAGE_MODULES_KEY]: storedState() });
             rebuildSnapshot();
             return true;
-        }).finally(() => {
+        }), "packages:download").finally(() => {
             for (const u of queued) downloading.delete(u);
         });
     ensureTypings(tops);
@@ -570,14 +572,17 @@ function ensureTypings(tops: string[]): void {
     const todo = tops.filter(due);
     if (!todo.length) return;
     for (const u of todo) typingsPending.add(u);
+    const end = beginBusy("packages:typings");
     typingsChain = typingsChain.then(async () => {
         let changed = false;
         for (const u of todo) {
+            const t0 = Date.now();
             try {
                 const files = await crawlTypings(u, typings.files);
                 typings = { files: { ...typings.files, ...Object.fromEntries(files) }, tops: { ...typings.tops, [u]: [...files.keys()].sort() } };
                 changed = true;
                 typingsFailed.delete(u);
+                dlogLevel("packages", "debug", `typings for ${u}: ${files.size} file(s) — ${Date.now() - t0} ms`);
             } catch (e: any) {
                 typingsFailed.set(u, { reason: String(e?.message ?? e), at: Date.now() });
                 dlogLevel("packages", "warn", `fetching the typings of ${u} failed: ${e?.message ?? e}`);
@@ -586,6 +591,7 @@ function ensureTypings(tops: string[]): void {
         if (changed) await storageSet({ [PACKAGE_TYPINGS_KEY]: { ...typings, v: TYPINGS_FORMAT } });
     }).finally(() => {
         for (const u of todo) typingsPending.delete(u);
+        end();
     });
 }
 

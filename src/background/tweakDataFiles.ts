@@ -5,7 +5,7 @@
  * stores/<id>.json per persisted global store. A file edited in the Editor
  * or on disk applies only when all of it is valid.
  */
-import { listDataFiles, listFolders, listScripts, loadAllParamValues, loadScriptLayers, setEnabled, setParamValue, setScriptLayer, type Script } from "./engine/scriptStore";
+import { listDataFiles, listFolders, listScripts, loadAllParamValues, loadScriptLayers, onScriptsChanged, setEnabled, setParamValue, setScriptLayer, type Script } from "./engine/scriptStore";
 import { storeOwner } from "./engine/stores";
 import { bundleOf, dataReader, entryName } from "../shared/tweakBundle";
 import { STORE_ID } from "../shared/tweakApi";
@@ -29,17 +29,40 @@ export interface TweakTarget {
     script: Script;
 }
 
-/** the bundles' entries, by bundle folder */
+let cachedTargets: TweakTarget[] | null = null;
+let pendingTargets: Promise<TweakTarget[]> | null = null;
+
+/** Clear the cached bundle-entry list (called automatically on script/data-file changes). */
+export function invalidateTweakTargets(): void {
+    cachedTargets = null;
+    pendingTargets = null;
+}
+onScriptsChanged(invalidateTweakTargets);
+
+/** the bundles' entries, by bundle folder (cached until scripts or data files change) */
 export async function tweakTargets(): Promise<TweakTarget[]> {
-    const [scripts, dataFiles] = await Promise.all([listScripts(), listDataFiles()]);
-    const read = dataReader(dataFiles);
-    const names = new Set(scripts.map((s) => s.meta.name));
-    const out: TweakTarget[] = [];
-    for (const s of scripts) {
-        const b = bundleOf(s.meta.name, read);
-        if (b && entryName(b, (n) => names.has(n)) === s.meta.name) out.push({ root: b.root, script: s });
+    if (cachedTargets) return cachedTargets;
+    if (pendingTargets) return pendingTargets;
+    const p = (async () => {
+        const [scripts, dataFiles] = await Promise.all([listScripts(), listDataFiles()]);
+        const read = dataReader(dataFiles);
+        const names = new Set(scripts.map((s) => s.meta.name));
+        const out: TweakTarget[] = [];
+        for (const s of scripts) {
+            const b = bundleOf(s.meta.name, read);
+            if (b && entryName(b, (n) => names.has(n)) === s.meta.name) out.push({ root: b.root, script: s });
+        }
+        return out;
+    })();
+    pendingTargets = p;
+    try {
+        const res = await p;
+        // Only pin if nothing invalidated while we were reading storage
+        if (pendingTargets === p) cachedTargets = res;
+        return res;
+    } finally {
+        if (pendingTargets === p) pendingTargets = null;
     }
-    return out;
 }
 
 export async function getDataFolder(): Promise<string> {
@@ -74,11 +97,12 @@ export interface TweakDataFile {
 /** each bundle's data folder files */
 export async function tweakDataFiles(only?: TweakTarget[]): Promise<TweakDataFile[]> {
     const [df, targets, values, layers] = await Promise.all([getDataFolder(), only ? Promise.resolve(only) : tweakTargets(), loadAllParamValues(), loadScriptLayers()]);
+    const persisted = targets.length ? await storeOwner.exportPersisted(targets.map(({ script }) => ({ id: script.id, name: script.id }))) : {};
     const out: TweakDataFile[] = [];
     for (const { root, script } of targets) {
         const at = { root, scriptId: script.id };
         out.push({ path: tweakSettingsPath(root, df), text: renderTweakSettings(script.enabled, script.paramDefs, values[script.id], layers[script.id]), ...at });
-        const stores = (await storeOwner.exportPersisted([{ id: script.id, name: "s" }])).s ?? {};
+        const stores = persisted[script.id] ?? {};
         for (const id of Object.keys(stores).sort()) if (STORE_ID.test(id)) out.push({ path: storeFilePath(root, df, id), text: renderStoreFile(stores[id] as Record<string, any>), ...at });
     }
     return out;

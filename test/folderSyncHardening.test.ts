@@ -256,3 +256,120 @@ describe("folder sync: worker restart keeps the merge base", () => {
         await sync.stop();
     });
 });
+
+describe("folder sync: FileSystemObserver", () => {
+    it("pulls targeted external edits without full directory rescans and ignores noise", async () => {
+        let emit: ((records: any[]) => void) | null = null;
+        let disconnected = 0;
+        (globalThis as any).FileSystemObserver = class {
+            constructor(cb: (records: any[]) => void) { emit = cb; }
+            async observe() {}
+            disconnect() { disconnected++; }
+        };
+        try {
+            put("a.ts", "// v1");
+            put("b.ts", "// stay");
+            const sync = await started();
+            expect(emit).toBeTruthy();
+
+            const valuesSpy = vi.spyOn(dir, "values");
+            // Noise events (.crswap, dot folders) must not scan at all
+            emit!([
+                { type: "appeared", relativePathComponents: ["a.ts.crswap"] },
+                { type: "modified", relativePathComponents: [".git", "index"] },
+                { type: "modified", relativePathComponents: [".DS_Store"] },
+            ]);
+            await new Promise((r) => setTimeout(r, 200));
+            expect(valuesSpy).not.toHaveBeenCalled();
+
+            // Targeted external edit on a known script updates only that script without walking dir.values()
+            put("a.ts", "// v2");
+            emit!([{ type: "modified", relativePathComponents: ["a.ts"] }]);
+            await new Promise((r) => setTimeout(r, 200));
+            expect(valuesSpy).not.toHaveBeenCalled();
+            expect(Object.fromEntries((await all()).map((s) => [s.name, s.code]))).toEqual({ a: "// v2", b: "// stay" });
+
+            valuesSpy.mockRestore();
+            await sync.stop();
+            expect(disconnected).toBeGreaterThan(0);
+        } finally {
+            delete (globalThis as any).FileSystemObserver;
+        }
+    });
+
+    it("falls back to polling when FileSystemObserver emits errored", async () => {
+        let emit: ((records: any[]) => void) | null = null;
+        let disconnected = 0;
+        (globalThis as any).FileSystemObserver = class {
+            constructor(cb: (records: any[]) => void) { emit = cb; }
+            async observe() {}
+            disconnect() { disconnected++; }
+        };
+        try {
+            put("a.ts", "// v1");
+            const sync = await started();
+            expect(emit).toBeTruthy();
+
+            const valuesSpy = vi.spyOn(dir, "values");
+            put("a.ts", "// after-error");
+            emit!([{ type: "errored", relativePathComponents: [] }]);
+            await new Promise((r) => setTimeout(r, 1200));
+            expect(disconnected).toBeGreaterThan(0);
+            expect(valuesSpy).toHaveBeenCalled();
+            expect((await all()).map((s) => s.code)).toEqual(["// after-error"]);
+
+            valuesSpy.mockRestore();
+            await sync.stop();
+        } finally {
+            delete (globalThis as any).FileSystemObserver;
+        }
+    });
+
+    it("applying .tweak/settings.json from disk does not overwrite it back to the pre-apply enabled state", async () => {
+        const sync = await started();
+        const { saveScript } = await ss();
+        await seedBundle("my-tweak");
+        await saveScript({ id: "t", code: `import { tweak } from "tangitweak"; tweak.onPage({ url: "*://example.com/*" }, () => {});`, name: "my-tweak/index" });
+        await sync.flush();
+        const entry = async () => (await (await ss()).listScripts()).find((s) => s.meta.name === "my-tweak/index")!;
+        expect((await entry()).enabled).toBe(true);
+
+        // External edit disables the tweak on disk: pollTweakData must not re-export the stale pre-apply target
+        put("my-tweak/.tweak/settings.json", JSON.stringify({ enabled: false }, null, 2) + "\n");
+        await sync.flush();
+        expect((await entry()).enabled).toBe(false);
+        expect(JSON.parse(files.get("my-tweak/.tweak/settings.json")!.text).enabled).toBe(false);
+
+        // Flip back on from disk and verify it also sticks without bouncing
+        put("my-tweak/.tweak/settings.json", JSON.stringify({ enabled: true }, null, 2) + "\n");
+        await sync.flush();
+        expect((await entry()).enabled).toBe(true);
+        expect(JSON.parse(files.get("my-tweak/.tweak/settings.json")!.text).enabled).toBe(true);
+
+        await sync.stop();
+    });
+
+    it("polling settles rapid sibling edits into one batch instead of importing a half-updated bundle", async () => {
+        const sync = await started();
+        put("pkg/a.ts", "// a1");
+        put("pkg/b.ts", "// b1");
+        await sync.flush();
+
+        const storeMod = await ss();
+        const batchSpy = vi.spyOn(storeMod, "saveScriptsBatch");
+        // First edit triggers the poll; second edit lands 40 ms later during the 120 ms settle window
+        put("pkg/a.ts", "// a2");
+        const flushDone = sync.flush();
+        await new Promise((r) => setTimeout(r, 40));
+        put("pkg/b.ts", "// b2");
+        await flushDone;
+
+        expect(batchSpy).toHaveBeenCalledTimes(1);
+        expect(Object.fromEntries((await all()).map((s) => [s.name, s.code]))).toEqual({
+            "pkg/a": "// a2",
+            "pkg/b": "// b2",
+        });
+        batchSpy.mockRestore();
+        await sync.stop();
+    });
+});

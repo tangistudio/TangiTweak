@@ -25,6 +25,7 @@ import { SCRIPT_FILE_RE, crawl, fetchPackage, filesHash, hashText, isRemote, par
 import { allFolders, isInFolder } from "../../shared/folders";
 import { scriptFileKey, scriptFileName } from "../../shared/scriptName";
 import { log } from "./logs";
+import { whileBusy } from "./busy";
 import { getDataFolder } from "../tweakDataFiles";
 import {
     createFolder,
@@ -451,7 +452,7 @@ async function writeFiles(version: Pick<PackageVersion, "entries" | "files">, it
 }
 
 export function installPackage(fetched: FetchedPackage, opts: { enabled: boolean; autoUpdate: boolean }): Promise<InstalledPackage> {
-    return serial(async () => {
+    return whileBusy(() => serial(async () => {
         const a = await analyze(fetched);
         const files = await writeFiles(fetched, a.items, a.folder, undefined, opts.enabled);
         const now = Date.now();
@@ -473,7 +474,7 @@ export function installPackage(fetched: FetchedPackage, opts: { enabled: boolean
         const from = updateSource(pkg);
         log(-1, `[packages] installed "${a.name}"${a.metadata.version ? ` ${a.metadata.version}` : ""}${fetched.source ? ` from ${fetched.source}` : ""}${from ? `${from !== fetched.source ? `, updating from ${from}` : ""} (auto-update ${pkg.autoUpdate ? "on" : "off"})` : ""}`, "info", entryIds(pkg)[0]);
         return pkg;
-    });
+    }), "packages:install");
 }
 
 async function snapshot(pkg: InstalledPackage): Promise<PackageVersion> {
@@ -495,7 +496,7 @@ async function snapshot(pkg: InstalledPackage): Promise<PackageVersion> {
  * rollback snapshot in `previous`.
  */
 export function upgradePackage(fetched: FetchedPackage, opts: { packageId?: string; autoUpdate: boolean }): Promise<InstalledPackage> {
-    return serial(async () => {
+    return whileBusy(() => serial(async () => {
         let target: InstalledPackage | undefined;
         if (opts.packageId) target = (await listPackages())[opts.packageId];
         if (!target) {
@@ -529,31 +530,33 @@ export function upgradePackage(fetched: FetchedPackage, opts: { packageId?: stri
         const v = a.metadata.version ? ` ${a.metadata.version}` : "";
         log(-1, `[packages] upgraded "${a.name}" to${v || ` revision ${fetched.revision.slice(0, 8)}`}`, "info", entryIds(out)[0]);
         return out;
-    });
+    }), "packages:upgrade");
 }
 /** replace the installed files with `next`; the current ones become `previous` (unless rolling back) */
-async function apply(pkg: InstalledPackage, next: PackageVersion, rollback = false): Promise<InstalledPackage> {
-    const a = await analyze(next, pkg);
-    const previous = rollback ? undefined : await snapshot(pkg);
-    const files = await writeFiles(next, a.items, pkg.folder, pkg, true);
-    const out: InstalledPackage = {
-        ...pkg,
-        entries: next.entries,
-        revision: next.revision,
-        metadata: a.metadata,
-        caps: a.caps,
-        files,
-        updatedAt: Date.now(),
-        pending: undefined,
-        skipped: undefined,
-        lastError: undefined,
-        previous,
-        ...(rollback ? { autoUpdate: false } : {}),
-    };
-    await putPackage(out);
-    const v = a.metadata.version ? ` ${a.metadata.version}` : "";
-    log(-1, rollback ? `[packages] rolled "${a.name}" back to${v || " the previous version"} (auto-update is off now)` : `[packages] updated "${a.name}" to${v || ` revision ${next.revision.slice(0, 8)}`}`, "info", entryIds(out)[0]);
-    return out;
+function apply(pkg: InstalledPackage, next: PackageVersion, rollback = false): Promise<InstalledPackage> {
+    return whileBusy(async () => {
+        const a = await analyze(next, pkg);
+        const previous = rollback ? undefined : await snapshot(pkg);
+        const files = await writeFiles(next, a.items, pkg.folder, pkg, true);
+        const out: InstalledPackage = {
+            ...pkg,
+            entries: next.entries,
+            revision: next.revision,
+            metadata: a.metadata,
+            caps: a.caps,
+            files,
+            updatedAt: Date.now(),
+            pending: undefined,
+            skipped: undefined,
+            lastError: undefined,
+            previous,
+            ...(rollback ? { autoUpdate: false } : {}),
+        };
+        await putPackage(out);
+        const v = a.metadata.version ? ` ${a.metadata.version}` : "";
+        log(-1, rollback ? `[packages] rolled "${a.name}" back to${v || " the previous version"} (auto-update is off now)` : `[packages] updated "${a.name}" to${v || ` revision ${next.revision.slice(0, 8)}`}`, "info", entryIds(out)[0]);
+        return out;
+    }, rollback ? "packages:rollback" : "packages:apply");
 }
 
 /**
@@ -625,7 +628,7 @@ async function fetchSource(pkg: InstalledPackage): Promise<FetchedPackage | null
 
 /** check one (`id`, the Explorer's "Check for updates") or every auto-updating package */
 export function checkPackages(id?: string): Promise<Record<string, InstalledPackage>> {
-    return serial(async () => {
+    const run = () => serial(async () => {
         const all = await listPackages();
         const ids = id ? [id] : Object.keys(all).filter((k) => all[k].autoUpdate);
         for (const k of ids) {
@@ -641,6 +644,7 @@ export function checkPackages(id?: string): Promise<Record<string, InstalledPack
         }
         return listPackages();
     });
+    return id ? whileBusy(run, "packages:check") : run();
 }
 
 /** the Editor read a local (file:) package's files */

@@ -191,4 +191,40 @@ describe("folder sync support files", () => {
         expect(files.get("tt-api.d.ts")?.text).toBe("declare const mine: 1;\n");
         sync.halt();
     });
+
+    it("skips re-reading SDK files on an unchanged resume and rebuilds if .tangitweak/sdk is deleted", async () => {
+        const sync = await import("../src/background/folderSync");
+        await sync.startFromStoredHandle({ fresh: true });
+        expect(files.get(".tangitweak/sdk/tangitweak/test.js")?.text).toBe(sdk["test.js"]);
+
+        // Spy on file reads under .tangitweak/sdk during a clean resume
+        let sdkReads = 0;
+        const origGetDir = dir.getDirectoryHandle.bind(dir);
+        const wrapDir = (d: any, prefix: string): any => ({
+            ...d,
+            async getDirectoryHandle(name: string, o?: any) {
+                return wrapDir(await d.getDirectoryHandle(name, o), `${prefix}${name}/`);
+            },
+            async getFileHandle(name: string, o?: any) {
+                if (prefix.startsWith(".tangitweak/sdk/")) sdkReads++;
+                return d.getFileHandle(name, o);
+            },
+        });
+        dir.getDirectoryHandle = async (name: string, o?: any) => wrapDir(await origGetDir(name, o), `${name}/`);
+        try {
+            sync.halt();
+            await sync.startFromStoredHandle();
+            expect(sdkReads).toBe(0);
+
+            // Deleting .tangitweak/sdk on disk causes resume to rebuild it
+            for (const k of [...files.keys()]) if (k.startsWith(".tangitweak/sdk/")) files.delete(k);
+            sync.halt();
+            await sync.startFromStoredHandle();
+            expect(sdkReads).toBeGreaterThan(0);
+            expect(files.get(".tangitweak/sdk/tangitweak/test.js")?.text).toBe(sdk["test.js"]);
+        } finally {
+            dir.getDirectoryHandle = origGetDir;
+            sync.halt();
+        }
+    });
 });
