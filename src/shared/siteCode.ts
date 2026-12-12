@@ -74,9 +74,15 @@ const moduleKeys = new WeakMap<object, { url: string; js: string; key: string }>
  * which then emptied and re-hashed megabytes on every build.
  *
  * @param url - The module's final URL (its name).
- * @param mod - The module; its `js` is its runnable JavaScript.
+ * @param mod - The module.
  */
-export function packageKey(url: string, mod: { js: string }): string {
+export function packageKey(
+    url: string,
+    mod: {
+        /** Its runnable JavaScript. */
+        js: string;
+    }
+): string {
     const c = moduleKeys.get(mod);
     if (c && c.url === url && c.js === mod.js) return c.key;
     const key = `${url}\0${contentHash(mod.js)}`;
