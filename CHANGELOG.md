@@ -15,6 +15,11 @@ its section below.
 - **Settings → Storage & memory shows the background's engine caches.** A new **Engine caches (in RAM)** group sizes parsed scripts, the code scan cache, onSite code, the last reload's change signatures, loaded packages and the SDK, and highlights any over 10 MB. The **Background memory** card (was Live buffers) adds them to the buffers, and the diagnostics report includes the same rows. The sizes are estimates; on one profile they came within 1% of a heap snapshot's (19.6, 18.6 and 17.6 MB for the three largest).
 - **Big stores get a warning.** A `tweak.globalStore`, `tweak.tabStore` or `tweak.pageStore` over 256 KB shows a warning in the Problems view (at the line that declares it), one line in the Log, and an orange **large store** tag on its tweak in **Settings → Storage & memory**. Over 768 KB it turns red, **store near limit**, since changes past 1 MB are refused. For example: `tweak.globalStore "seen" is 820 KB, close to its 1 MB limit: changes past it are refused. Keep only recent items, or split it into smaller stores.`
 
+### Changed
+
+- **Saving a big store is much faster.** Persistent stores and `tweak.kv` now live in the extension's IndexedDB, one record per key, instead of one JSON value per tweak in `chrome.storage.local`. A change to one key of a 1 MB store used to rewrite the whole 1 MB (about 95 ms); now it writes just that key (about 0.2 ms). Existing data moves over by itself on first start, and nothing changes in the tweak API. If you go back to an older version afterwards, it won't see data saved by this one.
+- **Busy tab and page stores write far less to disk.** Their snapshots, which let them survive the background going to sleep, now save only the changes since the last one, with a full copy once a minute. A 1 MB tab store changed every second used to write about 40 MB a minute; now it writes about 1 MB.
+
 ### Fixed
 
 - **Pages no longer get onSite code they already have.** After TangiTweak reloaded, turning a tweak on or off (or going back to a page) sent every frame of every open tab all of that tweak's onSite code again, about 3.4 MB per frame for a big tweak, even though the page still had it. Now each frame asks only for the code it's missing.
