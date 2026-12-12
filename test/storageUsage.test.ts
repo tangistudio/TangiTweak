@@ -175,4 +175,19 @@ describe("storageUsage", () => {
         expect(caches.map((b) => b.id)).toEqual(["parseCache", "codeScanCache", "onSiteCode", "reloadSignatures", "packagesInMemory", "supportFiles"]);
         expect(after.summary.cacheBytes).toBe(caches.reduce((n, b) => n + b.bytes, 0));
     });
+
+    it("onSite code counts a package unit once, however many tweaks register it", async () => {
+        const pkg = "P".repeat(10_000);
+        vi.doMock("../src/background/userScripts", async (orig) => ({
+            ...(await orig<typeof import("../src/background/userScripts")>()),
+            wantedSite: () => [
+                { id: "a", routes: [], units: ["a-own", pkg] },
+                { id: "b", routes: [], units: ["b-own", pkg] },
+            ],
+        }));
+        const { collectStorageUsage } = await import("../src/background/storageUsage");
+        const row = (await collectStorageUsage()).global.find((b) => b.id === "onSiteCode")!;
+        expect(row.bytes).toBe(10_000 + 2 * "a-own".length);
+        expect(row.detail).toBe("2 scripts, 3 units");
+    });
 });

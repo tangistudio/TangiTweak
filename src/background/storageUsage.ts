@@ -214,7 +214,9 @@ async function engineCaches(): Promise<UsageBucket[]> {
     }
     const scans = [...cachedCodeOnly()];
     const site = wantedSite();
-    const units = site.reduce((n, s) => n + s.units.length, 0);
+    // a package's unit is one string however many tweaks register it
+    const units = new Set(site.flatMap((s) => s.units));
+    const unitBytes = [...units].reduce((n, u) => n + strBytes(u), 0);
     const pkgs = loadedPackages();
     const modCount = Object.keys(pkgs.modules).length;
     const typCount = Object.keys(pkgs.typings).length;
@@ -223,7 +225,7 @@ async function engineCaches(): Promise<UsageBucket[]> {
     const rows: Omit<UsageBucket, "kind">[] = [
         { id: "parseCache", label: "Parsed script ASTs", bytes: nodes * AST_NODE_BYTES + esmBytes, count: parses, detail: `${plural(parses, "source")}, ${nodes.toLocaleString("en-US")} nodes` },
         { id: "codeScanCache", label: "Code scan cache", bytes: heldStringBytes(scans), count: scans.length, detail: plural(scans.length, "source") },
-        { id: "onSiteCode", label: "onSite code", bytes: heldStringBytes(site), count: site.length, detail: `${plural(site.length, "script")}, ${plural(units, "unit")}` },
+        { id: "onSiteCode", label: "onSite code", bytes: unitBytes, count: site.length, detail: `${plural(site.length, "script")}, ${plural(units.size, "unit")}` },
         { id: "reloadSignatures", label: "Reload change signatures", bytes: heldStringBytes(reloadSignatures()), detail: "the last reload's" },
         { id: "packagesInMemory", label: "Package code & typings", bytes: heldStringBytes(pkgs), count: modCount + typCount, detail: `${plural(modCount, "module")}, ${plural(typCount, "typing")}` },
         { id: "supportFiles", label: "SDK & built-in typings", bytes: heldStringBytes(support), count: supportCount, detail: support.length ? plural(supportCount, "file") : "not loaded" },

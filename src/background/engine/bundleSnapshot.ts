@@ -12,7 +12,7 @@ import { createBundleIndex } from "../../shared/tweakBundle";
 import { layerOf } from "../../shared/packageMetadata";
 import { packagesSig } from "./packageImports";
 import { isUrlSpec, packageClosure, type PackageModules } from "../../shared/packageImports";
-import { packageUnits, scriptUnit, siteKey } from "../../shared/siteCode";
+import { packageKey, packageUnits, scriptUnit, siteKey } from "../../shared/siteCode";
 import { dlogLevel } from "../../shared/debugLog";
 import { syntaxErrorOf, toRunnableJs } from "../../shared/compile";
 import { needsReact } from "../../shared/builtins";
@@ -155,7 +155,36 @@ export function shippedLibs(
 }
 
 /** a shipped library or package module with its user-script unit's key (shared/siteCode.ts) */
-const withUnitKey = (l: ShippedLib): ShippedLib => (l.src !== undefined ? { ...l, fk: siteKey(l.name, l.src) } : l.pkg ? { ...l, fk: siteKey(l.name, l.pkg.js) } : l);
+const withUnitKey = (l: ShippedLib): ShippedLib => (l.src !== undefined ? { ...l, fk: siteKey(l.name, l.src) } : l.pkg ? { ...l, fk: packageKey(l.name, l.pkg) } : l);
+
+/** `https://unpkg.com/@scope/name@1.2.3/dist/x.js` → `@scope/name@1.2.3`: the package version a module is from */
+const packageOf = (url: string): string => /^https:\/\/unpkg\.com\/((?:@[^/]+\/)?[^/@]+@[^/]+)/.exec(url)?.[1] ?? url;
+
+/**
+ * The package units of the last {@link siteScripts}, by their modules' keys:
+ * a tweak's package modules go in one unit per package version, built once and
+ * shared by every tweak that imports the same modules of it, and by the next
+ * build while they're unchanged. (One unit of all a tweak's modules was a
+ * fresh copy per tweak and build: ~1.5 MB of a measured 17.6 MB repeated.)
+ */
+let packageUnitCache = new Map<string, string>();
+
+/** a tweak's package modules as units, one per package version, with their keys (see {@link packageUnitCache}) */
+function packageGroupUnits(mods: { url: string; js: string; key: string }[], cache: Map<string, string>, used: Map<string, string>): { unit: string; key: string }[] {
+    const groups = new Map<string, typeof mods>();
+    for (const m of mods) {
+        const p = packageOf(m.url);
+        const g = groups.get(p);
+        if (g) g.push(m);
+        else groups.set(p, [m]);
+    }
+    return [...groups.values()].map((g) => {
+        const key = g.map((m) => m.key).join("\n");
+        const unit = used.get(key) ?? cache.get(key) ?? packageUnits(g);
+        used.set(key, unit);
+        return { unit, key };
+    });
+}
 
 /**
  * the user-script registrations of the scripts with onSite handlers
@@ -163,6 +192,7 @@ const withUnitKey = (l: ShippedLib): ShippedLib => (l.src !== undefined ? { ...l
  */
 export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, pkgs: PackageModules): SiteScript[] {
     const libsOf = shippedLibs(scripts, analyzed, [], pkgs, {});
+    const used = new Map<string, string>();
     const out: SiteScript[] = [];
     for (const s of scripts) {
         const a = analyzed.get(s.id);
@@ -172,19 +202,20 @@ export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, 
         const js = toRunnableJs(s.code);
         const units = [scriptUnit(s.meta.name, js, a.syntaxError)];
         const keys = [siteKey(s.meta.name, js)];
-        const pkgMods: { url: string; js: string }[] = [];
+        const pkgMods: { url: string; js: string; key: string }[] = [];
         for (const l of libsOf(new Set(a.deps))) {
             if (l.src !== undefined) {
                 units.push(scriptUnit(l.name, l.src, l.syntaxError));
                 keys.push(siteKey(l.name, l.src));
-            } else if (l.pkg) pkgMods.push({ url: l.name, js: l.pkg.js });
+            } else if (l.pkg) pkgMods.push({ url: l.name, js: l.pkg.js, key: packageKey(l.name, l.pkg) });
         }
-        if (pkgMods.length) {
-            units.push(packageUnits(pkgMods));
-            keys.push(pkgMods.map((m) => siteKey(m.url, m.js)).join("\n"));
+        for (const g of packageGroupUnits(pkgMods, packageUnitCache, used)) {
+            units.push(g.unit);
+            keys.push(g.key);
         }
         out.push({ id: s.id, units, keys, routes });
     }
+    packageUnitCache = used;
     return out;
 }
 
@@ -194,14 +225,14 @@ export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, 
  */
 export function bundleSiteUnits(bundle: { domHandlers: { name: string; src: string; fk?: string; syntaxError?: string }[]; libs: ShippedLib[] }, keys: Set<string>): string[] {
     const units: string[] = [];
-    const pkgMods: { url: string; js: string }[] = [];
+    const pkgMods: { url: string; js: string; key: string }[] = [];
     for (const h of bundle.domHandlers) if (h.fk && keys.has(h.fk)) units.push(scriptUnit(h.name, h.src, h.syntaxError));
     for (const l of bundle.libs) {
         if (!l.fk || !keys.has(l.fk)) continue;
         if (l.src !== undefined) units.push(scriptUnit(l.name, l.src, l.syntaxError));
-        else if (l.pkg) pkgMods.push({ url: l.name, js: l.pkg.js });
+        else if (l.pkg) pkgMods.push({ url: l.name, js: l.pkg.js, key: l.fk });
     }
-    if (pkgMods.length) units.push(packageUnits(pkgMods));
+    for (const g of packageGroupUnits(pkgMods, packageUnitCache, new Map())) units.push(g.unit);
     return units;
 }
 
@@ -472,7 +503,7 @@ export async function buildHookBundle(opts: {
     const libs = mainDeps.size ? snap.libsOf(mainDeps).map(withUnitKey) : [];
     const libFk = new Map<string, string>();
     for (const l of libs) if (l.fk) libFk.set(l.name, l.fk);
-    const libRev = (l: ShippedLib) => [l.name, siteKey(l.name, l.src ?? l.pkg?.js ?? l.json ?? l.alias ?? ""), l.params, l.syntaxError ?? ""];
+    const libRev = (l: ShippedLib) => [l.name, l.pkg ? packageKey(l.name, l.pkg) : siteKey(l.name, l.src ?? l.json ?? l.alias ?? ""), l.params, l.syntaxError ?? ""];
     if (domHandlers.length) {
         for (const h of domHandlers) {
             const l = snap.layers.get(h.scriptId);

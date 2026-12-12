@@ -67,6 +67,23 @@ export function siteKey(name: string, js: string): string {
     return `${name}\0${h}`;
 }
 
+const moduleKeys = new WeakMap<object, { url: string; js: string; key: string }>();
+/**
+ * A package module's {@link siteKey}, cached on the module object: a big
+ * setup has more modules (1,378 measured) than {@link siteKey}'s cache holds,
+ * which then emptied and re-hashed megabytes on every build.
+ *
+ * @param url - The module's final URL (its name).
+ * @param mod - The module; its `js` is its runnable JavaScript.
+ */
+export function packageKey(url: string, mod: { js: string }): string {
+    const c = moduleKeys.get(mod);
+    if (c && c.url === url && c.js === mod.js) return c.key;
+    const key = `${url}\0${contentHash(mod.js)}`;
+    moduleKeys.set(mod, { url, js: mod.js, key });
+    return key;
+}
+
 /**
  * What a script's onSite units are, in a few bytes: the hash of their keys,
  * so comparing two builds doesn't hash (or hold a copy of) megabytes of code.
@@ -109,9 +126,10 @@ export function scriptUnit(name: string, js: string, syntaxError?: string): stri
  * {@link siteKey}, with `sourceURL` set to `url`.
  *
  * @param url - The module's final URL (its name).
+ * @param key - Its {@link siteKey} when known.
  */
-export function packageUnit(url: string, js: string): string {
-    return `${push(siteKey(url, js), "require, module, exports, process, global, __ttStyle")}\n${js}\n}]);\n//# sourceURL=${url}`;
+export function packageUnit(url: string, js: string, key = siteKey(url, js)): string {
+    return `${push(key, "require, module, exports, process, global, __ttStyle")}\n${js}\n}]);\n//# sourceURL=${url}`;
 }
 
 /**
@@ -125,10 +143,12 @@ export function packageUnits(
         url: string;
         /** The module's runnable JavaScript. */
         js: string;
+        /** Its {@link siteKey} when known (e.g. {@link packageKey}). */
+        key?: string;
     }[]
 ): string {
-    if (mods.length === 1) return packageUnit(mods[0].url, mods[0].js);
-    const body = mods.map(({ url, js }) => `${push(siteKey(url, js), "require, module, exports, process, global, __ttStyle")}\n${js}\n}]);`).join("\n");
+    if (mods.length === 1) return packageUnit(mods[0].url, mods[0].js, mods[0].key);
+    const body = mods.map(({ url, js, key }) => `${push(key ?? siteKey(url, js), "require, module, exports, process, global, __ttStyle")}\n${js}\n}]);`).join("\n");
     return `${body}\n//# sourceURL=tangitweak://packages`;
 }
 

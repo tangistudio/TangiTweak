@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { SITE_QUEUE, packageUnit, scriptUnit, siteKey, siteUnits, unitsGate } from "../src/shared/siteCode";
-import { bundleSiteUnits } from "../src/background/engine/pipeline";
+import { bundleSiteUnits, siteScripts } from "../src/background/engine/pipeline";
 import { EVAL_WRAPPER_LINES } from "../src/shared/scriptError";
 
 /** runs a unit's source with `globalThis` = `g` */
@@ -198,6 +198,41 @@ describe("onSite units an open page lacks", () => {
         queued[0][1](null, m1, m1.exports, {}, g, () => {});
         queued[1][1](null, m2, m2.exports, {}, g, () => {});
         expect([m1.exports, m2.exports]).toEqual([1, 2]);
+    });
+
+    it("a tweak's package modules go in one unit per package version, the same string for every tweak importing the same modules", () => {
+        const X = ["https://unpkg.com/x@1.0.0/index.js", "https://unpkg.com/x@1.0.0/util.js"];
+        const Y = "https://unpkg.com/@s/y@2.0.0/index.js";
+        const pkgs: any = {
+            aliases: {},
+            modules: {
+                [X[0]]: { js: "module.exports = require('./util.js');", requires: { "./util.js": X[1] } },
+                [X[1]]: { js: "module.exports = 'x';", requires: {} },
+                [Y]: { js: "module.exports = 'y';", requires: {} },
+            },
+        };
+        const tweak = (id: string, deps: string[]) => ({
+            script: { id, enabled: true, code: `exports.id = "${id}";`, meta: { name: id } } as any,
+            analyzed: { error: null, deps, meta: { active: true, routes: [{ kind: "onDocument", api: "onSite", index: 0, url: ["*"] }] } } as any,
+        });
+        const ts = [tweak("a", [X[0], Y]), tweak("b", [X[0]])];
+        const build = () => siteScripts(ts.map((t) => t.script), new Map(ts.map((t) => [t.script.id, t.analyzed])), pkgs);
+        const [a, b] = build();
+        // a: its own unit, x's unit (both modules), y's unit; b: its own, the same x unit
+        expect(a.units).toHaveLength(3);
+        expect(b.units).toHaveLength(2);
+        expect(a.units).toContain(b.units[1]);
+        expect(a.keys).toContain(b.keys![1]);
+        const queued = (u: string) => {
+            const g: any = {};
+            run(u, g);
+            return g[Symbol.for(SITE_QUEUE)].map(([k]: [string]) => k);
+        };
+        const key = (url: string) => siteKey(url, pkgs.modules[url].js);
+        expect(queued(b.units[1])).toEqual([key(X[0]), key(X[1])]);
+        expect(a.units.slice(1).map(queued).sort()).toEqual([[key(X[0]), key(X[1])], [key(Y)]].sort());
+        // the next build: the same keys and units
+        expect(build()).toEqual([a, b]);
     });
 
     it("a script unit with a syntax error still registers under its siteKey and throws SyntaxError when run", () => {

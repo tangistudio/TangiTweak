@@ -604,10 +604,10 @@ const STORAGE_BUCKET_TIPS: Record<string, string> = {
     onSiteCode:
         "onSite code (RAM)\n\n" +
         "The page code of every enabled tweak that uses onSite (its own code plus the libraries and npm packages it imports), kept to register with Chrome.\n\n" +
-        "Each tweak holds its own copy of shared packages, so many tweaks importing one big package add up.",
+        "Each package version a tweak imports is one unit, held once however many tweaks import the same parts of it.",
     reloadSignatures:
         "Reload change signatures (RAM)\n\n" +
-        "A snapshot of what the last reload pushed to Chrome, compared on the next reload to skip anything that didn't change. Today it embeds code rather than hashes, so it grows with your onSite code.",
+        "A snapshot of what the last reload pushed to Chrome, compared on the next reload to skip anything that didn't change. It names onSite code by hash, so it stays small however big that code is.",
     packagesInMemory:
         "Package code & typings (RAM)\n\n" +
         "npm packages and their type definitions loaded into the background worker for compiling and running tweaks. The same data shows under 'Package cache' and 'Package typings' in Persistent storage; this row is its copy in memory.",
