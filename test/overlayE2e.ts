@@ -468,6 +468,8 @@ export async function checkOverlays(ctx: any, mgr: any, origin: string, check: C
     await marked?.evaluate(() => ((window as any).__ttSameFrame = 1)).catch(() => null);
     const frameCount = () => page.frames().filter((f: any) => f.url().includes("/overlay.html")).length;
     const framesBefore = frameCount();
+    // granting user scripts left the Editor on screen, and a hidden tab gets a save only once it's shown
+    await page.bringToFront();
     await save("s_ov_switch", switchCode(origin, "Mock v2"), "overlay switch");
     const v2 = await waitFor(
         async () => {
@@ -1501,8 +1503,11 @@ export async function checkSiteHotReload(
     const page = await ctx.newPage();
     await page.goto(`${origin}/ov-site-hot`, { waitUntil: "load", timeout: 15000 });
     await shows(page, v);
-    const stuck = await ctx.newPage();
-    await stuck.goto(`${origin}/ov-site-hot?stuck`, { waitUntil: "load", timeout: 15000 });
+    // in a window of its own, so both tabs are on screen and a save goes to both now (a hidden tab gets it when shown)
+    const opened = ctx.waitForEvent("page", { timeout: 15000 });
+    await mgr.evaluate((url: string) => chrome.windows.create({ url, focused: false }), `${origin}/ov-site-hot?stuck`);
+    const stuck = await opened;
+    await stuck.waitForLoadState("load");
     await shows(stuck, v);
     let dialog: any;
     stuck.on("dialog", (d: any) => (dialog = d));
@@ -1863,6 +1868,8 @@ export async function checkExtensionReloadBootstrap(ctx: any, extId: string, ori
         10000
     );
     await saveTweak(send2, "s_reboot", "reboot", siteHotCode(origin, "r2"));
+    // the Editor is the tab on screen: like going back to the tab after saving, showing it applies the save
+    await page.bringToFront();
     const after = await shows("r2");
     const sameDoc = await page.evaluate(() => !!(window as any).__beforeExtReload).catch(() => false);
     check(
