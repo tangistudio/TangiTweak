@@ -16,7 +16,7 @@ import { log, noteBodySkip } from "../logs";
 import { bypassed } from "../bypass";
 import { bodyKind } from "../../../shared/bodyKind";
 import { base64ToBytes, bytesToBase64 } from "../../../shared/bytesPack";
-import { dlog, dlogLevel } from "../../../shared/debugLog";
+import { dlog, dlogLevel, logger } from "../../../shared/debugLog";
 import { debuggerAttach, debuggerSend, debuggerDetach, debuggerGetTargets, type Debuggee } from "../../../shared/chromeApi";
 import { runBodyOp } from "../../compileHost";
 import { winnerOf } from "../../../shared/precedence";
@@ -134,7 +134,7 @@ export class DebuggerStrategy {
             try {
                 await debuggerSend({ tabId }, "Fetch.enable", { patterns: this.patterns });
             } catch (e: any) {
-                dlogLevel("debugger", "warn", "Fetch.enable refresh failed", { tabId, error: e?.message || e });
+                logger("debugger", { tabId }).warn("Fetch.enable refresh failed", { error: e });
             }
         }
         if (!this.owned.length) return;
@@ -161,7 +161,7 @@ export class DebuggerStrategy {
         if (this.shouldAttach(url)) {
             await this.ensureAttached(tabId, url);
         } else if (this.attached.has(key)) {
-            dlogLevel("debugger", "debug", "tab left matching pages → detach", { tabId, url });
+            logger("debugger", { tabId, url }).debug("tab left matching pages → detach");
             await this.detachByKey(key);
         }
     }
@@ -178,7 +178,7 @@ export class DebuggerStrategy {
             await debuggerSend({ tabId }, "Page.navigate", { url });
             return true;
         } catch (e: any) {
-            dlogLevel("debugger", "warn", "re-navigation failed", { tabId, url, error: e?.message || e });
+            logger("debugger", { tabId, url }).warn("re-navigation failed", { error: e });
             return false;
         }
     }
@@ -241,9 +241,9 @@ export class DebuggerStrategy {
                     await debuggerAttach({ targetId: t.targetId });
                     await debuggerSend({ targetId: t.targetId }, "Fetch.enable", { patterns: this.patterns });
                     this.attached.add(key);
-                    dlogLevel("debugger", "info", "worker target attached", { url: t.url.slice(0, 80) });
+                    logger("debugger", { url: t.url }).info("worker target attached");
                 } catch (e: any) {
-                    dlogLevel("debugger", "warn", "worker attach failed", { target: t.url.slice(0, 60), error: e.message || e });
+                    logger("debugger", { url: t.url }).warn("worker attach failed", { error: e });
                 }
             }
             if (pending === 0) break;
@@ -280,7 +280,7 @@ export class DebuggerStrategy {
 
     private async doEnsureAttached(tabId: number, mainFrameUrl: string): Promise<void> {
         const key = `tab:${tabId}`;
-        dlogLevel("debugger", "debug", "ensureAttached", { tabId, mainFrameUrl, scripts: this.debuggerScriptsFor(mainFrameUrl) });
+        logger("debugger", { tabId, url: mainFrameUrl }).debug("ensureAttached", { scripts: this.debuggerScriptsFor(mainFrameUrl) });
         for (let attempt = 0; attempt < 2; attempt++) {
             try {
                 try {
@@ -298,13 +298,13 @@ export class DebuggerStrategy {
                     throw e;
                 }
                 this.attached.add(key);
-                dlogLevel("debugger", "info", "attached + Fetch.enabled", { tabId, attempt });
+                logger("debugger", { tabId }).info("attached + Fetch.enabled", { attempt });
                 log("[debugger] debugger attached — debugger routes active in this tab", { tabId });
                 return;
             } catch (e: any) {
-                dlogLevel("debugger", "warn", `attach attempt ${attempt} failed`, { tabId, error: e.message || e });
+                logger("debugger", { tabId }).warn(`attach attempt ${attempt} failed`, { error: e });
                 if (attempt === 1) {
-                    dlogLevel("debugger", "error", "debugger attach failed after all retries", { tabId, error: e.message || e });
+                    logger("debugger", { tabId }).error("debugger attach failed after all retries", { error: e });
                     log(`[debugger] debugger attach failed: ${e.message || e}`, { tabId, level: "error" });
                     return;
                 }
@@ -359,6 +359,7 @@ export class DebuggerStrategy {
         const claims = isRequestStage ? this.reqClaims : this.resClaims;
         const claimKey = `${key}|${requestId}`;
         const wrId = tabId >= 0 ? claims.claim(claimKey, method, url, { tabId, pendingOnly: true })?.requestId : undefined;
+        const L = logger("debugger", { tabId, requestId: wrId, url });
         const base: Record<string, any> = { url, method, resourceType, requestHeaders, requestId: wrId };
         // answered at the request stage: no response pause will come for it
         const answered = () => void (wrId && correlator.mark(wrId, "debugger:res"));
@@ -368,7 +369,7 @@ export class DebuggerStrategy {
                 base.requestBody = await this.requestBodyOf(d, params);
                 const req = { url, method, type: resourceType };
                 const decision = await this.run("requestDecision", base, tabId);
-                dlogLevel("debugger", "debug", "request decision", { url, resourceType, kind: decision?.kind ?? "none" });
+                L.debug("request decision", { resourceType, kind: decision?.kind ?? "none" });
                 if (decision?.kind === "respond" || decision?.kind === "cancel" || decision?.kind === "redirect") answered();
                 if (decision?.kind === "respond") {
                     reportSkipped(tabId, req, winnerOf(decision, "debugger"), wrId);
@@ -415,7 +416,7 @@ export class DebuggerStrategy {
             const continueWithHeaders = async () => {
                 if (!headerMods) return void (await cont());
                 await debuggerSend(d, "Fetch.continueResponse", { requestId, responseCode: status || 200, responseHeaders: baseHeaders });
-                dlogLevel("debugger", "info", "response headers modified", { url, resourceType });
+                L.info("response headers modified", { resourceType });
             };
             if (!wantsBody) return void (await continueWithHeaders());
             const contentType = headerContentType(baseHeaders);
@@ -425,7 +426,7 @@ export class DebuggerStrategy {
             const wantsBinary = this.wants(url, method, resourceType, ["onResponseBody"], true);
             const skipBinary = () => {
                 noteBodySkip("debugger", url, "binary", contentType || "", wrId);
-                dlogLevel("debugger", "debug", "binary body, no binary: true route — onResponseBody skipped", { url, contentType });
+                L.debug("binary body, no binary: true route — onResponseBody skipped", { contentType });
             };
             if (bodyKind(contentType, null) === "binary" && !wantsBinary) {
                 skipBinary();
@@ -445,7 +446,7 @@ export class DebuggerStrategy {
             }
             recordNetBody({ tabId, url, method, original: input, modified: body, requestId: wrId });
             if (body === null) {
-                dlogLevel("debugger", "debug", "no handler changed the body → continue", { url });
+                L.debug("no handler changed the body → continue");
                 return void (await continueWithHeaders());
             }
             // the body handed back is decoded — drop the original encoding/length
@@ -457,7 +458,7 @@ export class DebuggerStrategy {
                 responseHeaders,
                 body: bytesToBase64(outBytes),
             });
-            dlogLevel("debugger", "info", "served modified body", { url, resourceType, len: outBytes.length });
+            L.info("served modified body", { resourceType, len: outBytes.length });
         } catch (e: any) {
             log(`[debugger] debugger interception failed for ${url}: ${e?.message || e} — the load continues UNMODIFIED`, { tabId, level: "error" });
             await cont();
