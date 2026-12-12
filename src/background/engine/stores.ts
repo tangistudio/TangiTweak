@@ -31,6 +31,7 @@ export const storeOwner = new StoreOwner({
               sessionGet: snapshots.get,
               sessionGetMany: snapshots.getMany,
               sessionSetMany: snapshots.setMany,
+              sessionLogGet: snapshots.getPrefixed,
               sessionRemove: snapshots.remove,
           }
         : {}),
