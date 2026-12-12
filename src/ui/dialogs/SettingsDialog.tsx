@@ -450,6 +450,8 @@ function OptimizedCode({ open }: { open: boolean }) {
                         <br />
                         Auto keeps the code you&apos;re working on readable and optimizes a tweak once you leave it alone. Any edit takes it back to development at once.
                     </p>
+                    <details className="setting-more">
+                    <summary>Development vs optimized: pros and cons</summary>
                     <table className="storage-table bundle-compare" id="settings-bundle-compare">
                         <thead>
                             <tr><th /><th>Development</th><th>Optimized</th></tr>
@@ -460,6 +462,7 @@ function OptimizedCode({ open }: { open: boolean }) {
                             ))}
                         </tbody>
                     </table>
+                    </details>
                 </div>
             </div>
             <div className="setting">
@@ -952,15 +955,18 @@ function StorageMemory({ open }: { open: boolean }) {
     const sessionPct = s && s.sessionQuota > 0 ? Math.min(100, (s.sessionBytes / s.sessionQuota) * 100) : 0;
     const sessionLevel = sessionPct >= 90 ? "err" : sessionPct >= 70 ? "warn" : "";
 
-    const renderGroup = (title: string, groupTip: string, items: UsageBucket[]) => {
-        const total = items.reduce((n, i) => n + i.bytes, 0);
+    /** a collapsible group; rows at 0 B are folded into an "N empty" note */
+    const renderGroup = (title: string, groupTip: string, all: UsageBucket[], open = false) => {
+        const total = all.reduce((n, i) => n + i.bytes, 0);
+        const items = all.filter((i) => i.bytes > 0 || i.warn);
+        const empty = all.length - items.length;
         const max = Math.max(1, ...items.map((i) => i.bytes));
         return (
-            <div className="storage-group" key={title}>
-                <div className="storage-group-head">
+            <details className="storage-group" key={title} open={open}>
+                <summary className="storage-group-head">
                     <span className="storage-tip-label" title={groupTip}>{title}</span>
                     <span className="mono">{formatBytes(total)}</span>
-                </div>
+                </summary>
                 {items.map((item) => {
                     const pct = item.bytes > 0 ? Math.max(2, Math.round((item.bytes / max) * 100)) : 0;
                     const tip = STORAGE_BUCKET_TIPS[item.id] ?? item.label;
@@ -975,7 +981,8 @@ function StorageMemory({ open }: { open: boolean }) {
                         </div>
                     );
                 })}
-            </div>
+                {empty > 0 && <p className="storage-empty muted">{empty} empty</p>}
+            </details>
         );
     };
 
@@ -1005,18 +1012,7 @@ function StorageMemory({ open }: { open: boolean }) {
         <section id="settings-sec-storage" className="settings-section">
             <div className="storage-head">
                 <h3>Storage &amp; memory</h3>
-                <div className="setting-inline">
-                    <button id="btn-storage-refresh" disabled={!!busy} title="Re-measure local storage, session storage, IndexedDB log archive, live background buffers and current JS heap usage right now." onClick={refresh}>{busy === "refresh" ? "Refreshing…" : "Refresh"}</button>
-                    <button id="btn-storage-prune" disabled={!!busy || !report} title="Safely clears rebuildable and leftover data without touching your tweaks or their active stores: removes the compile analyze cache, prunes cached npm packages and typings no longer imported by any script and deletes orphaned storage left behind by deleted scripts." onClick={() => runCleanup("caches")}>
-                        {busy === "caches" ? "Pruning…" : "Prune caches"}
-                    </button>
-                    <button id="btn-storage-clear-logs" disabled={!!busy || !report?.counts.logLines} title="Empties the in-memory runtime log buffer, internal debug trace buffer and saved IndexedDB log archive. Your tweaks and settings are untouched." onClick={() => runCleanup("logs")}>
-                        {busy === "logs" ? "Clearing…" : "Clear logs"}
-                    </button>
-                    <button id="btn-storage-clear-net" disabled={!!busy || !report?.counts.networkEntries} title="Clears all captured HTTP requests and bodies currently held in memory for the Editor's Network panel." onClick={() => runCleanup("network")}>
-                        {busy === "network" ? "Clearing…" : "Clear network"}
-                    </button>
-                </div>
+                <button id="btn-storage-refresh" disabled={!!busy} title="Re-measure local storage, session storage, IndexedDB log archive, live background buffers and current JS heap usage right now." onClick={refresh}>{busy === "refresh" ? "Refreshing…" : "Refresh"}</button>
             </div>
             {error && <p className="setting-help error">{error}</p>}
             {!report && !error && <p className="muted">Measuring storage and memory…</p>}
@@ -1087,7 +1083,7 @@ function StorageMemory({ open }: { open: boolean }) {
 
                     {tab === "global" ? (
                         <div className="storage-global">
-                            {renderGroup("Persistent storage", STORAGE_GROUP_TIPS.storage, report.global.filter((g) => g.kind === "storage"))}
+                            {renderGroup("Persistent storage", STORAGE_GROUP_TIPS.storage, report.global.filter((g) => g.kind === "storage"), true)}
                             {renderGroup("Session cache & state", STORAGE_GROUP_TIPS.session, report.global.filter((g) => g.kind === "session"))}
                             {renderGroup("Runtime memory buffers", STORAGE_GROUP_TIPS.memory, report.global.filter((g) => g.kind === "memory"))}
                             {renderGroup("Engine caches (in RAM)", STORAGE_GROUP_TIPS.cache, report.global.filter((g) => g.kind === "cache"))}
@@ -1268,10 +1264,21 @@ function StorageMemory({ open }: { open: boolean }) {
                                     </tbody>
                                 </table>
                             )}
-                            <p className="setting-help">Hover any underlined label or column header for an explanation. Click a TangiTweak to inspect its breakdown.</p>
                         </div>
                     )}
-                    {tab === "global" && <p className="setting-help">Hover any underlined label for a plain-English explanation of what it stores.</p>}
+                    <p className="setting-help">Hover an underlined label or column header for what it means{tab === "tweaks" ? "; click a tweak for its breakdown" : ""}.</p>
+                    <div className="storage-free">
+                        <span className="setting-label">Free up space</span>
+                    <button id="btn-storage-prune" disabled={!!busy || !report} title="Safely clears rebuildable and leftover data without touching your tweaks or their active stores: removes the compile analyze cache, prunes cached npm packages and typings no longer imported by any script and deletes orphaned storage left behind by deleted scripts." onClick={() => runCleanup("caches")}>
+                        {busy === "caches" ? "Pruning…" : "Prune caches"}
+                    </button>
+                    <button id="btn-storage-clear-logs" disabled={!!busy || !report?.counts.logLines} title="Empties the in-memory runtime log buffer, internal debug trace buffer and saved IndexedDB log archive. Your tweaks and settings are untouched." onClick={() => runCleanup("logs")}>
+                        {busy === "logs" ? "Clearing…" : "Clear logs"}
+                    </button>
+                    <button id="btn-storage-clear-net" disabled={!!busy || !report?.counts.networkEntries} title="Clears all captured HTTP requests and bodies currently held in memory for the Editor's Network panel." onClick={() => runCleanup("network")}>
+                        {busy === "network" ? "Clearing…" : "Clear network"}
+                    </button>
+                    </div>
                 </>
             )}
         </section>

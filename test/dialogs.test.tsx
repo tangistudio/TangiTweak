@@ -468,6 +468,59 @@ describe("settings dialog", () => {
             vi.unstubAllGlobals();
         }
     });
+
+    it("Storage & memory folds 0 B rows into an \"N empty\" note and keeps cleanup at the bottom", async () => {
+        const report = {
+            collectedAt: 1,
+            summary: { localBytes: 10, sessionBytes: 0, sessionQuota: 100, idbBytes: 0, memoryBytes: 0, cacheBytes: 0, originUsage: null, originQuota: null, bgHeap: null },
+            global: [
+                { id: "a", label: "Scripts", kind: "storage", bytes: 2048, detail: "" },
+                { id: "b", label: "Orphans", kind: "storage", bytes: 0, detail: "" },
+                { id: "c", label: "Old cache", kind: "storage", bytes: 0, detail: "" },
+                { id: "d", label: "Log buffer", kind: "memory", bytes: 0, detail: "", warn: true },
+            ],
+            tweaks: [],
+            counts: { orphanStores: 0, orphanBytes: 0, logLines: 1, networkEntries: 0 },
+        };
+        const prevChrome = (globalThis as any).chrome;
+        (globalThis as any).chrome = {
+            ...prevChrome,
+            runtime: {
+                ...prevChrome?.runtime,
+                lastError: undefined,
+                getManifest: () => ({ version: "1.0.0" }),
+                // only the two replies the section waits for; others stay pending
+                sendMessage: (msg: any, cb: (r: any) => void) => {
+                    if (msg.type === "getStorageUsage") cb({ report });
+                    if (msg.type === "getPageMetrics") cb({ error: "no tabs" });
+                },
+            },
+        };
+        vi.stubGlobal("fetch", () => Promise.reject(new Error("offline")));
+        try {
+            const { SettingsDialog } = await import("../src/ui/dialogs/SettingsDialog");
+            const { dialogs } = await import("../src/ui/state/dialogs");
+            render(<SettingsDialog />);
+            await act(async () => void (dialogs.settings = true));
+            await act(tick);
+            const groups = $$("#settings-sec-storage details.storage-group");
+            const persistent = groups.find((g) => g.textContent!.includes("Persistent storage"))! as HTMLDetailsElement;
+            expect(persistent.open).toBe(true);
+            expect([...persistent.querySelectorAll(".storage-row-name")].map((e) => e.textContent)).toEqual(["Scripts"]);
+            expect(persistent.querySelector(".storage-empty")!.textContent).toBe("2 empty");
+            // a warning stays visible even at 0 B; other groups start closed
+            const memory = groups.find((g) => g.textContent!.includes("Runtime memory"))! as HTMLDetailsElement;
+            expect(memory.open).toBe(false);
+            expect(memory.querySelector(".storage-row-name")!.textContent).toBe("Log buffer");
+            expect($$("#settings-sec-storage .storage-head button").map((b) => b.id)).toEqual(["btn-storage-refresh"]);
+            expect($$("#settings-sec-storage .storage-free button").map((b) => b.id)).toEqual(["btn-storage-prune", "btn-storage-clear-logs", "btn-storage-clear-net"]);
+        } finally {
+            const { dialogs } = await import("../src/ui/state/dialogs");
+            await act(async () => void (dialogs.settings = false));
+            (globalThis as any).chrome = prevChrome;
+            vi.unstubAllGlobals();
+        }
+    });
 });
 
 describe("quick open", () => {
