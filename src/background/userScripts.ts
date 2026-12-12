@@ -34,6 +34,7 @@
  * in that document ({@link runSiteUnits}, Chrome 135+), where the hook
  * runs them as a hot update.
  */
+import type { SiteBundle } from "./engine/bundleMode";
 import { routePatterns, type RouteMeta } from "../shared/route";
 import { matchPatternsFor } from "../shared/matcher";
 import type { UserScriptsStatus } from "../shared/userScriptsStatus";
@@ -70,6 +71,8 @@ export interface SiteScript {
     keys?: string[];
     /** its onSite routes (the registration injects only on their hosts) */
     routes: RouteMeta[];
+    /** its development code's identity and package modules, for optimized code (engine/bundleMode.ts) */
+    bundle?: SiteBundle;
 }
 
 let status: { value: UserScriptsStatus; at: number } | null = null;

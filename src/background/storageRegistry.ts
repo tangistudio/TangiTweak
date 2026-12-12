@@ -30,6 +30,8 @@ export const STORAGE_KEYS = {
     TOAST_PREFS: "ttToastPrefs",
     USER_PROXY: "resUserProxy",
     MANAGER_OPEN: "resManagerOpen",
+    BUNDLE_MODE: "ttBundleMode",
+    BUNDLE_STABLE: "ttBundleStable",
 
     // ---- IndexedDB "tangitweak-snapshots" (engine/snapshots.ts) ----
     SESSION_STORES_PREFIX: "ttStores.",
@@ -95,6 +97,8 @@ export const STORAGE_REGISTRY: readonly StorageKeySpec[] = [
     { area: "local", match: "exact", key: STORAGE_KEYS.SCHEDULES, bucket: "settings", retention: "persistent", owner: "engine/schedules" },
     { area: "local", match: "exact", key: STORAGE_KEYS.TOAST_PREFS, bucket: "settings", retention: "persistent", owner: "engine/toastCenter" },
     { area: "local", match: "exact", key: STORAGE_KEYS.USER_PROXY, bucket: "settings", retention: "persistent", owner: "helperRouting" },
+    { area: "local", match: "exact", key: STORAGE_KEYS.BUNDLE_MODE, bucket: "settings", retention: "persistent", owner: "engine/bundleMode" },
+    { area: "local", match: "exact", key: STORAGE_KEYS.BUNDLE_STABLE, bucket: "settings", retention: "cache", owner: "engine/bundleMode" },
     { area: "local", match: "exact", key: STORAGE_KEYS.MANAGER_OPEN, bucket: "settings", retention: "ephemeral", owner: "background" },
 
     // Session: runtime state

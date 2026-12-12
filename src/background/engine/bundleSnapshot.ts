@@ -12,7 +12,8 @@ import { createBundleIndex } from "../../shared/tweakBundle";
 import { layerOf } from "../../shared/packageMetadata";
 import { packagesSig } from "./packageImports";
 import { isUrlSpec, packageClosure, type PackageModules } from "../../shared/packageImports";
-import { packageKey, packageUnits, scriptUnit, siteKey } from "../../shared/siteCode";
+import { packageKey, packageUnits, scriptUnit, siteKey, siteScriptSig } from "../../shared/siteCode";
+import type { BundleModes } from "./bundleMode";
 import { dlogLevel } from "../../shared/debugLog";
 import { syntaxErrorOf, toRunnableJs } from "../../shared/compile";
 import { needsReact } from "../../shared/builtins";
@@ -169,9 +170,19 @@ const packageOf = (url: string): string => /^https:\/\/unpkg\.com\/((?:@[^/]+\/)
  */
 let packageUnitCache = new Map<string, string>();
 
+/**
+ * The minified bodies the last {@link siteScripts} used, by module key: a
+ * frame asking for a unit ({@link bundleSiteUnits}) gets the body its
+ * registration has. A module keeps its key either way (the hook finds it by
+ * that), and its group's key gets a mark so the registration changes.
+ */
+let minifiedInUse = new Map<string, string>();
+
+type PackageMod = { url: string; js: string; key: string; min?: boolean };
+
 /** a tweak's package modules as units, one per package version, with their keys (see {@link packageUnitCache}) */
-function packageGroupUnits(mods: { url: string; js: string; key: string }[], cache: Map<string, string>, used: Map<string, string>): { unit: string; key: string }[] {
-    const groups = new Map<string, typeof mods>();
+function packageGroupUnits(mods: PackageMod[], cache: Map<string, string>, used: Map<string, string>): { unit: string; key: string }[] {
+    const groups = new Map<string, PackageMod[]>();
     for (const m of mods) {
         const p = packageOf(m.url);
         const g = groups.get(p);
@@ -179,7 +190,7 @@ function packageGroupUnits(mods: { url: string; js: string; key: string }[], cac
         else groups.set(p, [m]);
     }
     return [...groups.values()].map((g) => {
-        const key = g.map((m) => m.key).join("\n");
+        const key = g.map((m) => (m.min ? `${m.key}\0min` : m.key)).join("\n");
         const unit = used.get(key) ?? cache.get(key) ?? packageUnits(g);
         used.set(key, unit);
         return { unit, key };
@@ -189,10 +200,14 @@ function packageGroupUnits(mods: { url: string; js: string; key: string }[], cac
 /**
  * the user-script registrations of the scripts with onSite handlers
  * (any page's): each script's unit, then its imports' (background/userScripts.ts).
+ *
+ * @param modes - Which tweaks get optimized code: their package modules'
+ *   minified bodies (engine/bundleMode.ts). Without it, all are as written.
  */
-export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, pkgs: PackageModules): SiteScript[] {
+export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, pkgs: PackageModules, modes?: BundleModes): SiteScript[] {
     const libsOf = shippedLibs(scripts, analyzed, [], pkgs, {});
     const used = new Map<string, string>();
+    const minUsed = new Map<string, string>();
     const out: SiteScript[] = [];
     for (const s of scripts) {
         const a = analyzed.get(s.id);
@@ -202,20 +217,46 @@ export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, 
         const js = toRunnableJs(s.code);
         const units = [scriptUnit(s.meta.name, js, a.syntaxError)];
         const keys = [siteKey(s.meta.name, js)];
-        const pkgMods: { url: string; js: string; key: string }[] = [];
+        const pkgMods: PackageMod[] = [];
         for (const l of libsOf(new Set(a.deps))) {
             if (l.src !== undefined) {
                 units.push(scriptUnit(l.name, l.src, l.syntaxError));
                 keys.push(siteKey(l.name, l.src));
-            } else if (l.pkg) pkgMods.push({ url: l.name, js: l.pkg.js, key: packageKey(l.name, l.pkg) });
+            } else if (l.pkg)
+                pkgMods.push({
+                    url: l.name,
+                    js: l.pkg.js,
+                    key: packageKey(l.name, l.pkg),
+                });
         }
-        for (const g of packageGroupUnits(pkgMods, packageUnitCache, used)) {
+        const devSig = siteScriptSig({
+            units: [],
+            keys: [...keys, ...pkgMods.map((m) => m.key)],
+        });
+        const optimize = !!modes?.optimize(s.id, devSig);
+        const mods = pkgMods.map((m) => ({ key: m.key, js: m.js }));
+        const built = !optimize
+            ? pkgMods
+            : pkgMods.map((m) => {
+                  const min = modes!.minified(m.key);
+                  if (min === undefined) return m;
+                  minUsed.set(m.key, min);
+                  return { ...m, js: min, min: true };
+              });
+        for (const g of packageGroupUnits(built, packageUnitCache, used)) {
             units.push(g.unit);
             keys.push(g.key);
         }
-        out.push({ id: s.id, units, keys, routes });
+        out.push({
+            id: s.id,
+            units,
+            keys,
+            routes,
+            bundle: { devSig, mods, optimize },
+        });
     }
     packageUnitCache = used;
+    minifiedInUse = minUsed;
     return out;
 }
 
@@ -223,14 +264,28 @@ export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, 
  * the units (shared/siteCode.ts) of a page bundle's onSite code that
  * have one of `keys`: what a hook lacking them asked for.
  */
-export function bundleSiteUnits(bundle: { domHandlers: { name: string; src: string; fk?: string; syntaxError?: string }[]; libs: ShippedLib[] }, keys: Set<string>): string[] {
+export function bundleSiteUnits(
+    bundle: {
+        domHandlers: {
+            name: string;
+            src: string;
+            fk?: string;
+            syntaxError?: string;
+        }[];
+        libs: ShippedLib[];
+    },
+    keys: Set<string>
+): string[] {
     const units: string[] = [];
-    const pkgMods: { url: string; js: string; key: string }[] = [];
+    const pkgMods: PackageMod[] = [];
     for (const h of bundle.domHandlers) if (h.fk && keys.has(h.fk)) units.push(scriptUnit(h.name, h.src, h.syntaxError));
     for (const l of bundle.libs) {
         if (!l.fk || !keys.has(l.fk)) continue;
         if (l.src !== undefined) units.push(scriptUnit(l.name, l.src, l.syntaxError));
-        else if (l.pkg) pkgMods.push({ url: l.name, js: l.pkg.js, key: l.fk });
+        else if (l.pkg) {
+            const min = minifiedInUse.get(l.fk);
+            pkgMods.push(min === undefined ? { url: l.name, js: l.pkg.js, key: l.fk } : { url: l.name, js: min, key: l.fk, min: true });
+        }
     }
     for (const g of packageGroupUnits(pkgMods, packageUnitCache, new Map())) units.push(g.unit);
     return units;

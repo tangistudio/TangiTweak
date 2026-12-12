@@ -64,6 +64,7 @@ import { clearToastHistory, dismissToasts, getToastPrefs, muteToasts, restyleToa
 import { buildHookBundle, buildIsoRuns, bundleSiteUnits, frameBundle, makeBundleSnapshot, scriptLayersOf, siteScripts, withAnalyzedMeta, type BundleSnapshot, type HookBundleResult } from "./bundleSnapshot";
 import { reconcileFrameUnits } from "./frameReconciler";
 import { computeReloadSignatures, planReloadDiff, type ReloadSignatures } from "./reloadPlanner";
+import { bundleModes, installBundleModes, loadBundleModes, observeSite, onBundleModesChanged } from "./bundleMode";
 
 export { bundleSiteUnits, siteScripts };
 
@@ -1306,8 +1307,10 @@ export function createPipeline(
             .filter((x) => x.enabled && x.meta.active)
             .map((x) => ({ id: x.id, routes: (x.meta.routes || []).filter((r) => (r.kind === "onDocument" && pageWorld(r) === "isolated") || isShadowOverlay(r, debuggerOverlays)) }))
             .filter((x) => x.routes.length);
-        // onSite code: user scripts in the page's world
-        const site = analyzed ? siteScripts(stored, analyzed, packagesSnapshot()) : [];
+        // onSite code: user scripts in the page's world, development or optimized (engine/bundleMode.ts)
+        await loadBundleModes();
+        const site = analyzed ? siteScripts(stored, analyzed, packagesSnapshot(), bundleModes) : [];
+        if (analyzed) observeSite(site, stored.map((s) => s.id));
         lap("site");
         const usStatus = isoScripts.length || site.length || debuggerOverlays ? await userScriptsStatus(true) : "ok";
         lap("usStatus");
@@ -1400,6 +1403,9 @@ export function createPipeline(
         invalidateSnapshot();
         void reload();
     });
+    // a tweak turned stable, its modules got minified, or the bundle mode changed: re-register its onSite code
+    installBundleModes();
+    const offBundleModes = onBundleModesChanged(() => void reload());
     // the user granted the permission or allowed user scripts (or took it back): register, update Problems and pages
     onUserScriptsStatus(() => {
         invalidateSnapshot();
@@ -1484,6 +1490,7 @@ export function createPipeline(
         cdp,
         dispose() {
             off();
+            offBundleModes();
             offStores();
             offProcess();
             chrome.storage.local.onChanged.removeListener(onStorage);
