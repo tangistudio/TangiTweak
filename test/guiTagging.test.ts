@@ -38,6 +38,20 @@ describe("GUI context tags (Log / Problems)", () => {
         expect(items[1]).not.toHaveProperty("ctx");
     });
 
+    it("the Log state merges a line's tags with the tab and tweak its entry names", async () => {
+        const { explorer } = await import("../src/ui/state/explorer");
+        const { ref } = await import("valtio");
+        const { logTabs, logTweaks } = await import("../src/ui/state/log");
+        explorer.scripts = ref([{ id: "s9", meta: { name: "Dark mode" } }] as any);
+        appendLog({ at: Date.now(), message: "[pipeline] getHookBundle", tabId: 812, scriptId: "s9", tags: { frameId: 0, op: "reload#4", bogus: 1 } });
+        appendLog({ at: Date.now(), message: "[bg] global", tabId: -1, scriptId: null });
+        const [a, b] = shownLines().slice(-2);
+        expect(a.tags).toEqual({ tabId: 812, frameId: 0, tweak: "Dark mode", tweakId: "s9", op: "reload#4" });
+        expect(b).not.toHaveProperty("tags");
+        expect(logTabs()).toContain(812);
+        expect(logTweaks()).toContain("Dark mode");
+    });
+
     it("a runtime error from GUI code says where it came from", () => {
         const [g] = collectProblems([script("a", { runtimeError: { message: "[a] TypeError: boom", at: Date.now(), count: 1, ctx: "overlay › a.example" } })], none);
         expect(g.problems[0]).toMatchObject({ kind: "runtime", context: "overlay › a.example" });

@@ -2,6 +2,8 @@ import { proxy, ref } from "valtio";
 import type { LogFilter } from "../logFilter";
 import type { LogLine } from "../logQuery";
 import { badges, badgesChanged } from "./panel";
+import { explorer } from "./explorer";
+import { cleanTags, type LogTags } from "../../shared/debugLog";
 
 /** `ctx`: where a script's GUI code ran ("overlay › example.com", see shared/scriptLog.ts contextTag) */
 export type LogItem = LogLine & { text: string; seq: number; ctx?: string };
@@ -32,8 +34,10 @@ export const logState = proxy({
 
 /** All received entries: filtered ones stay here, so a new filter can show them. */
 const entries: LogItem[] = [];
-/** Sources seen in the buffer: the filter's `source:` suggestions. */
+/** Sources, tabs and tweaks seen in the buffer: the filter's suggestions. */
 const sources = new Set<string>();
+const tabs = new Set<number>();
+const tweaks = new Set<string>();
 let observedEntries = 0;
 let seq = 0;
 
@@ -45,14 +49,29 @@ export function sourceOf(message: string): string {
     return dot ? dot[1] : "(untagged)";
 }
 
-export function appendLog(entry: { at: number; message?: unknown; level?: string; kind?: string; ctx?: unknown }): void {
+/** A line's tags: its own, plus the tab and tweak the background's LOG entry names; the tweak's name from the explorer when only its id came. */
+function tagsOf(entry: { tabId?: unknown; scriptId?: unknown; tags?: unknown }): LogTags | undefined {
+    const t: LogTags = { ...cleanTags(entry.tags) };
+    if (typeof entry.tabId === "number" && entry.tabId >= 0) t.tabId = entry.tabId;
+    if (typeof entry.scriptId === "string" && entry.scriptId) t.tweakId = entry.scriptId;
+    if (t.tweakId && !t.tweak) {
+        const name = explorer.scripts.find((s) => s.id === t.tweakId)?.meta.name;
+        if (name) t.tweak = name;
+    }
+    return Object.keys(t).length ? t : undefined;
+}
+
+export function appendLog(entry: { at: number; message?: unknown; level?: string; kind?: string; ctx?: unknown; tabId?: unknown; scriptId?: unknown; tags?: unknown }): void {
     const time = new Date(entry.at).toLocaleTimeString();
     const message = String(entry.message ?? "");
     const source = sourceOf(message);
     const observed = entry.kind === "observed";
     const level = entry.level || "info";
     const ctx = typeof entry.ctx === "string" && entry.ctx ? entry.ctx : undefined;
-    entries.push({ text: `[${time}] ${message}`, message, level, source, seq: seq++, ...(observed ? { observed } : {}), ...(ctx ? { ctx } : {}) });
+    const tags = tagsOf(entry);
+    entries.push({ text: `[${time}] ${message}`, message, level, source, seq: seq++, ...(observed ? { observed } : {}), ...(ctx ? { ctx } : {}), ...(tags ? { tags } : {}) });
+    if (tags?.tabId !== undefined) tabs.add(tags.tabId);
+    if (tags?.tweak) tweaks.add(tags.tweak);
     badges.log.note(level);
     let counted = level === "error" || level === "warn";
     if (observed && ++observedEntries > MAX_OBSERVED_ENTRIES) {
@@ -88,3 +107,10 @@ export function shownLines(): LogItem[] {
 }
 
 export const logSources = (): string[] => [...sources].sort((a, b) => a.localeCompare(b));
+export const logTabs = (): number[] => [...tabs].sort((a, b) => a - b);
+export const logTweaks = (): string[] => [...tweaks].sort((a, b) => a.localeCompare(b));
+
+/** Filter terms a line's chip adds (LogView → the filter bar). */
+let addTerm: ((term: string) => void) | null = null;
+export const onAddLogTerm = (fn: ((term: string) => void) | null): void => void (addTerm = fn);
+export const addLogTerm = (term: string): void => addTerm?.(term);
