@@ -172,6 +172,30 @@ describe("tweak.globalStore replica + owner", () => {
         expect(t.logs.filter((l) => /over 1 MB/.test(l))).toHaveLength(2);
     });
 
+    it("small changes to a big store don't copy the whole store, in the writing context or another", async () => {
+        const t = setup();
+        const A = t.hub("a");
+        const B = t.hub("b");
+        const a = A.hub.store("s1", "big", { seen: {} as Record<string, any>, keep: () => "local" });
+        const b = B.hub.store("s1", "big", { seen: {} as Record<string, any>, keep: () => "local" });
+        await settle();
+        a.seen = Object.fromEntries(Array.from({ length: 5000 }, (_, i) => [`id${i}`, { title: `item ${i}` }]));
+        await settle();
+        const view = vi.spyOn(ReplicaHub.prototype as any, "view");
+        for (let i = 0; i < 10; i++) {
+            a.seen[`new${i}`] = { title: "new" };
+            await settle();
+        }
+        delete a.seen.id0;
+        await settle();
+        expect(view).not.toHaveBeenCalled();
+        view.mockRestore();
+        expect(b.seen.new9).toEqual({ title: "new" });
+        expect(b.seen.id0).toBeUndefined();
+        expect(Object.keys(b.seen)).toHaveLength(5009);
+        expect(b.keep()).toBe("local");
+    });
+
     it("sends one store.set per microtask and doesn't echo patches", async () => {
         const t = setup();
         const A = t.hub("a");

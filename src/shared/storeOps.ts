@@ -166,6 +166,29 @@ export function persistedPart(data: Json | any, persist: boolean | string[] | un
     return out;
 }
 
+/**
+ * Conservative upper bound on how many serialized JSON bytes `ops` can add to
+ * a store, inspecting only the incoming ops rather than cloning/stringifying
+ * the whole store. When `cachedBytes + opsMaxGrowth(ops) <= STORE_MAX_BYTES`,
+ * a store applies ops in place without deep-cloning or measuring it.
+ */
+export function opsMaxGrowth(ops: StoreOp[]): number {
+    let growth = 0;
+    for (const o of ops) {
+        if (o[0] !== "set") continue;
+        for (const seg of o[1]) {
+            if (typeof seg === "number") {
+                // sparse array write can pad `null,` (5 bytes) up to index
+                growth += Math.max(1, seg) * 5 + 4;
+            } else {
+                growth += seg.length + 6;
+            }
+        }
+        growth += jsonBytes(o[2]) + 2;
+    }
+    return growth;
+}
+
 export const jsonBytes = (v: unknown): number => {
     try {
         return JSON.stringify(v)?.length ?? 0;

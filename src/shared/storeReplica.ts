@@ -21,7 +21,7 @@
  */
 import { proxy, subscribe } from "valtio/vanilla";
 import type { Endpoint, Json, StoreOp, StorePersist } from "./wire";
-import { STORE_MAX_BYTES, applyOps, cloneJson, isPlainObject, jsonBytes, missingOps, overLimit, storeKey, withMissing } from "./storeOps";
+import { STORE_MAX_BYTES, applyOps, cloneJson, isPlainObject, jsonBytes, missingOps, opsMaxGrowth, overLimit, storeKey, withMissing } from "./storeOps";
 import { currentCall, currentPage, currentTab, noteRuleTabStore, RULES_PAGE, RULES_TAB } from "./currentPage";
 import { isLocalField, splitInitial, toJson, writeDiff, type Template } from "./storeView";
 
@@ -45,6 +45,8 @@ interface Replica {
     flushQueued: boolean;
     /** a change was reverted for size, and reported: until the store shrinks */
     overWarned?: boolean;
+    /** an upper bound on the view's JSON size, so a change is measured only near the cap; undefined: measure on the next change */
+    bytes?: number;
     /** `initial`'s fields, shown until the owner confirms the latest declare */
     fill: Json | null;
     declareGen: number;
@@ -110,6 +112,7 @@ export class ReplicaHub {
                 if (rep && rep.rev < snap.rev) {
                     rep.data = cloneJson(snap.data);
                     rep.rev = snap.rev;
+                    rep.bytes = undefined;
                     this.render(rep);
                 }
             }
@@ -376,17 +379,24 @@ export class ReplicaHub {
         if (!batch.length) return;
         const op = `${this.id}:${++this.seq}`;
         rep.pending.push({ op, ops: batch });
-        const view = this.view(rep);
-        const bytes = jsonBytes(view);
-        if (bytes > STORE_MAX_BYTES) {
-            rep.pending.pop();
-            // a store that keeps growing hits this on every change: say it once, until it shrinks
-            if (!rep.overWarned) this.opts.log?.(rep.s, `store "${rep.name}": ${overLimit(view)}. The change was reverted.`, "error");
-            rep.overWarned = true;
-            this.render(rep);
-            return;
+        const growth = opsMaxGrowth(batch);
+        if (rep.bytes !== undefined && rep.bytes + growth <= STORE_MAX_BYTES) rep.bytes += growth;
+        else {
+            // copying and measuring the whole store costs ~10 ms per MB: only when the bound gets near the cap
+            const view = this.view(rep);
+            const bytes = jsonBytes(view);
+            if (bytes > STORE_MAX_BYTES) {
+                rep.pending.pop();
+                // a store that keeps growing hits this on every change: say it once, until it shrinks
+                if (!rep.overWarned) this.opts.log?.(rep.s, `store "${rep.name}": ${overLimit(view)}. The change was reverted.`, "error");
+                rep.overWarned = true;
+                rep.bytes = undefined;
+                this.render(rep);
+                return;
+            }
+            rep.bytes = bytes;
+            if (bytes < STORE_MAX_BYTES * 0.9) rep.overWarned = false;
         }
-        if (bytes < STORE_MAX_BYTES * 0.9) rep.overWarned = false;
         this.ep?.push("store.set", { name: rep.name, op, ops: batch, ...pageOf(rep) }, rep.s);
         this.opts.onChange?.(rep.s, rep.name, rep.page);
     }
@@ -409,7 +419,10 @@ export class ReplicaHub {
             (res) => {
                 if (tok !== rep.syncTok || this.reps.get(keyOf(rep.s, rep.name, rep.page)) !== rep) return;
                 rep.syncing = false;
-                if (res.data !== undefined) rep.data = res.data;
+                if (res.data !== undefined) {
+                    rep.data = res.data;
+                    rep.bytes = undefined;
+                }
                 rep.rev = res.rev;
                 const done = new Set(res.ops);
                 rep.pending = rep.pending.filter((p) => !done.has(p.op));
@@ -430,9 +443,30 @@ export class ReplicaHub {
         const rep = this.reps.get(keyOf(s, a.name, a.page)) ?? (a.page ? this.pageReplica(s, a.name, a.page) : undefined);
         if (!rep || rep.rev < 0 || rep.syncing || a.rev <= rep.rev) return;
         if (a.rev > rep.rev + 1) return this.resync(rep, true);
+        const mine = rep.pending[0];
+        if (a.op && mine?.op === a.op && JSON.stringify(a.ops) === JSON.stringify(mine.ops)) {
+            // the owner confirmed this context's oldest change as sent: the view (data + pending) doesn't change
+            applyOps(rep.data, a.ops);
+            rep.rev = a.rev;
+            rep.pending.shift();
+            return;
+        }
+        if (rep.bytes !== undefined && !rep.pending.some((p) => p.op === a.op)) rep.bytes += opsMaxGrowth(a.ops);
         applyOps(rep.data, a.ops);
         rep.rev = a.rev;
         if (a.op) rep.pending = rep.pending.filter((p) => p.op !== a.op);
+        if (!rep.pending.length && !rep.batch.length && !rep.fill && !a.ops.some((o) => isLocalField(rep.proxy, String(o[1][0])))) {
+            // nothing local on top: the proxy shows `data`, so the same ops bring it up to date (no whole-store diff)
+            let applied: StoreOp[];
+            this.applying = true;
+            try {
+                applied = applyOps(rep.proxy as Json, a.ops.map((o) => (o[0] === "set" ? (["set", o[1], cloneJson(o[2])] as StoreOp) : o)));
+            } finally {
+                this.applying = false;
+            }
+            if (applied.length) this.opts.onChange?.(rep.s, rep.name, rep.page);
+            return;
+        }
         this.render(rep);
     }
 

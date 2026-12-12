@@ -21,7 +21,7 @@
  * `storeKey(name, page)` and never persisted (MV3: snapshots only).
  */
 import type { Endpoint, Json, StoreOp, StorePersist, StoreSnapshot } from "../../shared/wire";
-import { STORE_MAX_BYTES, type StoreScope, applyOps, badPath, badValue, cloneJson, isPlainObject, isTabScope, jsonBytes, jsonEqual, missingOps, persistedPart, splitStoreKey, storeKey, tabScopeId, tabScopeOfPage } from "../../shared/storeOps";
+import { STORE_MAX_BYTES, type StoreScope, applyOps, opsMaxGrowth, badPath, badValue, cloneJson, isPlainObject, isTabScope, jsonBytes, jsonEqual, missingOps, persistedPart, splitStoreKey, storeKey, tabScopeId, tabScopeOfPage } from "../../shared/storeOps";
 import { STORAGE_KEYS } from "../storageRegistry";
 
 export const STORE_KEY_PREFIX = "$store:";
@@ -64,29 +64,6 @@ export interface StoreOwnerDeps {
     ready?(): Promise<unknown>;
     persistDelayMs?: number;
     sessionDelayMs?: number;
-}
-
-/**
- * Conservative upper bound on how many serialized JSON bytes `ops` can add to
- * a store, inspecting only the incoming ops rather than cloning/stringifying
- * the whole store. When `cachedBytes + opsMaxGrowth(ops) <= STORE_MAX_BYTES`,
- * `set()` applies ops in place without deep-cloning the store.
- */
-function opsMaxGrowth(ops: StoreOp[]): number {
-    let growth = 0;
-    for (const o of ops) {
-        if (o[0] !== "set") continue;
-        for (const seg of o[1]) {
-            if (typeof seg === "number") {
-                // sparse array write can pad `null,` (5 bytes) up to index
-                growth += Math.max(1, seg) * 5 + 4;
-            } else {
-                growth += seg.length + 6;
-            }
-        }
-        growth += jsonBytes(o[2]) + 2;
-    }
-    return growth;
 }
 
 const sessionEntryKey = (scriptId: string, key: string): string => `${SESSION_PREFIX}${scriptId}.${key}`;
