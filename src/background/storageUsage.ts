@@ -6,7 +6,7 @@
  */
 import { listScripts, type Script } from "./engine/scriptStore";
 import { DATA_FILES_KEY, ensureDataFiles, localGet, type DataFile } from "./engine/dataFiles";
-import { listAllStores } from "./engine/stores";
+import { listAllStores, storeOwner } from "./engine/stores";
 import { all as snapshotsAll } from "./engine/snapshots";
 import * as storeDb from "./engine/storeDb";
 import { allLogs, clearLogHistory } from "./engine/logs";
@@ -22,7 +22,7 @@ import { cachedParses } from "../shared/scriptSource";
 import { cachedCodeOnly } from "../shared/codeScan";
 import { PACKAGE_MODULES_KEY, PACKAGE_TYPINGS_KEY, packageClosure, type PackageModules, type StoredTypings } from "../shared/packageImports";
 import { bundleOf, dataReader, scriptRoles } from "../shared/tweakBundle";
-import { STORE_WARN_BYTES, jsonBytes } from "../shared/storeOps";
+import { storeWarnBytes, jsonBytes } from "../shared/storeOps";
 import {
     STORAGE_KEYS,
     classifyLocalKey,
@@ -64,7 +64,7 @@ export interface TweakUsage {
     /** Direct footprint: code + files + disk stores + live stores + session snapshots/cache. */
     totalBytes: number;
     stores: { global: number; tab: number; page: number };
-    /** stores of STORE_WARN_BYTES or more, biggest first (a tab or page store: its biggest copy) */
+    /** stores of a quarter of the cap (storeWarnBytes) or more, biggest first (a tab or page store: its biggest copy) */
     bigStores?: { name: string; scope: "global" | "tab" | "page"; bytes: number }[];
 }
 
@@ -451,7 +451,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
         if (!g) continue;
         g.storeMemBytes += st.bytes;
         g.stores[st.scope]++;
-        if (st.bytes >= STORE_WARN_BYTES) {
+        if (st.bytes >= storeWarnBytes(storeOwner.maxBytes)) {
             const k = `${st.scriptId}\u0000${st.scope}\u0000${st.name}`;
             if ((g.bigStores.get(k)?.bytes ?? -1) < st.bytes) g.bigStores.set(k, { name: st.name, scope: st.scope, bytes: st.bytes });
         }

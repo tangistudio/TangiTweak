@@ -1,9 +1,9 @@
 /**
- * Store size warnings: after a tweak's store changes, its stores of
- * STORE_WARN_BYTES or more become Problems view warnings (one per store and
+ * Store size warnings: after a tweak's store changes, its stores of a
+ * quarter of the cap (storeWarnBytes) or more become Problems view warnings (one per store and
  * scope) and a Log line (once per store and level per worker start).
  */
-import { STORE_ALERT_BYTES, STORE_WARN_BYTES, storeSizeWarning, type StoreScope } from "../../shared/storeOps";
+import { storeAlertBytes, storeSizeWarning, storeWarnBytes, type StoreScope } from "../../shared/storeOps";
 
 export interface StoreSizeWatchDeps {
     largeStores(scriptId: string, min: number): { name: string; scope: StoreScope; bytes: number }[];
@@ -12,6 +12,8 @@ export interface StoreSizeWatchDeps {
     current(): Promise<Iterable<string>>;
     set(scriptId: string, warnings: string[]): void;
     log(scriptId: string, message: string): void;
+    /** the stores' size cap in bytes (Settings `storeCap`); absent: the default */
+    cap?(): number;
     delayMs?: number;
 }
 
@@ -30,14 +32,15 @@ export function watchStoreSizes(deps: StoreSizeWatchDeps): () => void {
 
     const check = (s: string) => {
         timers.delete(s);
-        const big = deps.largeStores(s, STORE_WARN_BYTES).sort((a, b) => b.bytes - a.bytes);
-        const msgs = big.map((b) => storeSizeWarning(b.name, b.scope, b.bytes)!);
+        const cap = deps.cap?.();
+        const big = deps.largeStores(s, storeWarnBytes(cap)).sort((a, b) => b.bytes - a.bytes);
+        const msgs = big.map((b) => storeSizeWarning(b.name, b.scope, b.bytes, cap)!);
         if (msgs.length || warned.has(s)) deps.set(s, msgs);
         if (msgs.length) warned.add(s);
         else warned.delete(s);
         big.forEach((b, i) => {
             const k = `${s}\u0000${b.scope}\u0000${b.name}`;
-            const level = b.bytes >= STORE_ALERT_BYTES ? 2 : 1;
+            const level = b.bytes >= storeAlertBytes(cap) ? 2 : 1;
             if ((logged.get(k) ?? 0) >= level) return;
             logged.set(k, level);
             deps.log(s, msgs[i]);
@@ -46,7 +49,7 @@ export function watchStoreSizes(deps: StoreSizeWatchDeps): () => void {
 
     const schedule = (s: string, bytes?: number) => {
         // `bytes` is an upper bound: under the threshold, nothing to check unless a warning may have to go
-        if (timers.has(s) || (bytes !== undefined && bytes < STORE_WARN_BYTES && !warned.has(s))) return;
+        if (timers.has(s) || (bytes !== undefined && bytes < storeWarnBytes(deps.cap?.()) && !warned.has(s))) return;
         timers.set(s, setTimeout(() => check(s), delay));
     };
     let loaded = false;

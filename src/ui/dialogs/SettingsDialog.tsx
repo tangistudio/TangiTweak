@@ -10,9 +10,9 @@ import { panel } from "../state/panel";
 import { saveTheme, type ThemePref } from "../theme";
 import { aboutText } from "../about";
 import { cleanFolderPath, copyPathHint, hostOs, type LaunchMode } from "../bundle";
-import { BODY_CAP_KEY, BODY_CAP_MAX, BODY_CAP_MIN, DEBUGGER_OVERLAYS_KEY, DEFAULT_BODY_CAP } from "../../shared/settingsJson";
+import { BODY_CAP_KEY, BODY_CAP_MAX, BODY_CAP_MIN, DEBUGGER_OVERLAYS_KEY, DEFAULT_BODY_CAP, DEFAULT_STORE_CAP, STORE_CAP_KEY, STORE_CAP_MAX, STORE_CAP_MIN } from "../../shared/settingsJson";
 import { DEFAULT_DATA_FOLDER } from "../../shared/tweakData";
-import { STORE_ALERT_BYTES, storeSizeWarning } from "../../shared/storeOps";
+import { storeAlertBytes, storeSizeWarning } from "../../shared/storeOps";
 import { Overlay, useControl, useFlash } from "./controls";
 import { toastsApi, type ToastPrefs, type ToastPrefsPatch } from "../lib/toastsApi";
 import { TOAST_POSITIONS } from "../../shared/toast";
@@ -491,6 +491,29 @@ function Network() {
     );
 }
 
+function StoreCap() {
+    const { storeCap } = useSnapshot(settings);
+    const cap = useControl<HTMLInputElement>(String(storeCap), (el) => {
+        const n = Math.max(STORE_CAP_MIN, Math.min(STORE_CAP_MAX, Math.round(Number(el.value)) || DEFAULT_STORE_CAP));
+        el.value = String(n);
+        settings.storeCap = n;
+        if (n === DEFAULT_STORE_CAP) chrome.storage.local.remove(STORE_CAP_KEY);
+        else chrome.storage.local.set({ [STORE_CAP_KEY]: n });
+    });
+    const bytes = storeCap * 1024 * 1024;
+    return (
+        <div className="setting">
+            <label className="setting-label" htmlFor="settings-store-cap">Store size limit</label>
+            <div className="setting-control">
+                <div className="setting-inline"><input id="settings-store-cap" ref={cap} type="number" min={STORE_CAP_MIN} max={STORE_CAP_MAX} step="1" title="Max MB of JSON in one tweak store" />{" "}<span className="muted">MB per store</span></div>
+                <p className="setting-help">
+                    How big one tweak.globalStore, tweak.tabStore or tweak.pageStore can grow ({STORE_CAP_MIN}–{STORE_CAP_MAX} MB); changes past it are refused. A store gets a warning at {formatBytes(bytes / 4)} and a red one at {formatBytes(storeAlertBytes(bytes))}. Every tab running the tweak keeps its own copy, so {storeCap} MB in 20 tabs can use {storeCap * 20} MB. tweak.siteStore stays at 1 MB.
+                </p>
+            </div>
+        </div>
+    );
+}
+
 type TweakSort = "total" | "name" | "code" | "files" | "stores" | "memory";
 
 const STORAGE_OVERVIEW_TIPS = {
@@ -731,6 +754,7 @@ function StorageMemory({ open }: { open: boolean }) {
     const [busy, setBusy] = useState<string | null>(null);
     const [error, setError] = useState("");
     const [tab, setTab] = useState<"global" | "tweaks" | "activity">("global");
+    const capBytes = useSnapshot(settings).storeCap * 1024 * 1024;
     const [sort, setSort] = useState<TweakSort>("total");
     const [actSort, setActSort] = useState<ActivitySort>("recent");
     const [filter, setFilter] = useState("");
@@ -838,6 +862,7 @@ function StorageMemory({ open }: { open: boolean }) {
                     </button>
                 </div>
             </div>
+            <StoreCap />
             {error && <p className="setting-help error">{error}</p>}
             {!report && !error && <p className="muted">Measuring storage and memory…</p>}
             {report && s && (
@@ -1038,7 +1063,7 @@ function StorageMemory({ open }: { open: boolean }) {
                                                       `Direct footprint is ${formatBytes(t.totalBytes)} (Code + Files + Disk stores + Runtime memory & session cache).` +
                                                       (t.sharedPackageCount ? ` Also references ${t.sharedPackageCount} shared npm ${t.sharedPackageCount === 1 ? "package" : "packages"} (${formatBytes(t.sharedPackageBytes)}, counted once under Global).` : "") +
                                                       "\n\nClick row to expand or collapse details.";
-                                            const bigLevel = !t.bigStores?.length ? "" : t.bigStores[0].bytes >= STORE_ALERT_BYTES ? " err" : " warn";
+                                            const bigLevel = !t.bigStores?.length ? "" : t.bigStores[0].bytes >= storeAlertBytes(capBytes) ? " err" : " warn";
                                             return (
                                                 <Fragment key={t.id}>
                                                     <tr className={`storage-tweak-row${openRow ? " open" : ""}${!t.enabled && t.id !== "__unbundled__" ? " off" : ""}`} onClick={() => setExpanded(openRow ? null : t.id)}>
@@ -1048,7 +1073,7 @@ function StorageMemory({ open }: { open: boolean }) {
                                                                 <span className="storage-tweak-label" title={rowTip}>{t.name}</span>
                                                                 {!t.enabled && t.id !== "__unbundled__" && <span className="storage-pill">off</span>}
                                                                 {bigLevel && (
-                                                                    <span className={`storage-pill${bigLevel}`} title={t.bigStores!.map((b) => storeSizeWarning(b.name, b.scope, b.bytes)).join("\n\n")}>
+                                                                    <span className={`storage-pill${bigLevel}`} title={t.bigStores!.map((b) => storeSizeWarning(b.name, b.scope, b.bytes, capBytes)).join("\n\n")}>
                                                                         {bigLevel === " err" ? "store near limit" : t.bigStores!.length === 1 ? "large store" : "large stores"}
                                                                     </span>
                                                                 )}
@@ -1075,8 +1100,8 @@ function StorageMemory({ open }: { open: boolean }) {
                                                                     <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.sharedNpm}>Shared npm cache</span>: <strong>{formatBytes(t.sharedPackageBytes)}</strong>{t.sharedPackageCount ? ` (${t.sharedPackageCount} pkg, shared)` : ""}</span>
                                                                 </div>
                                                                 {t.bigStores?.map((b) => (
-                                                                    <p key={`${b.scope}:${b.name}`} className={`storage-store-warning${b.bytes >= STORE_ALERT_BYTES ? " err" : " warn"}`}>
-                                                                        ⚠ {storeSizeWarning(b.name, b.scope, b.bytes)}
+                                                                    <p key={`${b.scope}:${b.name}`} className={`storage-store-warning${b.bytes >= storeAlertBytes(capBytes) ? " err" : " warn"}`}>
+                                                                        ⚠ {storeSizeWarning(b.name, b.scope, b.bytes, capBytes)}
                                                                     </p>
                                                                 ))}
                                                             </td>

@@ -21,7 +21,7 @@
  * `storeKey(name, page)` and never persisted (MV3: snapshots only).
  */
 import type { Endpoint, Json, StoreOp, StorePersist, StoreSnapshot } from "../../shared/wire";
-import { STORE_MAX_BYTES, type StoreScope, applyOps, opsMaxGrowth, badPath, badValue, cloneJson, isPlainObject, isTabScope, jsonBytes, jsonEqual, missingOps, persistedPart, splitStoreKey, storeKey, tabScopeId, tabScopeOfPage } from "../../shared/storeOps";
+import { STORE_CAP_MAX_BYTES, STORE_MAX_BYTES, type StoreScope, applyOps, overLimit, opsMaxGrowth, badPath, badValue, cloneJson, isPlainObject, isTabScope, jsonBytes, jsonEqual, missingOps, persistedPart, splitStoreKey, storeKey, tabScopeId, tabScopeOfPage } from "../../shared/storeOps";
 import { STORAGE_KEYS } from "../storageRegistry";
 
 export const STORE_KEY_PREFIX = "$store:";
@@ -139,8 +139,19 @@ export class StoreOwner {
     private readonly changeFns: ((s: string, name: string, page?: string, bytes?: number) => void)[] = [];
     private persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
     private sessionTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    private cap = STORE_MAX_BYTES;
 
     constructor(private readonly deps: StoreOwnerDeps) {}
+
+    /** the JSON size a store can grow to (Settings `storeCap`) */
+    get maxBytes(): number {
+        return this.cap;
+    }
+
+    /** a store already past a lowered cap keeps its data; it can shrink, not grow */
+    setMaxBytes(bytes: number): void {
+        this.cap = Math.min(STORE_CAP_MAX_BYTES, Math.max(1, bytes));
+    }
 
     private get logging(): boolean {
         return !!(this.deps.sessionLogGet && this.deps.sessionSetMany);
@@ -345,7 +356,7 @@ export class StoreOwner {
             const bad = badValue(nextData);
             if (bad) throw new Error(bad);
             const bytes = jsonBytes(nextData);
-            if (bytes > STORE_MAX_BYTES) throw new Error(`store exceeds ${STORE_MAX_BYTES / 1024 / 1024} MB`);
+            if (bytes > this.cap) throw new Error(`store is ${overLimit(nextData, this.cap)}`);
             if (pg && !this.alive(pg)) throw new Error("that tab's page is no longer open");
             const e = this.entry(scriptId, name, pg);
             const cur: Record<string, any> = isPlainObject(e.data) ? e.data : {};
@@ -655,7 +666,7 @@ export class StoreOwner {
         if (page && !this.alive(page)) return;
         const e = this.entry(s, name, page);
         if (typeof op !== "string" || e.ring.includes(op)) return;
-        const reject = (reason: string) => from.push("store.reject", { name, op, reason, ...(page ? { page } : {}) }, s);
+        const reject = (reason: string, max?: number) => from.push("store.reject", { name, op, reason, ...(max ? { max } : {}), ...(page ? { page } : {}) }, s);
         if (!Array.isArray(ops)) return reject("malformed ops");
         for (const o of ops) {
             if (!Array.isArray(o) || (o[0] !== "set" && o[0] !== "del")) return reject("malformed op");
@@ -663,13 +674,14 @@ export class StoreOwner {
             if (bad) return reject(bad);
         }
         const growth = opsMaxGrowth(ops);
-        if (e.bytes === undefined || e.opsSinceMeasure >= 64 || e.bytes + growth > STORE_MAX_BYTES) {
+        const cap = this.cap;
+        if (e.bytes === undefined || e.opsSinceMeasure >= 64 || e.bytes + growth > cap) {
             e.bytes = jsonBytes(e.data);
             e.opsSinceMeasure = 0;
         }
         let applied: StoreOp[];
         let bytes: number;
-        if (e.bytes + growth <= STORE_MAX_BYTES) {
+        if (e.bytes + growth <= cap) {
             applied = applyOps(e.data, ops);
             bytes = e.bytes + growth;
             e.bytes = bytes;
@@ -678,7 +690,8 @@ export class StoreOwner {
             const next = cloneJson(e.data);
             applied = applyOps(next, ops);
             bytes = jsonBytes(next);
-            if (bytes > STORE_MAX_BYTES) return reject(`over ${STORE_MAX_BYTES / 1024 / 1024} MB`);
+            // past the cap only if it grew: a store over a lowered cap can still be trimmed
+            if (bytes > cap && bytes > e.bytes) return reject(overLimit(next, cap), cap);
             e.data = next;
             e.bytes = bytes;
             e.opsSinceMeasure = 0;

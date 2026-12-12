@@ -8,6 +8,7 @@ import "../src/shared/transpile";
 import { compileScript } from "../src/shared/compile";
 import { withPage } from "../src/shared/currentPage";
 
+const MB = 1024 * 1024;
 const settle = async () => {
     for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
 };
@@ -170,6 +171,37 @@ describe("tweak.globalStore replica + owner", () => {
         a.entities = "y".repeat(1024 * 1024);
         await settle();
         expect(t.logs.filter((l) => /over 1 MB/.test(l))).toHaveLength(2);
+    });
+
+    it("follows the configured cap: grows up to it and refuses past it, once", async () => {
+        const t = setup();
+        t.owner.setMaxBytes(3 * MB);
+        const a = t.hub("a").hub.store("s1", "big", { blob: "" });
+        await settle();
+        a.blob = "x".repeat(2 * MB);
+        await settle();
+        expect(a.blob.length).toBe(2 * MB);
+        for (let i = 0; i < 3; i++) {
+            a.blob = "x".repeat(3 * MB + i);
+            await settle();
+        }
+        expect(a.blob.length).toBe(2 * MB);
+        expect(t.logs.filter((l) => /over/.test(l))).toEqual([`store "big": over 3 MB (blob 3072 KB). The change was reverted.`]);
+    });
+
+    it("a store over a lowered cap keeps its data and can shrink, not grow", async () => {
+        const t = setup();
+        t.owner.setMaxBytes(3 * MB);
+        const a = t.hub("a").hub.store("s1", "big", { blob: "x".repeat(2 * MB), n: 0 });
+        await settle();
+        t.owner.setMaxBytes(MB);
+        a.n = 100;
+        await settle();
+        expect(a.n).toBe(0);
+        expect(t.logs.join()).toMatch(/over 1 MB \(blob 2048 KB\)/);
+        a.blob = "x".repeat(1.5 * MB);
+        await settle();
+        expect(a.blob.length).toBe(1.5 * MB);
     });
 
     it("small changes to a big store don't copy the whole store, in the writing context or another", async () => {

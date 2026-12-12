@@ -11,7 +11,7 @@
  * They're never scripts, modules or data files, and tests never read them.
  */
 import { isParamDef, isParamGroup, isValidParamValue, paramDefault, resolveParamValues, type ParamTree } from "./scriptDef";
-import { badValue, isPlainObject, STORE_MAX_BYTES } from "./storeOps";
+import { badValue, capLabel, isPlainObject, STORE_CAP_MAX_BYTES } from "./storeOps";
 import { STORE_ID } from "./tweakApi";
 import { isLayer, LAYER_ORDER, type Layer } from "./route";
 
@@ -137,7 +137,8 @@ export function parseStoreFile(text: string): Record<string, any> {
     if (!isPlainObject(data)) throw new Error("a store file holds a JSON object");
     const bad = badValue(data);
     if (bad) throw new Error(bad);
-    if (text.length > STORE_MAX_BYTES * 2) throw new Error(`a store holds at most ${STORE_MAX_BYTES / 1024} kB`);
+    // the owner checks the configured cap; this only stops a file no cap allows
+    if (text.length > STORE_CAP_MAX_BYTES * 2) throw new Error(`a store holds at most ${capLabel(STORE_CAP_MAX_BYTES)}`);
     return data;
 }
 

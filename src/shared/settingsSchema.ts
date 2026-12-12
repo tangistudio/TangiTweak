@@ -2,7 +2,7 @@
  * JSON schemas for settings.json — used by Monaco's built-in JSON worker in
  * the Editor — and for a tweak's own data folder settings.json.
  */
-import { LOG_LEVELS, DEFAULT_LOG_CAP, DEFAULT_LOG_LEVEL, TEXT_TYPES_DESC, DEFAULT_BODY_CAP, BODY_CAP_MIN, BODY_CAP_MAX, DEBUGGER_OVERLAYS_DESC } from "./settingsJson";
+import { LOG_LEVELS, DEFAULT_LOG_CAP, DEFAULT_LOG_LEVEL, TEXT_TYPES_DESC, DEFAULT_BODY_CAP, BODY_CAP_MIN, BODY_CAP_MAX, DEBUGGER_OVERLAYS_DESC, DEFAULT_STORE_CAP, STORE_CAP_MIN, STORE_CAP_MAX, STORE_CAP_DESC } from "./settingsJson";
 import { DATA_FOLDER_DESC, DEFAULT_DATA_FOLDER } from "./tweakData";
 import { DEFAULT_TEXT_TYPES } from "./bodyKind";
 import { isParamDef, paramDefault, type ParamNode, type ParamTree } from "./scriptDef";
@@ -44,6 +44,13 @@ export const SETTINGS_SCHEMA = {
             maximum: BODY_CAP_MAX,
             default: DEFAULT_BODY_CAP,
             description: "Network view: kB of each request/response body kept; longer bodies are cut",
+        },
+        storeCap: {
+            type: "integer",
+            minimum: STORE_CAP_MIN,
+            maximum: STORE_CAP_MAX,
+            default: DEFAULT_STORE_CAP,
+            description: STORE_CAP_DESC,
         },
         dataFolder: {
             type: "string",
