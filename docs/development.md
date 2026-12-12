@@ -339,6 +339,66 @@ blocking `webRequest` on Chrome):
   page scripts may run before an onPage handler does. Fetch/XHR
   interception is unaffected.
 
+### onSite units, keys and optimized packages
+
+A tweak's onSite code is registered as **units**, each named by a key
+(`fk`), and the page hook runs units by key
+(`src/background/engine/bundleSnapshot.ts`, `src/shared/siteCode.ts`):
+
+| Unit | Key | Example |
+|---|---|---|
+| The tweak's own onSite code, or a library script it imports | `siteKey(name, src)`: name + content hash | `bonsai/index.tsx\0a91f…` |
+| One package version's modules, grouped | `packageKey` of each module: URL + hash | `https://unpkg.com/dayjs@1.11.13/dayjs.min.js\0c03e…` |
+
+- **Packages are held once.** `packageKey` is cached per module object
+  (a WeakMap that re-checks url and js), and the unit string per package
+  version is cached by its modules' keys, so tweaks that import the same
+  package version share one string, and rebuilds don't re-hash it. A
+  build evicts the units it no longer uses. Before, each tweak built its own
+  copy, and 1,378 package modules overflowed `siteKey`'s 500-entry hash
+  cache on every build. A realm reuses a package module while its key holds
+  (`makeLibRequire`, `src/shared/scriptImports.ts`).
+- **Registrations are compared by keys, not code.** `siteScriptSig()`
+  hashes a script's unit keys, and every registration ends with a
+  comment-only `// tt-sig:<hash>` entry, so `regHash`
+  (`src/background/userScripts.ts`) reads the hash back from Chrome's list
+  instead of hashing ~12 MB of code on every sync. A registration from an
+  older version has no such entry, differs, and is updated once.
+- **Development and optimized code** (`src/background/engine/bundleMode.ts`).
+  Optimized code is the same units with each package module minified by
+  terser (`src/shared/minifyModule.ts`: function names and the CommonJS
+  wrapper's parameters kept). The tweak's own code and library scripts are
+  never minified, so error lines and the debugger match the Editor.
+  - Each build reports each tweak's `devSig` (the identity of its
+    development code) to `observeSite`, which records since when it's been
+    unchanged (`ttBundleStable` in `chrome.storage.local`) and sets the
+    `ttBundleOptimize` alarm for when Auto's 30 minutes are up.
+  - Minifying runs in a worker (`src/background/minifierWorker.ts`; on
+    Chrome inside the offscreen document), one module at a time, resting
+    as long as each module took, so it uses at most half a core. Each
+    result is kept in IndexedDB (`tangitweak-minified`) by its module key:
+    a package version is minified once, for every tweak.
+  - When a tweak's modules are all done, the next build registers the
+    minified units. Each minified module's key gets `\0min` in its group's
+    key, so the hook loads them as new units and a page never mixes the two.
+  - The setting (`ttBundleMode`: a global mode and per-tweak overrides)
+    is read and written by the `getBundleModes`/`setBundleModes` messages;
+    the Editor's badge and **Settings → Optimized code** use them
+    (`src/ui/state/bundleModes.ts`). See
+    [Optimized code](editor.md#optimized-code) for what users see.
+
+  Measured (packages only, terser in the worker):
+
+  | Tweak | Development | Optimized | Time |
+  |---|---|---|---|
+  | tangiray | 2609 KB | 1079 KB | 1.6 s |
+  | jira-cherry | 4271 KB | 1963 KB | 2.2 s |
+  | bonsai | 358 KB | 173 KB | 0.2 s |
+
+  The minifier adds `minifier.js` (884 KB), loaded only by the worker.
+  There's no tree-shaking yet: each module is minified on its own, and
+  packages are converted to CommonJS when downloaded.
+
 Verify the MV3 bundle: `npx tsx test/mv3.e2e.ts` (SW registration, Editor,
 script save/list through the sandbox, settings.json, `page` interception,
 `debugger` `<script src>` interception incl. gzip, lazy chunks and reloads).

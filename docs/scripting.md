@@ -575,6 +575,12 @@ package that fails to download isn't an error until the package `require`s
 it at runtime, so optional dependencies don't break anything; saving the
 script tries it again.
 
+A package version is held once however many tweaks import it: five tweaks
+importing `dayjs@1.11.13` share one copy of its onSite code. Once a tweak
+stops changing, its package code is minified in the background, about
+half the size; your own code is never minified. See
+[Optimized code](editor.md#optimized-code) for the modes and their pros and cons.
+
 **Packages written for Node.js.** A package that `require`s a Node.js
 built-in (`events`, `buffer`, `node:events`, …) without depending on it
 itself gets the tweak's own dependency of that name. Add npm's browser

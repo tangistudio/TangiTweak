@@ -502,8 +502,9 @@ entry file on disk leaves its data folder alone. Clicking it reconnects when dis
 ## Appearance
 
 Settings (⚙ in the explorer header, or ⌘,) is split into Appearance,
-Synced folder, Tweaks, Import / Export, Local helper, Logging,
-Network, Advanced and About — pick one on the left to jump to it.
+Synced folder, Tweaks, [Optimized code](#optimized-code), Toasts,
+Import / Export, Local helper, Logging, Network, Storage & memory,
+Advanced and About — pick one on the left to jump to it.
 
 **Settings → Appearance → Theme** picks *System* (follows the OS), *Dark*
 or *Light*. It applies to the Editor (Code view included) and the popup.
@@ -516,6 +517,64 @@ strategy: every network handler names its own
 (`tweak.onRequest({ url, strategy: "helper" }, fn)`). There is no fallback
 either: a handler whose strategy isn't available doesn't run — the script
 gets a ⚠ and the Problems view a warning.
+
+## Optimized code
+
+A tweak's onSite code is its own code, the library scripts it imports and
+the [npm packages](scripting.md#npm-packages) it imports. The packages are
+most of it: 91% for TangiRay. **Optimized code** is the same tweak with
+each package module minified, so pages load about half as much:
+
+| Tweak | Development | Optimized | Minifying took |
+|---|---|---|---|
+| TangiRay | 2.6 MB | 1.1 MB (−59%) | about 2 s |
+| jira-cherry | 4.2 MB | 1.9 MB (−54%) | about 2 s |
+| bonsai | 358 KB | 173 KB (−52%) | 0.2 s |
+
+Your own code and library scripts always run as written, in both modes, so
+error lines and the debugger match the Editor.
+
+**Which one runs.** The badge next to the tweak's name in the editor
+toolbar says it, and its tooltip gives the sizes:
+
+- **Development**: e.g. "Auto optimizes it in 12 min if you don't change it."
+- **Optimizing 40%**: minifying in the background; pages keep the
+  development code until it's done.
+- **Optimized**: e.g. "2.6 MB → 1.1 MB (−59%)".
+
+A tweak whose onSite code imports no packages has no badge: there's
+nothing to optimize. Click the badge to open **Settings → Optimized code**.
+
+**Modes.** **Settings → Optimized code → onSite packages**:
+
+- **Auto** (the default) optimizes a tweak once its code hasn't changed for
+  30 minutes. Any edit (to the tweak, a library it imports or its
+  `package.json`) takes it back to development at once.
+- **Always development** never minifies.
+- **Always optimized** minifies as soon as it can. A module that isn't
+  minified yet (one you just added) runs as written until it is.
+
+The **Tweaks** table below it lists every enabled tweak with packages: what
+it runs, its package size (development → optimized) and a mode that
+overrides the global one for that tweak only. For example: keep Auto, but
+set the tweak you're debugging a package in to Always development.
+
+**Pros and cons** (the same table is in Settings):
+
+| | Development | Optimized |
+|---|---|---|
+| Package code pages load | As written. TangiRay: 2.6 MB | Minified, about half. TangiRay: 1.1 MB |
+| Your own code and libraries | As written | As written: error lines still match the Editor |
+| An error inside a package | Readable: `index.js:120 in render()` | Names kept, lines not: `index.js:1:48213 in render()` |
+| Stepping into a package in DevTools | Readable source | One long line: use DevTools' `{}` pretty-print |
+| Background work | None | Once per package version, in a worker, at most half a core. TangiRay: about 2 s |
+| After you edit a tweak | Runs the edit at once | Auto: back to development at once. Always optimized: new modules run as written until minified |
+| Disk | Nothing extra | The minified copies (TangiRay: 1.1 MB) |
+
+Minifying only shrinks each module: unused exports of a package aren't
+removed (no tree-shaking). A module the minifier can't parse runs as written.
+**Settings → Storage & memory** shows the minified copies as
+*Optimized package code*.
 
 ## About and diagnostics
 
