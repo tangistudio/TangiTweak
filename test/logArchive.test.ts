@@ -29,18 +29,23 @@ async function restart() {
 describe("saved log", () => {
     it("keeps the lines from before a crash or restart for the diagnostics report", async () => {
         const before = await restart();
-        before.logs.log(4, "[bonsai] froze here", "warn", "s1");
+        before.logs.log("[bonsai] froze here", { tabId: 4, level: "warn", scriptId: "s1" });
         before.archive.saveLine("debug", "[folderSync] reading 171 files");
         await before.archive.flushSaved();
 
         const after = await restart();
-        after.logs.log(4, "fresh line after restart", "info");
+        after.logs.log("fresh line after restart", { tabId: 4 });
         await after.archive.flushSaved();
         const md = await after.diagnostics.collectDiagnostics({ include: { sections: ["saved"], scripts: [] } });
         const saved = md.slice(md.indexOf("## Saved log (2 lines"));
-        expect(saved).toContain("WARN  tab=4 script=s1 [bonsai] froze here");
+        expect(saved).toContain("WARN  tab=4 tweakId=s1 [bonsai] froze here");
         expect(saved).toContain("DEBUG [folderSync] reading 171 files");
         expect(saved).not.toContain("fresh line after restart");
+        // the tab and tweak are fields, not text: the report can name and count them
+        expect((await after.archive.savedLines()).map((l) => [l.text, l.tags])).toEqual([
+            ["[bonsai] froze here", { tabId: 4, tweakId: "s1" }],
+            ["[folderSync] reading 171 files", undefined],
+        ]);
     });
 
     it("upgrades a saved log from before heartbeats, and hands the last heartbeat to the next background", async () => {

@@ -6,9 +6,9 @@
  */
 import { listScripts, loadAllParamValues } from "./engine/scriptStore";
 import { listAllStores } from "./engine/stores";
-import { allLogs } from "./engine/logs";
-import { getDebugBuffer } from "../shared/debugLog";
-import { savedLines } from "./logArchive";
+import { allLogs, type LogEntry } from "./engine/logs";
+import { getDebugBuffer, entryText, tagText, type DebugEntry, type LogTags } from "../shared/debugLog";
+import { savedLines, type SavedLine } from "./logArchive";
 import { isRecording, networkSnapshot } from "./network";
 import { getSettingsText } from "./settingsFile";
 import { perf } from "./perfMonitor";
@@ -59,6 +59,85 @@ export function problemsSection(groups: ProblemGroup[] | undefined): string[] {
 }
 
 const iso = (t: number) => new Date(t).toISOString();
+
+/** A report line's tags, the tweak named when the report may name it (`names`: the scripts in the report). */
+type Named = (t: LogTags | undefined) => LogTags;
+const namer =
+    (names: Map<string, string>): Named =>
+    (t) => {
+        if (!t) return {};
+        const name = t.tweakId && !t.tweak ? names.get(t.tweakId) : undefined;
+        return name ? { ...t, tweak: name } : t;
+    };
+
+export const logLineTags = (l: LogEntry): LogTags => ({ ...(l.tabId >= 0 ? { tabId: l.tabId } : {}), ...(l.scriptId ? { tweakId: l.scriptId } : {}), ...(l.requestId ? { requestId: l.requestId } : {}), ...l.tags });
+
+const lineText = (at: number, level: string, tags: LogTags, text: string) => {
+    const t = tagText(tags);
+    return `${iso(at)} ${level.toUpperCase().padEnd(5)} ${t ? `${t} ` : ""}${text}`;
+};
+
+interface Sliced {
+    at: number;
+    level: string;
+    tags: LogTags;
+}
+
+const shortUrl = (u: string) => {
+    try {
+        const x = new URL(u);
+        return x.host + (x.pathname.length > 40 ? x.pathname.slice(0, 40) + "…" : x.pathname);
+    } catch {
+        return u.slice(0, 60);
+    }
+};
+const cell = (v: string) => v.replace(/\|/g, "\\|");
+const upTo = (set: Set<string>, n: number) => [...set].slice(0, n).join(", ") + (set.size > n ? ` +${set.size - n}` : "");
+
+/**
+ * "By tab" and "By tweak": how many lines (and warnings, errors) each tab and
+ * each tweak has in the Log and Debug log, when, and on which pages / with
+ * which tweaks — where to look first. Grep the lines with `tab=N` or `tweak=…`.
+ */
+export function logSlices(rows: Sliced[]): string[] {
+    type Acc = { n: number; warn: number; error: number; first: number; last: number; a: Set<string>; b: Set<string> };
+    const add = (m: Map<string, Acc>, key: string, r: Sliced, a?: string, b?: string) => {
+        const x = m.get(key) ?? { n: 0, warn: 0, error: 0, first: r.at, last: r.at, a: new Set(), b: new Set() };
+        x.n++;
+        if (r.level === "warn") x.warn++;
+        if (r.level === "error") x.error++;
+        x.first = Math.min(x.first, r.at);
+        x.last = Math.max(x.last, r.at);
+        if (a) x.a.add(a);
+        if (b) x.b.add(b);
+        m.set(key, x);
+    };
+    const tabs = new Map<string, Acc>();
+    const tweaks = new Map<string, Acc>();
+    for (const r of rows) {
+        const tweak = r.tags.tweak ?? r.tags.tweakId;
+        if (r.tags.tabId !== undefined) add(tabs, String(r.tags.tabId), r, r.tags.url && shortUrl(r.tags.url), tweak);
+        if (tweak) add(tweaks, tweak, r, r.tags.tabId !== undefined ? String(r.tags.tabId) : undefined);
+    }
+    const time = (t: number) => iso(t).slice(11, 23);
+    const order = (m: Map<string, Acc>) => [...m].sort((x, y) => y[1].error - x[1].error || y[1].warn - x[1].warn || y[1].n - x[1].n);
+    const out: string[] = [];
+    out.push(`## Log by tab (${tabs.size})`, "");
+    if (tabs.size) {
+        out.push("| tab | lines | warn | error | first | last | pages | tweaks |", "|---|---|---|---|---|---|---|---|");
+        for (const [k, x] of order(tabs)) out.push(`| ${k} | ${x.n} | ${x.warn} | ${x.error} | ${time(x.first)} | ${time(x.last)} | ${cell(upTo(x.a, 3))} | ${cell(upTo(x.b, 5))} |`);
+    } else out.push("(no lines name a tab)");
+    out.push("", `## Log by tweak (${tweaks.size})`, "");
+    if (tweaks.size) {
+        out.push("| tweak | lines | warn | error | first | last | tabs |", "|---|---|---|---|---|---|---|");
+        for (const [k, x] of order(tweaks)) out.push(`| ${cell(k)} | ${x.n} | ${x.warn} | ${x.error} | ${time(x.first)} | ${time(x.last)} | ${cell(upTo(x.a, 8))} |`);
+    } else out.push("(no lines name a tweak)");
+    out.push("");
+    return out;
+}
+
+export const debugLine = (named: Named, d: DebugEntry) => lineText(d.at, d.level || "debug", named(d.tags), `[${d.src}] ${entryText(d)}`);
+export const savedLine = (named: Named, l: SavedLine) => lineText(l.at, l.level, named(l.tags), l.text);
 
 function fence(lang: string, text: string): string {
     const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((m) => m[0].length));
@@ -268,7 +347,7 @@ export async function collectDiagnostics(extra: DiagnosticsExtra = {}): Promise<
         [
             "TangiTweak is a browser extension that runs user TypeScript scripts (`tweak.onRequest({ url, strategy }, fn)`, `tweak.onResponseBody({ url, strategy }, fn)`, …) to intercept requests.",
             "Interception strategies: `page` (page fetch/XHR patch), `debugger` (chrome.debugger), `extension` (MV2 blocking webRequest), `helper` (local helper proxy).",
-            "Log view lines are per-tab (`tab=-1` = background/global); `[extension]` lines trace the extension strategy (onBeforeRequest → script decision → redirect/complete/FAILED/IGNORED).",
+            "Log lines start with what they are about: `tab=812 frame=0 doc=… tweak=\"Dark mode\" bundle=… op=reload#4 req=… url=…` (no `tab=`: background/global). `Log by tab` / `Log by tweak` count them: grep `tab=812` or `tweak=\"Dark mode\"` to follow one. Numbers come last as `key=value`. `[extension]` lines trace the extension strategy (onBeforeRequest → script decision → redirect/complete/FAILED/IGNORED).",
             "If a URL never appears in the Log view/debug log, the extension never saw that request. Debug-level lines are only produced when `logLevel: debug`.",
         ].join("\n")
     );
@@ -350,22 +429,27 @@ export async function collectDiagnostics(extra: DiagnosticsExtra = {}): Promise<
         }
         out.push("");
     }
+    // name only the tweaks whose code is in the report; the others stay ids
+    const named = namer(new Map(scripts.map((s) => [s.id, s.meta.name])));
+    if (has("log") || has("debug")) {
+        out.push(...logSlices([...(has("log") ? logs.map((l) => ({ at: l.at, level: l.level, tags: named(logLineTags(l)) })) : []), ...(has("debug") ? debug.map((d) => ({ at: d.at, level: d.level || "debug", tags: named(d.tags) })) : [])]));
+    }
     if (has("log")) {
         out.push(`## Log (${logs.length} lines)`);
         out.push("");
-        out.push(fence("text", logs.map((l) => `${iso(l.at)} ${l.level.toUpperCase().padEnd(5)} tab=${l.tabId}${l.scriptId ? ` script=${l.scriptId}` : ""} ${l.message}`).join("\n") || "(empty)"));
+        out.push(fence("text", logs.map((l) => lineText(l.at, l.level, named(logLineTags(l)), l.message)).join("\n") || "(empty)"));
         out.push("");
     }
     if (has("debug")) {
         out.push(`## Debug log (${debug.length} entries)`);
         out.push("");
-        out.push(fence("text", debug.map((d) => `${iso(d.at)} ${(d.level || "debug").toUpperCase().padEnd(5)} [${d.src}] ${d.msg}`).join("\n") || "(empty)"));
+        out.push(fence("text", debug.map((d) => debugLine(named, d)).join("\n") || "(empty)"));
         out.push("");
     }
     if (has("saved")) {
         out.push(`## Saved log (${saved.length} lines from before the extension last restarted or the browser crashed)`);
         out.push("");
-        out.push(fence("text", saved.map((l) => `${iso(l.at)} ${l.level.toUpperCase().padEnd(5)} ${l.text}`).join("\n") || "(empty)"));
+        out.push(fence("text", saved.map((l) => savedLine(named, l)).join("\n") || "(empty)"));
         out.push("");
     }
     if (has("network")) {
