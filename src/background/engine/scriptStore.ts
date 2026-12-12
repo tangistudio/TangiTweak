@@ -7,7 +7,7 @@ import { defaultMeta, type ResMeta } from "../../shared/metaParser";
 import { isLayer, type Layer, type ScriptLayers } from "../../shared/route";
 import { compileManyForStorage, SANDBOX_COMPILE_FAILED } from "../compileHost";
 import { ensurePackages, packageUrlsIn, prunePackages } from "./packageImports";
-import { dlogLevel } from "../../shared/debugLog";
+import { logger } from "../../shared/debugLog";
 import { clearScriptErrors, clearScriptTypeErrors, log } from "./logs";
 import { findParamDef, getParamAtPath, isValidParamValue, resolveParamValues, setParamAtPath, type ParamTree } from "../../shared/scriptDef";
 import { DATA_FILES_KEY, FOLDERS_KEY, MAX_DATA_FILE, localGet, setDataFilesSnapshot, type DataFile } from "./dataFiles";
@@ -302,7 +302,7 @@ async function saveScriptNow(partial: Pick<Script, "id" | "code"> & Partial<Scri
     // from compileHost — matched exactly: user compile errors carry stacks
     // that mention sandbox.js.)
     const rpcFailed = !compiled || compiled.error === SANDBOX_COMPILE_FAILED;
-    if (rpcFailed) dlogLevel("compile", "warn", `saveScript "${name ?? prev?.meta.name}": sandbox compile failed — keeping previous meta/paramDefs`);
+    if (rpcFailed) logger("compile", { tweak: name ?? prev?.meta.name, tweakId: partial.id }).warn(`saveScript "${name ?? prev?.meta.name}": sandbox compile failed — keeping previous meta/paramDefs`);
     const meta = rpcFailed ? prev?.meta ?? defaultMeta() : compiled.meta;
     if (name) meta.name = name;
     const script: Script = {
@@ -353,7 +353,7 @@ async function saveScriptNow(partial: Pick<Script, "id" | "code"> & Partial<Scri
         const all = Object.values(byId).map((x) => ({ id: x.id, name: x.meta.name, code: x.code }));
         for (const id of dependantsOf(script.meta.name, all)) if (id !== script.id) void clearScriptErrors(id);
     }
-    dlogLevel("compile", "debug", `timing: saved "${script.meta.name}" — ${Math.round(performance.now() - t0)} ms (compile ${Math.round(t1 - t0)}, ${importers.length} importer(s) ${Math.round(t2 - t1)})`);
+    logger("compile", { tweak: script.meta.name, tweakId: script.id }).debug(`timing: saved "${script.meta.name}" — ${Math.round(performance.now() - t0)} ms (compile ${Math.round(t1 - t0)}, ${importers.length} importer(s) ${Math.round(t2 - t1)})`);
     notify();
     return script;
 }
@@ -452,7 +452,7 @@ export function setEnabled(id: string, enabled: boolean): Promise<void> {
         const t2 = performance.now();
         await storageSet({ [STORE_KEY]: byId });
         const t3 = performance.now();
-        dlogLevel("scripts", "info", `"${prev.meta.name}" turned ${enabled ? "on" : "off"} (queued ${Math.round(t1 - t0)} ms, read ${Math.round(t2 - t1)} ms, write ${Math.round(t3 - t2)} ms)`);
+        logger("scripts", { tweak: prev.meta.name, tweakId: id }).info(`"${prev.meta.name}" turned ${enabled ? "on" : "off"} (queued ${Math.round(t1 - t0)} ms, read ${Math.round(t2 - t1)} ms, write ${Math.round(t3 - t2)} ms)`);
         notify();
     });
 }

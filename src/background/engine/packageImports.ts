@@ -15,7 +15,7 @@
  */
 import { transform } from "sucrase";
 import { importSpecs } from "../../shared/scriptImports";
-import { dlogLevel } from "../../shared/debugLog";
+import { dlogLevel, logger } from "../../shared/debugLog";
 import { beginBusy, whileBusy } from "./busy";
 import {
     PACKAGE_MODULES_KEY,
@@ -498,10 +498,10 @@ async function ensureUrls(tops: string[], opts?: { retry?: boolean }, fallbacks?
                         for (const m of Object.keys(own.modules)) stale.delete(m);
                         rebuildSnapshot();
                         failed.delete(u);
-                        dlogLevel("packages", "info", `downloaded ${u} (${Object.keys(own.modules).length} module(s), ${Date.now() - t0} ms)`);
+                        logger("packages", { url: u }).info(`downloaded ${u} (${Object.keys(own.modules).length} module(s), ${Date.now() - t0} ms)`);
                     } catch (e: any) {
                         failed.set(u, { reason: `download failed (${e?.message ?? e})`, at: Date.now() });
-                        dlogLevel("packages", "warn", `downloading ${u} failed: ${e?.message ?? e}`);
+                        logger("packages", { url: u }).warn(`downloading ${u} failed: ${e?.message ?? e}`);
                     } finally {
                         downloading.delete(u);
                     }
@@ -584,10 +584,10 @@ function ensureTypings(tops: string[]): void {
                 typings = { files: { ...typings.files, ...Object.fromEntries(files) }, tops: { ...typings.tops, [u]: [...files.keys()].sort() } };
                 changed = true;
                 typingsFailed.delete(u);
-                dlogLevel("packages", "debug", `typings for ${u}: ${files.size} file(s) — ${Date.now() - t0} ms`);
+                logger("packages", { url: u }).debug(`typings for ${u}: ${files.size} file(s) — ${Date.now() - t0} ms`);
             } catch (e: any) {
                 typingsFailed.set(u, { reason: String(e?.message ?? e), at: Date.now() });
-                dlogLevel("packages", "warn", `fetching the typings of ${u} failed: ${e?.message ?? e}`);
+                logger("packages", { url: u }).warn(`fetching the typings of ${u} failed: ${e?.message ?? e}`);
             }
         }
         if (changed) await storageSet({ [PACKAGE_TYPINGS_KEY]: { ...typings, v: TYPINGS_FORMAT } });
