@@ -16,6 +16,7 @@
 import { jsonEqual } from "../../shared/storeOps";
 import { STORAGE_KEYS } from "../storageRegistry";
 import { localGet } from "./dataFiles";
+import { logger } from "../../shared/debugLog";
 
 const DB = "tangitweak-stores";
 const KV = "kv";
@@ -121,7 +122,7 @@ export function backend(): Promise<StoreBackend> {
         } catch (e) {
             if (await moved()) throw e;
             d.close();
-            console.warn("[TangiTweak] tweak data stays in chrome.storage.local this run:", e);
+            logger("stores").warn("tweak data stays in chrome.storage.local this run: moving it to IndexedDB failed", { error: e });
             return "legacy";
         }
         db = d;

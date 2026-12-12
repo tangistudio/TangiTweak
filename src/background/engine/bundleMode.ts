@@ -22,7 +22,7 @@ import { STORAGE_KEYS } from "../storageRegistry";
 import { minifyInWorker, type MinifyResult } from "../minifierWorker";
 import { sandboxLink } from "../sandboxLink";
 import type { SiteScript } from "../userScripts";
-import { dlogLevel } from "../../shared/debugLog";
+import { logger } from "../../shared/debugLog";
 
 export type BundleMode = "auto" | "dev" | "optimized";
 
@@ -123,8 +123,8 @@ export function loadBundleModes(): Promise<void> {
                     c.continue();
                 };
             });
-        } catch (e: any) {
-            dlogLevel("pipeline", "warn", `optimized code: can't read saved modules (${e?.message || e})`);
+        } catch (e) {
+            logger("pipeline").warn("optimized code: can't read saved modules", { error: e });
         }
     })();
     return loading;
