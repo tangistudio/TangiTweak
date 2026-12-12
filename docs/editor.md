@@ -521,10 +521,18 @@ entry file on disk leaves its data folder alone. Clicking it reconnects when dis
 
 ## Appearance
 
-Settings (⚙ in the explorer header, or ⌘,) is split into Appearance,
-Synced folder, Tweaks, [Optimized code](#optimized-code), Toasts,
-Import / Export, Local helper, Logging, Network, Storage & memory,
-Advanced and About — pick one on the left to jump to it.
+Settings (⚙ in the explorer header, or ⌘,) groups its sections on the left;
+pick one to jump to it:
+
+| Group | Sections |
+|---|---|
+| General | Appearance, Toasts |
+| Tweaks | Tweak data (data folder, store size limit), [Optimized code](#optimized-code) |
+| Files | Synced folder, Import / Export |
+| Connections | Network (body capture, text body types), Local helper |
+| Troubleshooting | Logging, Debugging (overlays, editor tracing), Storage & memory |
+
+About comes last.
 
 **Settings → Appearance → Theme** picks *System* (follows the OS), *Dark*
 or *Light*. It applies to the Editor (Code view included) and the popup.
@@ -683,13 +691,13 @@ In the Editor it gets completions, hover descriptions and validation.
 }
 ```
 
-`debuggerFriendlyOverlays: true` is the **Overlays** setting:
+`debuggerFriendlyOverlays: true` is **Settings → Debugging → Overlays**:
 [every overlay and toast pane in the page](scripting.md#debugger-friendly-overlays),
 so debugger extensions like Playwriter don't remove them.
 
-`textTypes` has no control in Settings: edit it here. It lists the
-Content-Types `onResponseBody` gets as text and replaces the defaults
-([binary bodies](scripting.md#binary-bodies)).
+`textTypes` is **Settings → Network → Text body types**, one glob per line
+(e.g. `application/sql`). It lists the Content-Types `onResponseBody` gets
+as text and replaces the defaults ([binary bodies](scripting.md#binary-bodies)).
 
 ## A tweak's data folder
 
@@ -730,7 +738,7 @@ The data folder is yours, not the tweak's code: **Export Package…** and
 tests leave it out, **Export…** leaves it out unless you tick **Include my
 settings and saved data**, and installing or updating a tweak never takes a
 package's own data folder (or any dot folder) or touches yours.
-**Settings → Tweaks → Tweak data folder** names it (`dataFolder` in
+**Settings → Tweak data → Tweak data folder** names it (`dataFolder` in
 `settings.json`): one folder name of letters, digits, `.`, `-` and `_`,
 not `node_modules`. Changing it renames the folder in every tweak; it's
 refused when a tweak already has a file or folder at the new name.

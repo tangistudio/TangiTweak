@@ -22,7 +22,7 @@ const SETTINGS_SECTIONS: Record<string, string> = {
     "Import / Export": "settings-sec-io",
     "Local helper": "settings-sec-helper",
     Logging: "settings-sec-logging",
-    Advanced: "settings-sec-advanced",
+    Debugging: "settings-sec-debugging",
     About: "settings-sec-about",
 };
 /** The browser's settings page for this extension a message mentions ("chrome://extensions/?id=…"), or null. */

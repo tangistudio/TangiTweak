@@ -183,8 +183,8 @@ IndexedDB, reads it back and compares, marks the move done, and only then
 removes the old values. A move that stops part way is redone on the next
 start; if IndexedDB can't open, the old values stay in use.
 
-Size: a store holds at most the **Store size limit** (Settings → Storage &
-memory, `storeCap` in settings.json, 1 to 10 MB, default 1). The owner
+Size: a store holds at most the **Store size limit** (Settings → Tweak
+data, `storeCap` in settings.json, 1 to 10 MB, default 1). The owner
 enforces it; replicas only refuse above 10 MB and learn the configured limit
 from a `store.reject`. A store over a quarter of the limit gets a warning in
 Settings, Problems and the Log, and turns red at three quarters (default: 256 KB and 768 KB; at 4 MB: 1 MB and 3 MB). Lowering the

@@ -24,26 +24,21 @@ import { explorer } from "../state/explorer";
 import { bundleBadge, bundleView, saveBundleModes, watchBundleModes, withTweakMode } from "../state/bundleModes";
 import type { BundleMode } from "../../background/engine/bundleMode";
 
-const SECTIONS: [string, string][] = [
-    ["settings-sec-appearance", "Appearance"],
-    ["settings-sec-folder", "Synced folder"],
-    ["settings-sec-tweaks", "Tweaks"],
-    ["settings-sec-code", "Optimized code"],
-    ["settings-sec-toasts", "Toasts"],
-    ["settings-sec-io", "Import / Export"],
-    ["settings-sec-helper", "Local helper"],
-    ["settings-sec-logging", "Logging"],
-    ["settings-sec-network", "Network"],
-    ["settings-sec-storage", "Storage & memory"],
-    ["settings-sec-advanced", "Advanced"],
-    ["settings-sec-about", "About"],
+/** the nav: groups of sections, in the body's order ("" = no heading) */
+const GROUPS: [string, [string, string][]][] = [
+    ["General", [["settings-sec-appearance", "Appearance"], ["settings-sec-toasts", "Toasts"]]],
+    ["Tweaks", [["settings-sec-tweaks", "Tweak data"], ["settings-sec-code", "Optimized code"]]],
+    ["Files", [["settings-sec-folder", "Synced folder"], ["settings-sec-io", "Import / Export"]]],
+    ["Connections", [["settings-sec-network", "Network"], ["settings-sec-helper", "Local helper"]]],
+    ["Troubleshooting", [["settings-sec-logging", "Logging"], ["settings-sec-debugging", "Debugging"], ["settings-sec-storage", "Storage & memory"]]],
+    ["", [["settings-sec-about", "About"]]],
 ];
 
 /** ⌘, — the Settings dialog. */
 export function SettingsDialog() {
     const snap = useSnapshot(dialogs);
     const body = useRef<HTMLDivElement>(null);
-    const [active, setActive] = useState(SECTIONS[0][0]);
+    const [active, setActive] = useState(GROUPS[0][1][0][0]);
     const show = (id: string): void => {
         document.getElementById(id)?.scrollIntoView({ block: "start" });
         setActive(id);
@@ -70,19 +65,21 @@ export function SettingsDialog() {
                 <div className="dialog-head"><h2>Settings</h2><button className="btn-close" data-close="">✕</button></div>
                 <div className="settings-layout">
                     <nav className="settings-nav" aria-label="Settings sections">
-                        {SECTIONS.map(([id, label], i) => (
-                            <Fragment key={id}>
-                                {i > 0 && " "}
-                                <button data-settings-nav={id} className={active === id ? "active" : undefined} onClick={() => show(id)}>{label}</button>
-                            </Fragment>
+                        {GROUPS.map(([group, sections]) => (
+                            <div className="settings-nav-group" key={group || "end"}>
+                                {group && <span className="settings-nav-head">{group}</span>}
+                                {sections.map(([id, label]) => (
+                                    <button key={id} data-settings-nav={id} className={active === id ? "active" : undefined} onClick={() => show(id)}>{label}</button>
+                                ))}
+                            </div>
                         ))}
                     </nav>
                     <div className="dialog-body settings-body" ref={body} onScroll={onScroll}>
                         <Appearance />
-                        <SyncedFolder />
-                        <Tweaks />
-                        <OptimizedCode open={snap.settings} />
                         <Toasts open={snap.settings} />
+                        <TweakData />
+                        <OptimizedCode open={snap.settings} />
+                        <SyncedFolder />
                         <section id="settings-sec-io" className="settings-section">
                             <h3>Import / Export</h3>
                             <div className="setting">
@@ -93,11 +90,11 @@ export function SettingsDialog() {
                                 </div>
                             </div>
                         </section>
+                        <Network />
                         <LocalHelper />
                         <Logging />
-                        <Network />
+                        <Debugging />
                         <StorageMemory open={snap.settings} />
-                        <Advanced />
                         <About />
                     </div>
                 </div>
@@ -342,13 +339,8 @@ function Logging() {
     );
 }
 
-function Tweaks() {
-    const { dataFolder, debuggerOverlays } = useSnapshot(settings);
-    const debugSafe = useControl<HTMLInputElement>(debuggerOverlays, (el) => {
-        settings.debuggerOverlays = el.checked;
-        if (el.checked) chrome.storage.local.set({ [DEBUGGER_OVERLAYS_KEY]: true });
-        else chrome.storage.local.remove(DEBUGGER_OVERLAYS_KEY);
-    });
+function TweakData() {
+    const { dataFolder } = useSnapshot(settings);
     const [error, setError] = useState("");
     const input = useControl<HTMLInputElement>(dataFolder, (el) => {
         const name = el.value.trim();
@@ -359,7 +351,7 @@ function Tweaks() {
     });
     return (
         <section id="settings-sec-tweaks" className="settings-section">
-            <h3>Tweaks</h3>
+            <h3>Tweak data</h3>
             <div className="setting">
                 <label className="setting-label" htmlFor="settings-data-folder">Tweak data folder</label>
                 <div className="setting-control">
@@ -368,6 +360,23 @@ function Tweaks() {
                     <p className="setting-help">The folder inside each tweak that holds its settings (enable switch, changed params) and saved stores. It isn't code: builds, tests and exports leave it out. Renaming it renames it in every tweak.</p>
                 </div>
             </div>
+            <StoreCap />
+        </section>
+    );
+}
+
+/** settings that make TangiTweak easier to debug */
+function Debugging() {
+    const { monacoVerbose, debuggerOverlays } = useSnapshot(settings);
+    const verbose = useControl<HTMLInputElement>(monacoVerbose, (el) => actions.setMonacoVerbose(el.checked));
+    const debugSafe = useControl<HTMLInputElement>(debuggerOverlays, (el) => {
+        settings.debuggerOverlays = el.checked;
+        if (el.checked) chrome.storage.local.set({ [DEBUGGER_OVERLAYS_KEY]: true });
+        else chrome.storage.local.remove(DEBUGGER_OVERLAYS_KEY);
+    });
+    return (
+        <section id="settings-sec-debugging" className="settings-section">
+            <h3>Debugging</h3>
             <div className="setting">
                 <span className="setting-label">Overlays</span>
                 <div className="setting-control">
@@ -381,6 +390,13 @@ function Tweaks() {
                         <br />
                         On Chrome MV3 this needs user scripts on.
                     </p>
+                </div>
+            </div>
+            <div className="setting">
+                <span className="setting-label">Editor tracing</span>
+                <div className="setting-control">
+                    <label className="setting-check"><input id="settings-monaco-verbose" ref={verbose} type="checkbox" /> Verbose Monaco logging</label>
+                    <p className="setting-help">Logs navigation, definition lookups and key/mouse triggers to the Log panel.</p>
                 </div>
             </div>
         </section>
@@ -1002,7 +1018,6 @@ function StorageMemory({ open }: { open: boolean }) {
                     </button>
                 </div>
             </div>
-            <StoreCap />
             {error && <p className="setting-help error">{error}</p>}
             {!report && !error && <p className="muted">Measuring storage and memory…</p>}
             {report && s && (
@@ -1259,23 +1274,6 @@ function StorageMemory({ open }: { open: boolean }) {
                     {tab === "global" && <p className="setting-help">Hover any underlined label for a plain-English explanation of what it stores.</p>}
                 </>
             )}
-        </section>
-    );
-}
-
-function Advanced() {
-    const { monacoVerbose } = useSnapshot(settings);
-    const verbose = useControl<HTMLInputElement>(monacoVerbose, (el) => actions.setMonacoVerbose(el.checked));
-    return (
-        <section id="settings-sec-advanced" className="settings-section">
-            <h3>Advanced</h3>
-            <div className="setting">
-                <span className="setting-label">Editor tracing</span>
-                <div className="setting-control">
-                    <label className="setting-check"><input id="settings-monaco-verbose" ref={verbose} type="checkbox" /> Verbose Monaco logging</label>
-                    <p className="setting-help">Logs navigation, definition lookups and key/mouse triggers to the Log panel.</p>
-                </div>
-            </div>
         </section>
     );
 }

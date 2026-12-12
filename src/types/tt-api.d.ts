@@ -353,7 +353,7 @@ declare namespace TangiTweak {
          * external debugger extensions (such as Playwriter) can attach without
          * removing the overlay. Requires Chrome user scripts on MV3.
          *
-         * The "Debugger-friendly overlays" setting (Settings → Overlays) turns
+         * The "Debugger-friendly overlays" setting (Settings → Debugging) turns
          * this on for every `onOverlay` and toast pane. It doesn't change
          * `tweak.site`.
          *

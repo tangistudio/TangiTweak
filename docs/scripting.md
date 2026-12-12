@@ -719,7 +719,7 @@ tweak.onRequest({ url: "*://api.example.com/*", strategy: "helper" }, (ctx) => {
   `initial` only adds fields that are missing, so you can add fields
   without losing data.
 - **Values.** JSON only — objects, arrays, strings, numbers, booleans,
-  `null` — at most 1 MB per store, or what **Settings → Storage & memory →
+  `null` — at most 1 MB per store, or what **Settings → Tweak data →
   Store size limit** says (`storeCap` in settings.json, up to 10 MB). A
   change that breaks this is undone and logged. From a quarter of the limit
   the Problems view and the Log warn about the store (from three quarters,
@@ -1887,7 +1887,7 @@ tweak.onOverlay("*://app.example.com/*", async () => {
 
 ### Debugger-friendly overlays
 
-**Settings → Overlays → Debugger-friendly overlays** (off by default,
+**Settings → Debugging → Debugger-friendly overlays** (off by default,
 `"debuggerFriendlyOverlays": true` in [settings.json](editor.md#settingsjson))
 does this for every tweak at once, so you can use Playwriter on any tab:
 
