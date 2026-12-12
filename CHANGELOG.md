@@ -19,6 +19,7 @@ its section below.
 ### Changed
 
 - **Saving a big store is much faster.** Persistent stores and `tweak.kv` now live in the extension's IndexedDB, one record per key, instead of one JSON value per tweak in `chrome.storage.local`. A change to one key of a 1 MB store used to rewrite the whole 1 MB (about 95 ms); now it writes just that key (about 0.2 ms). Existing data moves over by itself on first start, and nothing changes in the tweak API. If you go back to an older version afterwards, it won't see data saved by this one.
+- **Changing a big store in a tab no longer slows the page.** Each change used to copy and compare the whole store, twice; at 0.9 MB that took about 40 ms per change. Now it takes about 0.1 ms, whatever the store's size.
 - **Busy tab and page stores write far less to disk.** Their snapshots, which let them survive the background going to sleep, now save only the changes since the last one, with a full copy once a minute. A 1 MB tab store changed every second used to write about 40 MB a minute; now it writes about 1 MB.
 
 ### Fixed
