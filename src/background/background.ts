@@ -16,6 +16,7 @@ import * as folderSync from "./folderSync";
 import { addNetworkCountsPort, addNetworkPort } from "./network";
 import { collectDiagnostics } from "./diagnostics";
 import { cleanupStorage, collectStorageUsage, type CleanupAction } from "./storageUsage";
+import { bundleStatuses, getBundleModeSettings, setBundleModeSettings } from "./engine/bundleMode";
 import { collectPageMetrics } from "./pageMetricsCollector";
 import { clearSaved, lastHeartbeat, saveHeartbeat, saveLine, startedAt } from "./logArchive";
 import { getSettingsText, applySettingsText, applySettingsDoc } from "./settingsFile";
@@ -273,6 +274,18 @@ chrome.runtime.onMessage.addListener((msg: any, sender, sendResponse) => {
                 perf.message("getStorageUsage", Date.now() - t0);
                 sendResponse({ report });
             })
+            .catch((e) => sendResponse({ error: String(e?.message || e) }));
+        return true;
+    }
+    if (msg && msg.type === "getBundleModes") {
+        void getBundleModeSettings()
+            .then((settings) => sendResponse({ settings, statuses: bundleStatuses() }))
+            .catch((e) => sendResponse({ error: String(e?.message || e) }));
+        return true;
+    }
+    if (msg && msg.type === "setBundleModes" && msg.settings && typeof msg.settings === "object") {
+        void setBundleModeSettings(msg.settings)
+            .then(() => sendResponse({}))
             .catch((e) => sendResponse({ error: String(e?.message || e) }));
         return true;
     }

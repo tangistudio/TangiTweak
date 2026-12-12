@@ -18,11 +18,15 @@ import { TOAST_POSITIONS } from "../../shared/toast";
 import { formatBytes } from "../network/netFormat";
 import type { CleanupAction, HeapUsage, StorageUsageReport, TweakUsage, UsageBucket } from "../../background/storageUsage";
 import { formatMs, type PageMetricsReport, type TweakPageMetrics } from "../../shared/pageMetrics";
+import { explorer } from "../state/explorer";
+import { bundleBadge, bundleView, saveBundleModes, watchBundleModes, withTweakMode } from "../state/bundleModes";
+import type { BundleMode } from "../../background/engine/bundleMode";
 
 const SECTIONS: [string, string][] = [
     ["settings-sec-appearance", "Appearance"],
     ["settings-sec-folder", "Synced folder"],
     ["settings-sec-tweaks", "Tweaks"],
+    ["settings-sec-code", "Optimized code"],
     ["settings-sec-toasts", "Toasts"],
     ["settings-sec-io", "Import / Export"],
     ["settings-sec-helper", "Local helper"],
@@ -75,6 +79,7 @@ export function SettingsDialog() {
                         <Appearance />
                         <SyncedFolder />
                         <Tweaks />
+                        <OptimizedCode open={snap.settings} />
                         <Toasts open={snap.settings} />
                         <section id="settings-sec-io" className="settings-section">
                             <h3>Import / Export</h3>
@@ -380,6 +385,110 @@ function Tweaks() {
     );
 }
 
+/** development vs optimized, side by side: each row's example is a measured tweak (TangiRay, 389 package modules) */
+const CODE_COMPARE: [string, string, string][] = [
+    ["Package code pages load", "As written. TangiRay: 2.6 MB", "Minified, about half. TangiRay: 1.1 MB"],
+    ["Your own code and libraries", "As written", "As written: error lines still match the Editor"],
+    ["An error inside a package", "Readable: index.js:120 in render()", "Names kept, lines not: index.js:1:48213 in render()"],
+    ["Stepping into a package in DevTools", "Readable source", "One long line: use DevTools' {} pretty-print"],
+    ["Background work", "None", "Once per package version, in a worker, at most half a core. TangiRay: about 2 s"],
+    ["After you edit a tweak", "Runs the edit at once", "Auto: back to development at once. Always optimized: new modules run as written until minified"],
+    ["Disk", "Nothing extra", "The minified copies (TangiRay: 1.1 MB)"],
+];
+
+const MODE_NAMES: Record<BundleMode, string> = { auto: "Auto", dev: "Always development", optimized: "Always optimized" };
+
+/** Optimized code: which code tweaks' onSite pages run (background/engine/bundleMode.ts) */
+function OptimizedCode({ open }: { open: boolean }) {
+    const b = useSnapshot(bundleView);
+    const { scripts } = useSnapshot(explorer);
+    useEffect(() => (open ? watchBundleModes() : undefined), [open]);
+    const settings = b.settings;
+    const now = Date.now();
+    const names = new Map(scripts.map((s) => [s.id, s.meta.name]));
+    const rows = Object.entries(b.statuses)
+        .filter(([, st]) => st.modules > 0)
+        .map(([id, st]) => ({ id, st, name: names.get(id) ?? id }))
+        .sort((x, y) => x.name.localeCompare(y.name));
+    return (
+        <section id="settings-sec-code" className="settings-section">
+            <h3>Optimized code</h3>
+            {b.error && <p className="setting-help error">{b.error}</p>}
+            <div className="setting">
+                <label className="setting-label" htmlFor="settings-bundle-mode">onSite packages</label>
+                <div className="setting-control">
+                    <select
+                        id="settings-bundle-mode"
+                        value={settings?.mode ?? "auto"}
+                        disabled={!settings}
+                        onChange={(e) => settings && void saveBundleModes({ ...settings, mode: e.target.value as BundleMode })}
+                    >
+                        <option value="auto">Auto: optimize after 30 minutes without changes (recommended)</option>
+                        <option value="dev">Always development</option>
+                        <option value="optimized">Always optimized</option>
+                    </select>
+                    <p className="setting-help">
+                        Optimized code is a tweak&apos;s npm packages minified, so pages load less code. Your own code and library scripts always run as written.
+                        <br />
+                        Auto keeps the code you&apos;re working on readable and optimizes a tweak once you leave it alone. Any edit takes it back to development at once.
+                    </p>
+                    <table className="storage-table bundle-compare" id="settings-bundle-compare">
+                        <thead>
+                            <tr><th /><th>Development</th><th>Optimized</th></tr>
+                        </thead>
+                        <tbody>
+                            {CODE_COMPARE.map(([what, dev, opt]) => (
+                                <tr key={what}><th scope="row">{what}</th><td>{dev}</td><td>{opt}</td></tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <div className="setting">
+                <span className="setting-label">Tweaks</span>
+                <div className="setting-control">
+                    {!rows.length ? (
+                        <p className="muted">No enabled tweak&apos;s onSite code imports npm packages: there&apos;s nothing to optimize.</p>
+                    ) : (
+                        <table className="storage-table" id="settings-bundle-tweaks">
+                            <thead>
+                                <tr><th>Tweak</th><th>Runs</th><th className="num">Packages</th><th>Mode</th></tr>
+                            </thead>
+                            <tbody>
+                                {rows.map(({ id, st, name }) => {
+                                    const badge = bundleBadge(st, now)!;
+                                    const own = settings?.tweaks?.[id] ?? "follow";
+                                    return (
+                                        <tr key={id} data-tweak={id}>
+                                            <td>{name}</td>
+                                            <td><span className="bundle-badge" data-state={badge.state} title={badge.title}>{badge.label}</span></td>
+                                            <td className="num mono" title={`${st.modules} modules; ${st.done} minified or kept as written`}>
+                                                {st.state === "optimized" ? `${formatBytes(st.devBytes)} → ${formatBytes(st.optimizedBytes)}` : formatBytes(st.devBytes)}
+                                            </td>
+                                            <td>
+                                                <select
+                                                    aria-label={`${name}: mode`}
+                                                    value={own}
+                                                    disabled={!settings}
+                                                    onChange={(e) => settings && void saveBundleModes(withTweakMode(settings, id, e.target.value as "follow" | "dev" | "optimized"))}
+                                                >
+                                                    <option value="follow">{settings ? `Like the setting (${MODE_NAMES[settings.mode]})` : "Like the setting"}</option>
+                                                    <option value="dev">Always development</option>
+                                                    <option value="optimized">Always optimized</option>
+                                                </select>
+                                            </td>
+                                        </tr>
+                                    );
+                                })}
+                            </tbody>
+                        </table>
+                    )}
+                </div>
+            </div>
+        </section>
+    );
+}
+
 const CORNER_NAMES: Record<string, string> = {
     "top-left": "Top left",
     "top-center": "Top center",
@@ -605,6 +714,10 @@ const STORAGE_BUCKET_TIPS: Record<string, string> = {
         "onSite code (RAM)\n\n" +
         "The page code of every enabled tweak that uses onSite (its own code plus the libraries and npm packages it imports), kept to register with Chrome.\n\n" +
         "Each package version a tweak imports is one unit, held once however many tweaks import the same parts of it.",
+    minifiedCode:
+        "Optimized package code (RAM)\n\n" +
+        "The minified copies of package modules that optimized tweaks run (Settings → Optimized code). Each module version is minified once and also kept on disk, so a restart doesn't minify it again.\n\n" +
+        "Example: a tweak whose packages are 2.6 MB as written holds about 1.1 MB here.",
     reloadSignatures:
         "Reload change signatures (RAM)\n\n" +
         "A snapshot of what the last reload pushed to Chrome, compared on the next reload to skip anything that didn't change. It names onSite code by hash, so it stays small however big that code is.",

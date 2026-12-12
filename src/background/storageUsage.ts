@@ -15,6 +15,7 @@ import { clearNetwork, networkSnapshot } from "./network";
 import { clearAnalyzeCache } from "./compileHost";
 import { loadedPackages, packageUrlsIn, prunePackages } from "./engine/packageImports";
 import { reloadSignatures } from "./engine/pipeline";
+import { minifiedHeld } from "./engine/bundleMode";
 import { wantedSite } from "./userScripts";
 import { loadedSupportFiles } from "./folderSync/supportFiles";
 import { cachedParses } from "../shared/scriptSource";
@@ -217,6 +218,7 @@ async function engineCaches(): Promise<UsageBucket[]> {
     // a package's unit is one string however many tweaks register it
     const units = new Set(site.flatMap((s) => s.units));
     const unitBytes = [...units].reduce((n, u) => n + strBytes(u), 0);
+    const min = minifiedHeld();
     const pkgs = loadedPackages();
     const modCount = Object.keys(pkgs.modules).length;
     const typCount = Object.keys(pkgs.typings).length;
@@ -226,6 +228,7 @@ async function engineCaches(): Promise<UsageBucket[]> {
         { id: "parseCache", label: "Parsed script ASTs", bytes: nodes * AST_NODE_BYTES + esmBytes, count: parses, detail: `${plural(parses, "source")}, ${nodes.toLocaleString("en-US")} nodes` },
         { id: "codeScanCache", label: "Code scan cache", bytes: heldStringBytes(scans), count: scans.length, detail: plural(scans.length, "source") },
         { id: "onSiteCode", label: "onSite code", bytes: unitBytes, count: site.length, detail: `${plural(site.length, "script")}, ${plural(units.size, "unit")}` },
+        { id: "minifiedCode", label: "Optimized package code", bytes: min.reduce((n, b) => n + strBytes(b), 0), count: min.length, detail: plural(min.length, "minified module") },
         { id: "reloadSignatures", label: "Reload change signatures", bytes: heldStringBytes(reloadSignatures()), detail: "the last reload's" },
         { id: "packagesInMemory", label: "Package code & typings", bytes: heldStringBytes(pkgs), count: modCount + typCount, detail: `${plural(modCount, "module")}, ${plural(typCount, "typing")}` },
         { id: "supportFiles", label: "SDK & built-in typings", bytes: heldStringBytes(support), count: supportCount, detail: support.length ? plural(supportCount, "file") : "not loaded" },

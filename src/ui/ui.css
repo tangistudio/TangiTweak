@@ -1016,6 +1016,14 @@ body.dock-dragging iframe, body.dock-dragging #monaco-host { pointer-events: non
 .storage-chev { color: var(--fg-dim); font-size: 10px; flex-shrink: 0; width: 10px; }
 .storage-tweak-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .storage-pill { font-size: 10px; padding: 0 5px; border-radius: 8px; border: 1px solid var(--border); color: var(--fg-dim); flex-shrink: 0; }
+.bundle-compare { margin: 8px 0 4px; }
+.bundle-compare th[scope="row"] { color: var(--fg); font-weight: 500; white-space: normal; border-bottom: none; }
+.bundle-compare td { padding: 4px 6px; vertical-align: top; color: var(--fg-dim); }
+.bundle-badge { flex: none; font: inherit; font-size: 11px; line-height: 15px; padding: 0 6px; border-radius: 8px; border: 1px solid var(--border); background: transparent; color: var(--fg-dim); white-space: nowrap; }
+button.bundle-badge { cursor: pointer; }
+button.bundle-badge:hover { background: var(--bg-hover); }
+.bundle-badge[data-state="optimizing"] { border-color: var(--accent); color: var(--accent); }
+.bundle-badge[data-state="optimized"] { border-color: var(--ok); color: var(--ok); }
 .storage-mini-bar { height: 3px; border-radius: 2px; background: var(--bg-sunk); margin-top: 3px; overflow: hidden; }
 .storage-mini-bar > span { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
 .storage-mini-bar > span.warn { background: var(--warn); }

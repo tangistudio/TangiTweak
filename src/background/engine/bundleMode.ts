@@ -343,6 +343,9 @@ export function bundleStatuses(): Record<string, BundleStatus> {
     return out;
 }
 
+/** the minified bodies held in memory (Settings → Storage & memory) */
+export const minifiedHeld = (): string[] => [...minifiedBodies.values()];
+
 /** test reset */
 export function resetBundleModes(): void {
     settings = { mode: "auto" };

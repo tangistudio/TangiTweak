@@ -172,7 +172,7 @@ describe("storageUsage", () => {
         expect(row(after, "parseCache").bytes - row(before, "parseCache").bytes).toBeGreaterThanOrEqual(1600 * 150);
         expect(row(after, "codeScanCache").bytes - row(before, "codeScanCache").bytes).toBe(2 * "const π = 1;".length);
         const caches = after.global.filter((b) => b.kind === "cache");
-        expect(caches.map((b) => b.id)).toEqual(["parseCache", "codeScanCache", "onSiteCode", "reloadSignatures", "packagesInMemory", "supportFiles"]);
+        expect(caches.map((b) => b.id)).toEqual(["parseCache", "codeScanCache", "onSiteCode", "minifiedCode", "reloadSignatures", "packagesInMemory", "supportFiles"]);
         expect(after.summary.cacheBytes).toBe(caches.reduce((n, b) => n + b.bytes, 0));
     });
 

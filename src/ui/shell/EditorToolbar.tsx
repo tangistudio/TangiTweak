@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useSnapshot } from "valtio";
 import { flushSync } from "react-dom";
 import { currentSide } from "../panelDock";
@@ -7,6 +7,9 @@ import { settings } from "../state/settings";
 import { saveTitle, syncTitle, toolbar } from "../state/toolbar";
 import { launchAppName } from "../bundle";
 import { actions } from "./actions";
+import { explorer } from "../state/explorer";
+import { openSettings } from "../state/dialogs";
+import { bundleBadge, bundleView, refreshBundleModes, watchBundleModes } from "../state/bundleModes";
 
 const cls = (...names: (string | false | null | undefined)[]): string | undefined => names.filter(Boolean).join(" ") || undefined;
 
@@ -61,6 +64,8 @@ export function EditorToolbar() {
                 </span>
             )}
             {" "}
+            <BundleBadge saved={t.save.state === "saved"} />
+            {" "}
             <button id="btn-save" disabled={t.save.disabled} className={cls(t.save.dim && "dim")} data-state={t.save.state} title={saveTitle(t.save.state)} onClick={() => actions.save()}>
                 <span className="save-ind" aria-hidden="true" />
                 <span className="save-label">{t.save.state === "saved" ? "Saved" : t.save.state === "saving" ? "Saving…" : "Save"}</span>
@@ -109,6 +114,22 @@ export function EditorToolbar() {
                 </button>
             </span>
         </div>
+    );
+}
+
+/** which code the open tweak's pages run, development or optimized (state/bundleModes.ts); opens Settings → Optimized code */
+function BundleBadge({ saved }: { saved: boolean }) {
+    const { selectedId } = useSnapshot(explorer);
+    const b = useSnapshot(bundleView);
+    useEffect(() => watchBundleModes(), []);
+    // a save rebuilds the tweak: development again under Auto
+    useEffect(() => void (saved && setTimeout(() => void refreshBundleModes(), 500)), [saved, selectedId]);
+    const badge = bundleBadge(selectedId ? b.statuses[selectedId] : undefined, Date.now());
+    if (!badge) return null;
+    return (
+        <button id="bundle-mode" className="bundle-badge" data-state={badge.state} title={badge.title} onClick={() => openSettings("settings-sec-code")}>
+            {badge.label}
+        </button>
     );
 }
 
