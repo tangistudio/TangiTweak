@@ -204,7 +204,12 @@ at the right of the toolbar do the same.
   like the Network view's and a minimum-level menu. Lines from script code
   that runs on a page are tagged with where it ran (`overlay ›`,
   `isolated ›` or `page ›` — the page's own world, which includes `page`-strategy
-  handlers — and the page's host). Each view's filter sits
+  handlers — and the page's host). A line about a tab, tweak or operation
+  shows it as small chips after the message, e.g. `tab 812` `Dark mode`
+  `reload#4` (and `frame 3` for a subframe, or a synced file's name);
+  clicking a chip adds that filter (`tab:812`, `tweak:"Dark mode"`,
+  `op:reload#4`), and the page or request URL the line is about is a link
+  at its end. Each view's filter sits
   in the same place, the panel header next to the tabs, with its clear icon
   after it.
   URIs in log lines are links, whatever the scheme: `https:`, `chrome:`,
@@ -402,9 +407,24 @@ same syntax and **?** help — over log lines. A bare word (or `"phrase"`,
 `source` (script name or component, e.g. `pipeline`, `page`), `level`
 (`debug`, `info`, `warn`, `error`, or a comparison like `>=warn`), and
 `is:` `observed` (a handler ran without changing the request) / `link`
-(has a link). E.g. `level:>=warn -source:page`, `/timeout|refused/`,
-`is:observed source:myScript`. The level menu beside it still applies, so
-pick **Debug+** there to see `level:debug` lines.
+(has a link). Lines also carry what they are about, as fields:
+
+| Field | Matches | Example |
+|---|---|---|
+| `tab` | the tab id, exactly | `tab:812` |
+| `frame` | the frame id, exactly (`0` is the top frame) | `frame:0` |
+| `tweak` | the tweak's name or id | `tweak:"Dark mode"` |
+| `op` | one operation's lines (a bundle reload, a folder sync pass) | `op:reload#4`, `op:sync` |
+| `url` | part of the page or request URL | `url:mail.google.com` |
+| `file` | part of a synced file's path | `file:settings.json` |
+| `bundle` | the start of the page bundle's rev | `bundle:3f2a` |
+
+A line without that field never matches it, so `-tab:812` hides tab 812
+and keeps background lines that name no tab. E.g. `level:>=warn
+-source:page`, `/timeout|refused/`, `is:observed source:myScript`,
+`tab:812 tweak:"Dark mode" level:>=warn`, `op:reload#4`. The level menu
+beside it still applies, so pick **Debug+** there to see `level:debug`
+lines.
 
 ## Synced folder
 
@@ -538,7 +558,13 @@ Code view's F1 menu, and **Download diagnostics** at the right of the
 Log, Network and Problems panel header) downloads a Markdown report meant to be handed to a person
 or an LLM: environment, the Problems view's current problems, scripts,
 settings.json, recent log and network
-entries, and Editor state (theme, layout). It first opens a picker, like
+entries, and Editor state (theme, layout). Each log line starts with what
+it is about, e.g.
+`tab=812 frame=0 tweak="Dark mode" op="reload#4" url="https://mail.google.com/" [pipeline] getHookBundle responding  kb=41`
+(a line without `tab=` is from the background), and the **Log by tab** and
+**Log by tweak** tables count each tab's and tweak's lines, warnings and
+errors with their first and last time, busiest-with-errors first: search
+the report for `tab=812` or `tweak="Dark mode"` to follow one. It first opens a picker, like
 [Export…](#import--export)'s: every section and every script (under
 *Scripts*), all ticked — untick what shouldn't go in; the report says what
 was left out. With *Other installed extensions* ticked, **Download** asks for
