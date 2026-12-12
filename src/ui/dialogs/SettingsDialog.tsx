@@ -504,19 +504,21 @@ const STORAGE_OVERVIEW_TIPS = {
         "Why there is a 10 MB limit: Chrome enforces a hard 10 MB cap for the entire extension's session storage. If it fills up, this temporary state can fail to save.\n\n" +
         "Includes: open page tracking, pending toasts, active site-rule state and recent script errors. Live store snapshots are kept in IndexedDB instead and don't count toward this limit.",
     buffers:
-        "Live buffers (background worker memory)\n\n" +
-        "Active working data currently held in JavaScript memory inside TangiTweak's background service worker. This data resets whenever the background worker restarts or goes to sleep (except items backed up to local storage or IndexedDB snapshots).\n\n" +
-        "Includes:\n" +
+        "Background memory (background worker RAM)\n\n" +
+        "Data held in JavaScript memory inside TangiTweak's background service worker. It resets whenever the background worker restarts or goes to sleep (except items backed up to local storage or IndexedDB snapshots).\n\n" +
+        "Buffers (clearable):\n" +
         "• Live tweak stores (global, tab and page scopes) currently loaded in RAM\n" +
         "• Captured HTTP requests and bodies held for the Network panel\n" +
         "• Recent runtime console logs and internal debug trace lines\n\n" +
-        "Sizes are estimated from JSON size; actual V8 object memory can be slightly higher. Use 'Clear network' or 'Clear logs' to free these buffers immediately.",
+        "Caches (the engine's own working copies):\n" +
+        "• Parsed scripts, onSite code, reload signatures, packages and the SDK; see 'Engine caches' below\n\n" +
+        "Buffers are estimated from JSON size and caches from what they hold; actual V8 memory can be somewhat higher. Use 'Clear network' or 'Clear logs' to free buffers immediately.",
     heap:
         "JS heap (JavaScript engine memory)\n\n" +
         "Total live memory currently used by Chrome's V8 JavaScript engine for TangiTweak's running code and UI, measured via performance.memory.\n\n" +
         "• Editor: Memory used by this Editor window (Monaco code editor, TypeScript language checker, open tabs and UI state).\n" +
         "• BG (Background): Memory used by the extension's background service worker (tweak engine, stores, network buffer and folder sync).\n\n" +
-        "Why this is larger than Live buffers: JS heap covers everything running in JavaScript (the editor UI, parsed code, libraries and temporary objects waiting for garbage collection), not just your stored tweak data. It naturally rises and drops as Chrome cleans up unused objects.",
+        "Why this is larger than Background memory: JS heap covers everything running in JavaScript (the editor UI, parsed code, libraries and temporary objects waiting for garbage collection), not just your stored tweak data. It naturally rises and drops as Chrome cleans up unused objects.",
     origin:
         "Origin quota (browser disk estimate)\n\n" +
         "Total disk storage Chrome/Firefox reports for this extension's origin (including IndexedDB and browser caches) out of the total quota allowed by the browser, measured via navigator.storage.estimate(). Shown when per-process JS heap stats (performance.memory) are unavailable in this browser.",
@@ -532,6 +534,10 @@ const STORAGE_GROUP_TIPS = {
     memory:
         "Runtime memory buffers (in RAM)\n\n" +
         "Live data currently held in JavaScript memory inside the background service worker. Resets if the worker restarts. Can grow temporarily while capturing lots of network bodies, logging heavily or holding large live stores.",
+    cache:
+        "Engine caches (in RAM)\n\n" +
+        "Working copies the background worker keeps so saving, compiling and reloading tweaks stay fast: parsed scripts, the onSite code it registers with Chrome, the last reload's change signatures, loaded npm packages and the SDK.\n\n" +
+        "Sizes are estimates of what each cache holds. They reset when the background worker restarts. A row is highlighted past 10 MB.",
 } as const;
 
 const STORAGE_BUCKET_TIPS: Record<string, string> = {
@@ -588,6 +594,26 @@ const STORAGE_BUCKET_TIPS: Record<string, string> = {
         "Log & debug buffers (RAM)\n\n" +
         "Recent tweak console logs (ctx.log) and internal extension diagnostic trace lines kept in memory for the Logs view and diagnostics export.\n\n" +
         "Click 'Clear logs' to empty these buffers.",
+    parseCache:
+        "Parsed script ASTs (RAM)\n\n" +
+        "Syntax trees of the last 256 scripts parsed, kept so unchanged code isn't parsed again.\n\n" +
+        "Estimated at about 150 bytes per syntax node (measured in a heap snapshot) plus the converted code. Bounded by count, not size, so a few big scripts can make it large.",
+    codeScanCache:
+        "Code scan cache (RAM)\n\n" +
+        "The last 512 scripts scanned, with comments and strings blanked out, kept so repeated import scans don't redo that work.",
+    onSiteCode:
+        "onSite code (RAM)\n\n" +
+        "The page code of every enabled tweak that uses onSite (its own code plus the libraries and npm packages it imports), kept to register with Chrome.\n\n" +
+        "Each tweak holds its own copy of shared packages, so many tweaks importing one big package add up.",
+    reloadSignatures:
+        "Reload change signatures (RAM)\n\n" +
+        "A snapshot of what the last reload pushed to Chrome, compared on the next reload to skip anything that didn't change. Today it embeds code rather than hashes, so it grows with your onSite code.",
+    packagesInMemory:
+        "Package code & typings (RAM)\n\n" +
+        "npm packages and their type definitions loaded into the background worker for compiling and running tweaks. The same data shows under 'Package cache' and 'Package typings' in Persistent storage; this row is its copy in memory.",
+    supportFiles:
+        "SDK & built-in typings (RAM)\n\n" +
+        "The TangiTweak SDK bundle and built-in type definitions, loaded when folder sync writes them to your project folder. 'not loaded' means folder sync hasn't needed them since the background worker started.",
 };
 
 const STORAGE_COLUMN_TIPS = {
@@ -830,9 +856,9 @@ function StorageMemory({ open }: { open: boolean }) {
                             <span className="storage-card-sub muted">{Math.round(sessionPct)}% of {formatBytes(s.sessionQuota)} limit</span>
                         </div>
                         <div className="storage-card">
-                            <span className="storage-card-label storage-tip-label" title={STORAGE_OVERVIEW_TIPS.buffers}>Live buffers</span>
-                            <span className="storage-card-val mono">{formatBytes(s.memoryBytes)}</span>
-                            <span className="storage-card-sub muted">stores, network &amp; logs</span>
+                            <span className="storage-card-label storage-tip-label" title={STORAGE_OVERVIEW_TIPS.buffers}>Background memory</span>
+                            <span className="storage-card-val mono">{formatBytes(s.memoryBytes + s.cacheBytes)}</span>
+                            <span className="storage-card-sub muted">{`${formatBytes(s.memoryBytes)} buffers · ${formatBytes(s.cacheBytes)} caches`}</span>
                         </div>
                         <div className="storage-card">
                             <span className="storage-card-label storage-tip-label" title={uiHeap || s.bgHeap ? STORAGE_OVERVIEW_TIPS.heap : STORAGE_OVERVIEW_TIPS.origin}>{uiHeap || s.bgHeap ? "JS heap" : "Origin quota"}</span>
@@ -883,6 +909,7 @@ function StorageMemory({ open }: { open: boolean }) {
                             {renderGroup("Persistent storage", STORAGE_GROUP_TIPS.storage, report.global.filter((g) => g.kind === "storage"))}
                             {renderGroup("Session cache & state", STORAGE_GROUP_TIPS.session, report.global.filter((g) => g.kind === "session"))}
                             {renderGroup("Runtime memory buffers", STORAGE_GROUP_TIPS.memory, report.global.filter((g) => g.kind === "memory"))}
+                            {renderGroup("Engine caches (in RAM)", STORAGE_GROUP_TIPS.cache, report.global.filter((g) => g.kind === "cache"))}
                         </div>
                     ) : tab === "activity" ? (
                         <div className="storage-tweaks">
