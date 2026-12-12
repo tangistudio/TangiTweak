@@ -21,7 +21,7 @@ import type { HeaderChanges, HookDisposition, InterceptionStrategy, MaybePromise
 import type { Script } from "../scriptStore";
 import { log, noteBodySkip, scriptError } from "../logs";
 import { bodyKind } from "../../../shared/bodyKind";
-import { dlogLevel } from "../../../shared/debugLog";
+import { dlogLevel, logger } from "../../../shared/debugLog";
 import { ownedRoutes, type OwnedRoute } from "./strategyScripts";
 import { mergeHeaderEdits, winnerOf, type ReplacedBy } from "../../../shared/precedence";
 import { editPairs, replacementBody, type BodyOp } from "../../../shared/bodyOps";
@@ -31,6 +31,7 @@ import { runBodyOp } from "../../compileHost";
 import { formatScriptError } from "../../../shared/scriptError";
 
 /** the page a webRequest event is for (`tweak.pageStore`) */
+const reqLog = (d: WebRequestDetailsLike) => logger("extension", { tabId: d.tabId, frameId: (d as any).frameId, requestId: d.requestId, url: d.url });
 const pageOf = (d: { tabId: number; type?: string; requestId: string; frameId?: number }) => pages.forRequest({ tabId: d.tabId, type: d.type, requestId: d.requestId, frameId: d.frameId, documentId: (d as any).documentId, documentLifecycle: (d as any).documentLifecycle });
 
 type Kind = "onRequest" | "onResponseHeaders" | "onResponseBody";
@@ -94,7 +95,7 @@ export class ExtensionStrategy implements InterceptionStrategy {
         return this.run("requestDecision", details, tabUrl, { mockFlows: false, rawMock: true }).then(
             (d) => this.finish(details, tabUrl, d),
             (e: any) => {
-                dlogLevel("extension", "error", `onRequest failed for ${details.url}: ${e?.message || e}`);
+                reqLog(details).error("onRequest failed", { error: e });
                 return this.finish(details, tabUrl, null);
             }
         );
@@ -123,7 +124,7 @@ export class ExtensionStrategy implements InterceptionStrategy {
         }
         const status = d.status ?? 200;
         if (status !== 200) {
-            log(details.tabId, `[${d.scriptName}] onRequest → replaceResponse ${status} not served: webRequest can't set a response status (only 200). Set strategy: "debugger" or "helper" on this route ${details.url}`, "warn", d.scriptId, undefined, undefined, details.requestId);
+            log(`[${d.scriptName}] onRequest → replaceResponse ${status} not served: webRequest can't set a response status (only 200). Set strategy: "debugger" or "helper" on this route ${details.url}`, { tabId: details.tabId, level: "warn", scriptId: d.scriptId, requestId: details.requestId });
             this.queueStreams(details, tabUrl);
             return { kind: "allow" };
         }
@@ -181,7 +182,7 @@ export class ExtensionStrategy implements InterceptionStrategy {
     private responseHeaderChanges(details: WebRequestDetailsLike, tabUrl: string | null, replacedBy?: ReplacedBy): Promise<HeaderChanges | null> | null {
         if (!this.hits(details, "onResponseHeaders").length) return null;
         return this.run("responseHeaders", details, tabUrl, { status: details.statusCode, statusLine: details.statusLine || "", responseHeaders: details.responseHeaders || [], ...(replacedBy ? { replacedBy } : {}) }).catch((e: any) => {
-            dlogLevel("extension", "error", `onResponseHeaders failed for ${details.url}: ${e?.message || e}`);
+            reqLog(details).error("onResponseHeaders failed", { error: e });
             return null;
         });
     }
@@ -191,7 +192,7 @@ export class ExtensionStrategy implements InterceptionStrategy {
         try {
             return (await this.run("transform", details, tabUrl, { body, contentType, status: details.statusCode, ...extra }, requestBody)) ?? null;
         } catch (e: any) {
-            dlogLevel("extension", "error", `onResponseBody failed for ${details.url}: ${e?.message || e}`);
+            reqLog(details).error("onResponseBody failed", { error: e });
             return null;
         }
     }
@@ -252,7 +253,7 @@ export class ExtensionStrategy implements InterceptionStrategy {
 
 /** request-level diagnostics: visible in the LOG panel at logLevel: debug */
 function trace(details: WebRequestDetailsLike, msg: string): void {
-    log(details.tabId, `[extension] ${msg}`, "debug");
+    log(`[extension] ${msg}`, { tabId: details.tabId, level: "debug" });
 }
 
 /** the request headers, lowercased (ctx.requestHeaders) */

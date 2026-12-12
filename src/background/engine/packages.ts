@@ -472,7 +472,7 @@ export function installPackage(fetched: FetchedPackage, opts: { enabled: boolean
         await putPackage(pkg);
         // not ending in the URL: the Network view would take it for the package's request
         const from = updateSource(pkg);
-        log(-1, `[packages] installed "${a.name}"${a.metadata.version ? ` ${a.metadata.version}` : ""}${fetched.source ? ` from ${fetched.source}` : ""}${from ? `${from !== fetched.source ? `, updating from ${from}` : ""} (auto-update ${pkg.autoUpdate ? "on" : "off"})` : ""}`, "info", entryIds(pkg)[0]);
+        log(`[packages] installed "${a.name}"${a.metadata.version ? ` ${a.metadata.version}` : ""}${fetched.source ? ` from ${fetched.source}` : ""}${from ? `${from !== fetched.source ? `, updating from ${from}` : ""} (auto-update ${pkg.autoUpdate ? "on" : "off"})` : ""}`, { scriptId: entryIds(pkg)[0] });
         return pkg;
     }), "packages:install");
 }
@@ -528,7 +528,7 @@ export function upgradePackage(fetched: FetchedPackage, opts: { packageId?: stri
         };
         await putPackage(out);
         const v = a.metadata.version ? ` ${a.metadata.version}` : "";
-        log(-1, `[packages] upgraded "${a.name}" to${v || ` revision ${fetched.revision.slice(0, 8)}`}`, "info", entryIds(out)[0]);
+        log(`[packages] upgraded "${a.name}" to${v || ` revision ${fetched.revision.slice(0, 8)}`}`, { scriptId: entryIds(out)[0] });
         return out;
     }), "packages:upgrade");
 }
@@ -554,7 +554,7 @@ function apply(pkg: InstalledPackage, next: PackageVersion, rollback = false): P
         };
         await putPackage(out);
         const v = a.metadata.version ? ` ${a.metadata.version}` : "";
-        log(-1, rollback ? `[packages] rolled "${a.name}" back to${v || " the previous version"} (auto-update is off now)` : `[packages] updated "${a.name}" to${v || ` revision ${next.revision.slice(0, 8)}`}`, "info", entryIds(out)[0]);
+        log(rollback ? `[packages] rolled "${a.name}" back to${v || " the previous version"} (auto-update is off now)` : `[packages] updated "${a.name}" to${v || ` revision ${next.revision.slice(0, 8)}`}`, { scriptId: entryIds(out)[0] });
         return out;
     }, rollback ? "packages:rollback" : "packages:apply");
 }
@@ -601,7 +601,7 @@ async function offer(pkg: InstalledPackage, fetched: FetchedPackage, manual: boo
         const pending: PendingUpdate = { ...next, reasons, added, at: Date.now() };
         const held = { ...checked, pending };
         await putPackage(held);
-        if (!manual) log(-1, `[packages] an update to "${a.name}" waits for review — ${reasons.join("; ")} (right-click it in the Explorer → Review Update…)`, "warn", entryIds(pkg)[0]);
+        if (!manual) log(`[packages] an update to "${a.name}" waits for review — ${reasons.join("; ")} (right-click it in the Explorer → Review Update…)`, { level: "warn", scriptId: entryIds(pkg)[0] });
         return held;
     }
     return apply(checked, next);

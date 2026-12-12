@@ -63,6 +63,10 @@ import { createToastPaneHost, viewportSurfaceCss } from "./surfaceHost";
     function dlog(level: ScriptLogLevel, ...args: any[]): void {
         safeSend({ type: "debugLog", entry: { at: Date.now(), src: "bridge", msg: formatLogArgs(args), level } });
     }
+    /** a line about one tweak's overlay or pane (the background adds this frame's tab/frame/document) */
+    function tweakLog(level: ScriptLogLevel, tweak: { name: string; scriptId: string }, msg: string): void {
+        safeSend({ type: "debugLog", entry: { at: Date.now(), src: "bridge", msg, level, tags: { tweak: tweak.name, tweakId: tweak.scriptId } } });
+    }
 
     /** a user script's own output → extension LOG, attributed to the script (and tagged with where it ran) */
     function scriptLog(scriptId: string | null, level: ScriptLogLevel, msg: string, ctx?: ScriptContext): void {
@@ -259,9 +263,7 @@ import { createToastPaneHost, viewportSurfaceCss } from "./surfaceHost";
             return;
         }
         if (data.kind === "log") {
-            safeSend(
-                { type: "debugLog", entry: { at: Date.now(), src: data.src || "page", msg: data.msg, level: data.level || "info" } }
-            );
+            safeSend({ type: "debugLog", entry: { at: Date.now(), src: data.src || "page", msg: data.msg, level: data.level || "info" } });
         }
         if (data.kind === "scriptLog") {
             safeSend({ type: "scriptLog", scriptId: data.scriptId ?? null, level: data.level, msg: data.msg, ctx: "page" });
@@ -468,7 +470,7 @@ import { createToastPaneHost, viewportSurfaceCss } from "./surfaceHost";
                 if (o.ep)
                     ep.call("overlay.open", { nonce: newNonce(), url: o.url }, o.info.scriptId).then(
                         () => o.ep?.push("store.resync", {}),
-                        (e: any) => dlog("warn", `overlay ${o.info.name}: no longer granted: ${e?.message || e}`)
+                        (e: any) => tweakLog("warn", o.info, `overlay no longer granted: ${e?.message || e}`)
                     );
         // and each pane frame
         if (l2Opened > 1) paneHost.regrantAll(ep);
@@ -747,7 +749,7 @@ import { createToastPaneHost, viewportSurfaceCss } from "./surfaceHost";
         pageFetch,
         safeSend,
         guard,
-        dlog,
+        tweakLog,
         scriptLog,
         newNonce,
         phaseNow,
@@ -865,7 +867,7 @@ import { createToastPaneHost, viewportSurfaceCss } from "./surfaceHost";
         if (o.closed || !o.frame?.contentWindow) return;
         const s = o.info.scriptId;
         const { port1, port2 } = new MessageChannel();
-        const ep = messagePortEndpoint(port1, { debug: (m) => dlog("debug", `overlay ${o.info.name}:`, m) });
+        const ep = messagePortEndpoint(port1, { debug: (m) => tweakLog("debug", o.info, `overlay: ${m}`) });
         let proven = false;
         const log = (level: ScriptLogLevel, msg: string) => scriptLog(s, level, msg);
         ep.handle("hello", async ({ nonce }) => {

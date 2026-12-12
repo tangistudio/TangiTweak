@@ -7,7 +7,7 @@ import { defaultMeta, type ResMeta } from "../../shared/metaParser";
 import { isLayer, type Layer, type ScriptLayers } from "../../shared/route";
 import { compileManyForStorage, SANDBOX_COMPILE_FAILED } from "../compileHost";
 import { ensurePackages, packageUrlsIn, prunePackages } from "./packageImports";
-import { dlogLevel } from "../../shared/debugLog";
+import { logger } from "../../shared/debugLog";
 import { broadcastToUi, clearScriptErrors, clearScriptTypeErrors, log } from "./logs";
 import { findParamDef, getParamAtPath, isValidParamValue, resolveParamValues, setParamAtPath, type ParamTree } from "../../shared/scriptDef";
 import { DATA_FILES_KEY, FOLDERS_KEY, MAX_DATA_FILE, localGet, setDataFilesSnapshot, type DataFile } from "./dataFiles";
@@ -303,7 +303,7 @@ async function saveScriptNow(partial: Pick<Script, "id" | "code"> & Partial<Scri
     // from compileHost — matched exactly: user compile errors carry stacks
     // that mention sandbox.js.)
     const rpcFailed = !compiled || compiled.error === SANDBOX_COMPILE_FAILED;
-    if (rpcFailed) dlogLevel("compile", "warn", `saveScript "${name ?? prev?.meta.name}": sandbox compile failed — keeping previous meta/paramDefs`);
+    if (rpcFailed) logger("compile", { tweak: name ?? prev?.meta.name, tweakId: partial.id }).warn(`saveScript "${name ?? prev?.meta.name}": sandbox compile failed — keeping previous meta/paramDefs`);
     const meta = rpcFailed ? prev?.meta ?? defaultMeta() : compiled.meta;
     if (name) meta.name = name;
     const script: Script = {
@@ -354,7 +354,7 @@ async function saveScriptNow(partial: Pick<Script, "id" | "code"> & Partial<Scri
         const all = Object.values(byId).map((x) => ({ id: x.id, name: x.meta.name, code: x.code }));
         for (const id of dependantsOf(script.meta.name, all)) if (id !== script.id) void clearScriptErrors(id);
     }
-    dlogLevel("compile", "debug", `timing: saved "${script.meta.name}" — ${Math.round(performance.now() - t0)} ms (compile ${Math.round(t1 - t0)}, ${importers.length} importer(s) ${Math.round(t2 - t1)})`);
+    logger("compile", { tweak: script.meta.name, tweakId: script.id }).debug(`timing: saved "${script.meta.name}" — ${Math.round(performance.now() - t0)} ms (compile ${Math.round(t1 - t0)}, ${importers.length} importer(s) ${Math.round(t2 - t1)})`);
     notify();
     return script;
 }
@@ -453,7 +453,7 @@ export function setEnabled(id: string, enabled: boolean): Promise<void> {
         const t2 = performance.now();
         await storageSet({ [STORE_KEY]: byId });
         const t3 = performance.now();
-        dlogLevel("scripts", "info", `"${prev.meta.name}" turned ${enabled ? "on" : "off"} (queued ${Math.round(t1 - t0)} ms, read ${Math.round(t2 - t1)} ms, write ${Math.round(t3 - t2)} ms)`);
+        logger("scripts", { tweak: prev.meta.name, tweakId: id }).info(`"${prev.meta.name}" turned ${enabled ? "on" : "off"} (queued ${Math.round(t1 - t0)} ms, read ${Math.round(t2 - t1)} ms, write ${Math.round(t3 - t2)} ms)`);
         notify();
     });
 }
@@ -838,15 +838,15 @@ async function paramFromCode(scriptId: string, key: unknown, value: unknown, lib
     if (lib !== undefined) {
         const users = typeof lib === "string" ? dependantsOf(lib, plain(byId)) : [];
         t = Object.values(byId).find((x) => x.meta.name === lib && users.includes(scriptId));
-        if (!t) return log(-1, `[${s.meta.name}] param ${key}: ${JSON.stringify(lib)} isn't a library this script imports`, "error", scriptId);
+        if (!t) return log(`[${s.meta.name}] param ${key}: ${JSON.stringify(lib)} isn't a library this script imports`, { level: "error", scriptId });
     }
     const found = findParamDef(t.paramDefs, key);
-    if (!found) return log(-1, `[${t.meta.name}] param ${key}: there's no such parameter`, "error", scriptId);
-    if (!isValidParamValue(found.def, value)) return log(-1, `[${t.meta.name}] param ${key} can't be ${JSON.stringify(value)}`, "error", scriptId);
+    if (!found) return log(`[${t.meta.name}] param ${key}: there's no such parameter`, { level: "error", scriptId });
+    if (!isValidParamValue(found.def, value)) return log(`[${t.meta.name}] param ${key} can't be ${JSON.stringify(value)}`, { level: "error", scriptId });
     const now = getParamAtPath(resolveParamValues(t.paramDefs!, await getParamValues(t.id)), found.path);
     if (JSON.stringify(now) === JSON.stringify(value)) return;
     await writeParamValue(t.id, key, value, found.path);
-    log(-1, `[${t.meta.name}] param ${key} = ${JSON.stringify(value)} (set by ${t === s ? "the script" : s.meta.name})`, "info", t.id);
+    log(`[${t.meta.name}] param ${key} = ${JSON.stringify(value)} (set by ${t === s ? "the script" : s.meta.name})`, { scriptId: t.id });
 }
 
 export function setParamValue(scriptId: string, key: string, value: any): Promise<void> {

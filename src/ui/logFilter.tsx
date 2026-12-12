@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FilterBar, effectiveQuery, initialFilterState } from "./network/NetFilterBar";
-import { compileQuery, parseQuery, type QNode } from "./network/netQuery";
+import { compileQuery, parseQuery, toBasic, type QNode } from "./network/netQuery";
 import { LOG, logHighlight, type LogLine, type LogSuggest } from "./logQuery";
+import { onAddLogTerm } from "./state/log";
 
 export interface LogFilter {
     test: (l: LogLine) => boolean;
@@ -19,6 +20,18 @@ export function LogFilterBar({ data, onFilter }: { data: () => LogSuggest; onFil
     if (!parsed.error) lastGood.current = { query, ast: parsed.ast };
     const good = lastGood.current;
     useEffect(() => void onFilter({ test: compileQuery<LogLine, null>(good.ast, null), mark: logHighlight(good.ast) }), [good.query]);
+    // a line's tag chip narrows the filter (AND)
+    useEffect(() => {
+        onAddLogTerm((term) =>
+            setFq((s) => {
+                const q = effectiveQuery(s, LOG).trim();
+                if (q.split(/\s+/).includes(term)) return s;
+                const next = q ? `${q} ${term}` : term;
+                return { ...s, query: next, basic: toBasic(parseQuery(next, LOG).ast) };
+            })
+        );
+        return () => onAddLogTerm(null);
+    }, []);
     return (
         <div className="net-toolbar">
             <FilterBar dialect={LOG} state={fq} onChange={setFq} error={parsed.error} data={data()} />

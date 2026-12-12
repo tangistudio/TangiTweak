@@ -23,8 +23,8 @@ describe("GUI context tags (Log / Problems)", () => {
     it("the background log carries the tag to the Log view", () => {
         const got: any[] = [];
         addUiPort({ postMessage: (m: any) => got.push(m), onDisconnect: { addListener: () => {} } } as any);
-        log(3, "[S] hello", "info", null, undefined, undefined, undefined, "overlay › a.example");
-        log(3, "[S] plain", "info");
+        log("[S] hello", { tabId: 3, scriptId: null, ctx: "overlay › a.example" });
+        log("[S] plain", { tabId: 3 });
         const entries = got.filter((m) => m.type === "log").map((m) => m.entry);
         expect(entries.find((e) => e.message === "[S] hello").ctx).toBe("overlay › a.example");
         expect(entries.find((e) => e.message === "[S] plain")).not.toHaveProperty("ctx");
@@ -36,6 +36,20 @@ describe("GUI context tags (Log / Problems)", () => {
         const items = shownLines().slice(-2);
         expect(items[0]).toMatchObject({ message: "[S] tagged", ctx: "isolated › a.example" });
         expect(items[1]).not.toHaveProperty("ctx");
+    });
+
+    it("the Log state merges a line's tags with the tab and tweak its entry names", async () => {
+        const { explorer } = await import("../src/ui/state/explorer");
+        const { ref } = await import("valtio");
+        const { logTabs, logTweaks } = await import("../src/ui/state/log");
+        explorer.scripts = ref([{ id: "s9", meta: { name: "Dark mode" } }] as any);
+        appendLog({ at: Date.now(), message: "[pipeline] getHookBundle", tabId: 812, scriptId: "s9", tags: { frameId: 0, op: "reload#4", bogus: 1 } });
+        appendLog({ at: Date.now(), message: "[bg] global", tabId: -1, scriptId: null });
+        const [a, b] = shownLines().slice(-2);
+        expect(a.tags).toEqual({ tabId: 812, frameId: 0, tweak: "Dark mode", tweakId: "s9", op: "reload#4" });
+        expect(b).not.toHaveProperty("tags");
+        expect(logTabs()).toContain(812);
+        expect(logTweaks()).toContain("Dark mode");
     });
 
     it("a runtime error from GUI code says where it came from", () => {

@@ -71,6 +71,8 @@ describe("tweak data in IndexedDB", () => {
         const first = await workerRestart();
         // couldn't finish: this run keeps using the old value
         expect(await first.scriptStorageAll("s1")).toEqual(OLD);
+        const { getDebugBuffer } = await import("../src/shared/debugLog");
+        expect(getDebugBuffer().find((e) => e.src === "stores")).toMatchObject({ level: "warn", msg: expect.stringContaining("stays in chrome.storage.local"), data: { error: "quota" } });
         await first.scriptStorageSet("s1", "hits", 4);
         expect((local.get("resStore.s1") as any).hits).toBe(4);
 

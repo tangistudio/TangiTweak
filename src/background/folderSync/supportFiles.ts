@@ -7,7 +7,7 @@
  * user-script synchronization.
  */
 import { contentHash } from "../../shared/folderSync";
-import { dlogLevel } from "../../shared/debugLog";
+import { logger } from "../../shared/debugLog";
 import {
     API_DTS_FILE,
     BUILTIN_TYPINGS_ROOT,
@@ -63,7 +63,7 @@ function sdkBundleFiles(): Promise<Record<string, string>> {
         })
         .catch((e: any) => {
             sdkBundle = null;
-            dlogLevel("sync", "warn", `Folder sync: could not read the SDK's files: ${e?.message || e}`);
+            logger("sync").warn(`Folder sync: could not read the SDK's files: ${e?.message || e}`);
             return {};
         });
     return sdkBundle;
@@ -80,7 +80,7 @@ function builtinTypingFiles(): Promise<Record<string, string>> {
         })
         .catch((e: any) => {
             builtinTypings = null;
-            dlogLevel("sync", "warn", `Folder sync: could not read the built-in modules' typings: ${e?.message || e}`);
+            logger("sync").warn(`Folder sync: could not read the built-in modules' typings: ${e?.message || e}`);
             return {};
         });
     return builtinTypings;
@@ -118,12 +118,12 @@ export function createSupportFilesManager(deps: SupportFilesDeps) {
             try {
                 const parsed = JSON.parse(raw);
                 if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-                    dlogLevel("sync", "warn", `Folder sync: ${PACKAGE_JSON_FILE} on disk is not a JSON object — leaving it untouched`);
+                    logger("sync", { file: PACKAGE_JSON_FILE }).warn(`Folder sync: ${PACKAGE_JSON_FILE} on disk is not a JSON object — leaving it untouched`);
                     return;
                 }
                 existing = parsed;
             } catch {
-                dlogLevel("sync", "warn", `Folder sync: ${PACKAGE_JSON_FILE} on disk has a JSON error — leaving it untouched until fixed`);
+                logger("sync", { file: PACKAGE_JSON_FILE }).warn(`Folder sync: ${PACKAGE_JSON_FILE} on disk has a JSON error — leaving it untouched until fixed`);
                 return;
             }
         }
@@ -137,7 +137,7 @@ export function createSupportFilesManager(deps: SupportFilesDeps) {
             const text = eslintPluginText();
             if ((await deps.readTextOrNull(ESLINT_PLUGIN_FILE)) !== text) await deps.writeFile(ESLINT_PLUGIN_FILE, text);
         } catch (e: any) {
-            dlogLevel("sync", "warn", `Folder sync: could not write ${ESLINT_PLUGIN_FILE}: ${e?.message || e}`);
+            logger("sync", { file: ESLINT_PLUGIN_FILE }).warn(`Folder sync: could not write ${ESLINT_PLUGIN_FILE}: ${e?.message || e}`);
         }
     }
 
@@ -248,7 +248,7 @@ export function createSupportFilesManager(deps: SupportFilesDeps) {
             deps.setTypingsHashes(next);
             return { changed: true, summary };
         } catch (e: any) {
-            dlogLevel("sync", "warn", `Folder sync: could not update the package typings in ${TYPINGS_ROOT}/: ${e?.message || e}`);
+            logger("sync").warn(`Folder sync: could not update the package typings in ${TYPINGS_ROOT}/: ${e?.message || e}`);
             return { changed: false, summary: "failed" };
         }
     }

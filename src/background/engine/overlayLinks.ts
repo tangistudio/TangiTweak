@@ -28,7 +28,7 @@ import { endpointPair, portEndpoint, type Endpoint, type IsoInit, type OverlayIn
 import { isRpcCall, isRpcResult, NOT_RUNNING, type RpcCall, type RpcResult } from "../../shared/rpc";
 import { USER_SCRIPTS_OFF } from "../../shared/userScriptsStatus";
 import { contextTag, type ScriptLogLevel } from "../../shared/scriptLog";
-import { dlogLevel } from "../../shared/debugLog";
+import { dlogLevel, logger } from "../../shared/debugLog";
 import { routeMatches, sampleUrl, type RouteMeta } from "../../shared/route";
 import { shippedLibIds, type ShippedLib } from "../../shared/scriptImports";
 import { tabScopeOfPage } from "../../shared/storeOps";
@@ -512,7 +512,8 @@ export function addUserScriptPort(port: chrome.runtime.Port): boolean {
         port.disconnect();
         return true;
     }
-    const ep = portEndpoint(port, { debug: (m) => dlogLevel("wire", "debug", `user script tab ${tabId} frame ${frameId}: ${m}`) });
+    const L = logger("wire", { tabId, frameId, documentId: (port.sender as any)?.documentId });
+    const ep = portEndpoint(port, { debug: (m) => L.debug(`user script: ${m}`) });
     serveIsoLink({ tabId, frameId, ep, port, s: null });
     return true;
 }

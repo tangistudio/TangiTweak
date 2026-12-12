@@ -1,7 +1,10 @@
 import { memo, useLayoutEffect, useMemo, useRef } from "react";
 import { useSnapshot } from "valtio";
 import { logSegments, opensInTab } from "../logLinks";
-import { logState, shownLines, type LogItem, type LogScroll } from "../state/log";
+import { LOG } from "../logQuery";
+import { quoteValue } from "../network/netQuery";
+import { addLogTerm, logState, shownLines, type LogItem, type LogScroll } from "../state/log";
+import type { LogTags } from "../../shared/debugLog";
 
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
 const atEnd = (box: HTMLElement): boolean => box.scrollTop + box.clientHeight >= box.scrollHeight - 4;
@@ -24,6 +27,18 @@ function openLogLink(e: MouseEvent): void {
     launch.remove();
 }
 
+/** A line's tags as chips (tab, frame, tweak, operation, file); clicking one filters by it. */
+function tagChips(t: LogTags): { label: string; term: string; title: string }[] {
+    const chips: { label: string; term: string; title: string }[] = [];
+    if (t.tabId !== undefined) chips.push({ label: `tab ${t.tabId}`, term: `tab:${t.tabId}`, title: `Tab ${t.tabId}` });
+    if (t.frameId) chips.push({ label: `frame ${t.frameId}`, term: `frame:${t.frameId}`, title: `Frame ${t.frameId}${t.documentId ? ` (document ${t.documentId})` : ""}` });
+    const tweak = t.tweak || t.tweakId;
+    if (tweak) chips.push({ label: tweak, term: `tweak:${quoteValue(tweak, "tweak", LOG)}`, title: `Tweak ${tweak}` });
+    if (t.op) chips.push({ label: t.op, term: `op:${quoteValue(t.op, "op", LOG)}`, title: `Operation ${t.op}` });
+    if (t.file) chips.push({ label: t.file.split("/").pop() || t.file, term: `file:${quoteValue(t.file, "file", LOG)}`, title: `File ${t.file}` });
+    return chips;
+}
+
 const LogLineView = memo(function LogLineView({ e, mark }: { e: LogItem; mark: RegExp | null }) {
     const { text, level } = e;
     // highlight within the message, not the time prefix
@@ -33,6 +48,13 @@ const LogLineView = memo(function LogLineView({ e, mark }: { e: LogItem; mark: R
         <div className={`log-line ${level}`} data-text={text} data-level={level} data-source={e.source} data-body={text.replace(/^\[[^\]]*\]\s*/, "")}>
             <time>{text.match(/^\[[^\]]*\]/)?.[0] || ""}</time>
             <span className={`lv ${level}`}>{level}</span>
+            {e.tags
+                ? tagChips(e.tags).map((c) => (
+                      <button key={c.term} type="button" className="log-tag" title={`${c.title}\nClick to filter: ${c.term}`} onClick={() => addLogTerm(c.term)}>
+                          {c.label}
+                      </button>
+                  ))
+                : null}
             {e.ctx ? (
                 <span className="log-ctx" data-ctx={e.ctx} title={`ran in: ${e.ctx}`}>
                     {e.ctx} ›
@@ -47,6 +69,11 @@ const LogLineView = memo(function LogLineView({ e, mark }: { e: LogItem; mark: R
                     </a>
                 );
             })}
+            {e.tags?.url && /^https?:/.test(e.tags.url) && !e.message.includes(e.tags.url) ? (
+                <a className="log-link log-url" href={e.tags.url} title={`${e.tags.url}\nClick to open · ${isMac ? "⌘" : "Ctrl"}-click: in the background`}>
+                    {e.tags.url}
+                </a>
+            ) : null}
         </div>
     );
 });

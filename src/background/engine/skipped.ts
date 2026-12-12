@@ -38,7 +38,7 @@ export function stackFor(req: SkipRequest): StackHandler[] {
 /** warn for every handler `w` kept from running on this request */
 export function reportSkipped(tabId: number, req: SkipRequest, w: Winner | null | undefined, requestId?: string, opts?: SkipOptions): void {
     if (!w || !routes.length) return;
-    for (const r of skippedBy(routes, req, w, opts)) log(tabId, skippedLine(r, w, req.url, opts), "warn", r.scriptId, "missed", req.url, requestId);
+    for (const r of skippedBy(routes, req, w, opts)) log(skippedLine(r, w, req.url, opts), { tabId, level: "warn", scriptId: r.scriptId, kind: "missed", url: req.url, requestId });
 }
 
 /** test seam */

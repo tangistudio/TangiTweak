@@ -276,6 +276,46 @@ keystroke (use a native `change` listener for "commit on blur/Enter"), and a
 document listener added by an effect in response to a click or key may see
 that same event; skip it with `openedBy()` from `src/ui/lib/events.ts`.
 
+## Logging
+
+There are two logs. The **debug log** (`src/shared/debugLog.ts`) is the
+extension's own trace: a 3000-line ring buffer per context, printed to the
+console and, in the background, streamed to the Log view and saved to the
+log archive (IndexedDB `tangitweak-log`). The **tweak log**
+(`src/background/engine/logs.ts`, `log(message, { tabId, level, scriptId,
+url, requestId, tags })`) holds what scripts and their handlers did, per tab.
+
+An entry says what happened (`msg`, a short sentence), where (`tags`) and
+the numbers (`data`). Don't write the tab, tweak or URL into the message:
+put them in tags, which the Log view shows as filterable chips and the
+diagnostics report prints at the start of the line and counts in its
+*Log by tab* / *Log by tweak* tables. Set them once per scope with
+`logger(src, tags)` and add more with `.with()`:
+
+```ts
+const L = logger("pipeline", { tabId, frameId, url, op: `reload#${n}` });
+L.debug("getHookBundle responding", { routes: 3, kb: 41 });
+L.with({ tweak: meta.name, tweakId: id }).warn("onSite code didn't run", { error: e });
+```
+
+Before, the same context was free text, and often missing:
+
+```ts
+dlog("pipeline", "getHookBundle", { tabId, frameId, kb, url });
+dlogLevel("sync", "info", `Folder sync: "${file}" changed on disk`);
+```
+
+After, `logger("sync", { file, tweak, op: "sync#3" }).info("changed on disk")`.
+The tags are `tabId`, `frameId`, `documentId`, `url` (hash dropped, capped),
+`tweak`/`tweakId`, `bundle` (the page bundle's rev), `requestId`, `op` (one
+operation's lines: `reload#12`, `sync#3`) and `file`. `cleanTags()` drops
+unknown keys and a negative tab id; an `Error` in `data` becomes its message.
+Lines sent from a page, the hook or an overlay get their tab, frame,
+document and page URL from the message sender in the background
+(`receivedEntry()`; the page can't fake them), so code there only adds the
+tweak. `dlog()`/`dlogLevel()` remain for lines that
+are about nothing in particular (startup, global rules).
+
 ## Built-in modules and overlays
 
 Scripts can import the extension's own valtio and React 19 by name

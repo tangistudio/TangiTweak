@@ -10,7 +10,7 @@ import { actions } from "../shell/actions";
 import { keyHint } from "../shortcuts";
 import { dockLayout, dockOf } from "../state/dock";
 import { layout, panelTabOf, type PanelTab } from "../state/layout";
-import { logSources, logState } from "../state/log";
+import { logSources, logState, logTabs, logTweaks } from "../state/log";
 import { panel } from "../state/panel";
 import { LogView } from "./LogView";
 import { OverlayPreview, PreviewTools } from "./OverlayPreview";
@@ -98,7 +98,7 @@ function ProblemsFilter() {
     );
 }
 
-const logSuggest = () => ({ sources: logSources() });
+const logSuggest = () => ({ sources: logSources(), tabs: logTabs(), tweaks: logTweaks() });
 const setLogFilter = (f: LogFilter) => void (logState.filter = ref(f));
 
 /** The panel's header (view tabs, the open view's tools, actions) and its views. */

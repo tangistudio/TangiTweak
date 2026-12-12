@@ -258,7 +258,7 @@ const isUpdate = (s: string, id: string): boolean => queue.some((w) => w.s === s
 
 const dropped = (s: string, spec: ToastSpec, reason: string, tabId = -1): ToastResult => {
     pushHistory(s, spec, "dropped", reason);
-    log(tabId, `toast "${spec.title ?? spec.message ?? spec.id}" dropped: ${reason}`, "warn", s);
+    log(`toast "${spec.title ?? spec.message ?? spec.id}" dropped: ${reason}`, { tabId, level: "warn", scriptId: s });
     return { id: spec.id, status: "dropped", reason };
 };
 
@@ -281,7 +281,7 @@ export async function showToast(from: ToastFrom, raw: unknown): Promise<ToastRes
         if (why) return dropped(from.s, spec, why);
     }
     if (spec.pane && !script.meta.toast?.panes?.includes(spec.pane)) {
-        log(from.tabId ?? -1, `tweak.toast: no tweak.toastPane named "${spec.pane}"; showing the default toast`, "warn", from.s);
+        log(`tweak.toast: no tweak.toastPane named "${spec.pane}"; showing the default toast`, { tabId: from.tabId ?? -1, level: "warn", scriptId: from.s });
         delete spec.pane;
         if (!spec.title && !spec.message) spec.message = "";
     }
@@ -303,13 +303,13 @@ export async function showToast(from: ToastFrom, raw: unknown): Promise<ToastRes
     const at = await deliver(w);
     if (at !== undefined) {
         pushHistory(from.s, view, "shown");
-        log(at, `toast "${spec.title ?? spec.message ?? spec.id}"`, "info", from.s);
+        log(`toast "${spec.title ?? spec.message ?? spec.id}"`, { tabId: at, scriptId: from.s });
         return { id: spec.id, status: "shown" };
     }
     queue.push(w);
     saveQueue();
     pushHistory(from.s, view, "queued");
-    log(-1, `toast "${spec.title ?? spec.message ?? spec.id}" waits for a tab (${[spec.where].flat().join(", ")})`, "info", from.s);
+    log(`toast "${spec.title ?? spec.message ?? spec.id}" waits for a tab (${[spec.where].flat().join(", ")})`, { scriptId: from.s });
     return { id: spec.id, status: "queued" };
 }
 
@@ -426,7 +426,7 @@ async function flush(_tabId?: number): Promise<void> {
         for (const w of queue) {
             if (w.expires <= now) {
                 pushHistory(w.s, w.view, "expired");
-                log(-1, `toast "${w.view.title ?? w.view.message ?? w.view.id}" expired: no tab showed it within its ttl`, "info", w.s);
+                log(`toast "${w.view.title ?? w.view.message ?? w.view.id}" expired: no tab showed it within its ttl`, { scriptId: w.s });
                 continue;
             }
             const at = await deliver(w).catch(() => undefined);
@@ -495,7 +495,7 @@ async function onEvent(tabId: number, a: { key?: unknown; actionId?: unknown; va
     try {
         await host!.runAction(t.s, event);
     } catch (e) {
-        log(tabId, `tweak.onToastAction: ${e instanceof Error ? e.message : String(e)}`, "error", t.s);
+        log(`tweak.onToastAction: ${e instanceof Error ? e.message : String(e)}`, { tabId, level: "error", scriptId: t.s });
     }
 }
 

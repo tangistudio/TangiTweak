@@ -53,7 +53,7 @@ export interface ToastPaneHostDeps {
     pageFetch: (s: string, request: any, bypass: boolean) => Promise<any>;
     safeSend: (msg: any, onResp?: (resp: any) => void) => void;
     guard: (fn: () => void) => void;
-    dlog: (level: ScriptLogLevel, ...args: any[]) => void;
+    tweakLog: (level: ScriptLogLevel, tweak: { name: string; scriptId: string }, msg: string) => void;
     scriptLog: (scriptId: string | null, level: ScriptLogLevel, msg: string, ctx?: ScriptContext) => void;
     newNonce: () => string;
     phaseNow: () => DocumentWhen;
@@ -89,7 +89,7 @@ const paneToastOf = (v: ToastView): PaneToast => ({
 export function createToastPaneHost(deps: ToastPaneHostDeps): ToastPaneHost {
     const {
         isDead, ensureHost, nextZTop, getZTop, getToastLayer, getL2, l2call, pageFetch,
-        safeSend, guard, dlog, scriptLog, newNonce, phaseNow,
+        safeSend, guard, tweakLog, scriptLog, newNonce, phaseNow,
     } = deps;
 
     const paneFrames = new Map<string, PaneFrame>();
@@ -367,7 +367,7 @@ export function createToastPaneHost(deps: ToastPaneHostDeps): ToastPaneHost {
     async function startShadowPane(p: PaneFrame): Promise<void> {
         const host = p.host!;
         const nonce = p.nonce;
-        const debug = (m: string) => dlog("debug", `toast pane of ${p.view.source}:`, m);
+        const debug = (m: string) => tweakLog("debug", { name: p.view.source, scriptId: p.s }, `toast pane: ${m}`);
         host.setAttribute("data-tt-pane", newNonce());
         document.documentElement.appendChild(host);
         const relay = new Endpoint((msg) => getL2()?.push("pane.relay", { nonce, msg }, p.s), { debug });
@@ -408,7 +408,7 @@ export function createToastPaneHost(deps: ToastPaneHostDeps): ToastPaneHost {
         const win = p.frame?.contentWindow;
         if (p.closed || !win) return;
         const { port1, port2 } = new MessageChannel();
-        const ep = messagePortEndpoint(port1, { debug: (m) => dlog("debug", `toast pane of ${p.view.source}:`, m) });
+        const ep = messagePortEndpoint(port1, { debug: (m) => tweakLog("debug", { name: p.view.source, scriptId: p.s }, `toast pane: ${m}`) });
         wirePane(p, ep, p.nonce);
         win.postMessage({ ttOverlay: true }, "*", [port2]);
     }
@@ -518,7 +518,7 @@ export function createToastPaneHost(deps: ToastPaneHostDeps): ToastPaneHost {
                 if (p.ep)
                     ep.call("pane.open", { nonce: newNonce(), url: location.href }, p.s).then(
                         () => p.ep?.push("store.resync", {}),
-                        (e: any) => dlog("warn", `toast pane of ${p.view.source}: no longer granted: ${e?.message || e}`)
+                        (e: any) => tweakLog("warn", { name: p.view.source, scriptId: p.s }, `toast pane no longer granted: ${e?.message || e}`)
                     );
         },
         failShadowPanesOnDisconnect() {

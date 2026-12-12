@@ -145,7 +145,7 @@ describe("toast center", () => {
     it("an unknown pane falls back to the default toast with a warning", async () => {
         await showToast({ s: "s1" }, { title: "x", pane: "card" });
         expect(shows(links[0])[0].pane).toBeUndefined();
-        expect(logs.some((a) => /no tweak.toastPane named "card"/.test(a[1]))).toBe(true);
+        expect(logs.some((a) => /no tweak.toastPane named "card"/.test(a[0]))).toBe(true);
     });
 
     it("a click opens the url next to the tab and runs onToastAction; a timeout does nothing", async () => {

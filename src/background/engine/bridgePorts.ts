@@ -7,7 +7,7 @@
  * can't reach any script's stores or the background's fetch.
  */
 import { portEndpoint, type Endpoint } from "../../shared/wire";
-import { dlogLevel } from "../../shared/debugLog";
+import { logger } from "../../shared/debugLog";
 
 export const BRIDGE_PORT = "tt-bridge";
 
@@ -31,7 +31,8 @@ export function addBridgePort(port: chrome.runtime.Port): boolean {
         port.disconnect();
         return true;
     }
-    const ep = portEndpoint(port, { batchMs: 16, debug: (m) => dlogLevel("wire", "debug", `bridge tab ${tabId} frame ${frameId}: ${m}`) });
+    const L = logger("wire", { tabId, frameId, documentId: (port.sender as any)?.documentId });
+    const ep = portEndpoint(port, { batchMs: 16, debug: (m) => L.debug(`bridge: ${m}`) });
     const link: BridgeLink = { tabId, frameId, ep, port };
     let frames = links.get(tabId);
     if (!frames) links.set(tabId, (frames = new Map()));

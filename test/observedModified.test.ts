@@ -36,7 +36,7 @@ describe("observed log lines don't flood the log ring", () => {
     it("are kept in their own small per-tab ring, replayed and reported alongside", () => {
         const tab = 4242;
         clearTab(tab);
-        log(tab, "[S] onResponseBody applied (1b → 2b) https://a/", "info", "s");
+        log("[S] onResponseBody applied (1b → 2b) https://a/", { tabId: tab, scriptId: "s" });
         for (let i = 0; i < 300; i++) logObserved(tab, "S", "onRequest", `https://a/${i}`, "s");
         const mine = allLogs().filter((e) => e.tabId === tab);
         expect(mine.filter((e) => e.kind === "observed")).toHaveLength(50);

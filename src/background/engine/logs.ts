@@ -7,6 +7,7 @@ import { outcomeKind, observedLine, RAN_ACTIONS, isRanApi, type OutcomeKind, typ
 import type { Strategy } from "../../shared/route";
 import { saveLine } from "../logArchive";
 import { perf } from "../perfMonitor";
+import { cleanTags, type LogTags } from "../../shared/debugLog";
 
 export interface LogEntry {
     tabId: number;
@@ -20,6 +21,22 @@ export interface LogEntry {
     requestId?: string;
     /** where a script's GUI code wrote it: "page › host", "isolated › host", "overlay › host" (scriptLog.ts contextTag) */
     ctx?: string;
+    /** frame, document, page URL, bundle…: what the line is about beyond tabId/scriptId/requestId */
+    tags?: LogTags;
+}
+
+export interface LogOptions {
+    /** -1 (the default): not about one tab */
+    tabId?: number;
+    level?: LogEntry["level"];
+    scriptId?: string | null;
+    /** see {@link log} */
+    kind?: OutcomeKind;
+    /** the request the line is about, for the Network row (defaults to the URL at the end of the message) */
+    url?: string;
+    requestId?: string;
+    ctx?: string;
+    tags?: LogTags;
 }
 
 const MAX_PER_TAB = 200;
@@ -64,20 +81,23 @@ export function addUiPort(port: chrome.runtime.Port): void {
 }
 
 /**
- * `kind` marks a script-attributed line that names a request (ends with its
- * URL) as "observed" (handler ran, no change) or "modified"; omitted, it is
- * inferred (see outcomeKind).
+ * One LOG line. `kind` marks a script-attributed line that names a request
+ * (ends with its URL) as "observed" (handler ran, no change) or "modified";
+ * omitted, it is inferred (see outcomeKind).
  */
-export function log(tabId: number, message: string, level: LogEntry["level"] = "info", scriptId: string | null = null, kind?: OutcomeKind, url?: string, requestId?: string, ctx?: string): void {
+export function log(message: string, o: LogOptions = {}): void {
+    const { tabId = -1, level = "info", scriptId = null, kind, url, requestId, ctx } = o;
+    const { tabId: _t, tweakId: _s, requestId: _r, ...rest } = o.tags ?? {};
+    const tags = cleanTags(rest);
     const netKind = scriptId ? outcomeKind(level, message, kind) : undefined;
     // a skipped handler isn't "missed" twice (the onCompleted check)
     if (scriptId && (netKind !== "missed" || message.includes(SKIPPED_MARK))) noteTap(scriptId, level, message, requestId);
     const observedOnly = kind === "observed" && level === "debug";
-    const entry: LogEntry = { tabId, scriptId, level, message, at: Date.now(), ...(observedOnly ? { kind: "observed" as const } : {}), ...(requestId ? { requestId } : {}), ...(ctx ? { ctx } : {}) };
+    const entry: LogEntry = { tabId, scriptId, level, message, at: Date.now(), ...(observedOnly ? { kind: "observed" as const } : {}), ...(requestId ? { requestId } : {}), ...(ctx ? { ctx } : {}), ...(tags ? { tags } : {}) };
     if (observedOnly) pushCapped(observedLogs, entry, MAX_OBSERVED_PER_TAB);
     else {
         pushCapped(tabLogs, entry, MAX_PER_TAB);
-        saveLine(level, `tab=${tabId}${scriptId ? ` script=${scriptId}` : ""} ${message}`, entry.at);
+        saveLine(level, message, entry.at, { ...(tabId >= 0 ? { tabId } : {}), ...(scriptId ? { tweakId: scriptId } : {}), ...(requestId ? { requestId } : {}), ...tags });
         if (scriptId && !message.includes("[perf]")) {
             const m = message.match(/^\[([^\]]+)\]/);
             perf.scriptLog(scriptId, m ? m[1] : scriptId);
@@ -111,7 +131,7 @@ export function onScriptActivity(cb: (tabId: number, scriptId: string) => void):
 export function noteRan(tabId: number, scriptId: string, name: string, api: unknown, url: unknown): void {
     if (!isRanApi(api) || typeof url !== "string" || !/^https?:/.test(url)) return;
     if (tabId >= 0) for (const cb of activityListeners) cb(tabId, scriptId);
-    log(tabId, `[${String(name).replace(/[\[\]]/g, "") || scriptId}] ${RAN_ACTIONS[api]}`, "debug", scriptId, "observed", url.split("#")[0]);
+    log(`[${String(name).replace(/[\[\]]/g, "") || scriptId}] ${RAN_ACTIONS[api]}`, { tabId, level: "debug", scriptId, kind: "observed", url: url.split("#")[0] });
 }
 
 // ---- tap registry: did a script's handler run for a URL? ----
@@ -201,7 +221,7 @@ export function __resetTaps(): void {
 
 /** A handler ran for `url` but changed nothing: a DEBUG line that marks the request "observed". */
 export function logObserved(tabId: number, scriptName: string, handler: string, url: string, scriptId: string, requestId?: string): void {
-    log(tabId, observedLine(scriptName, handler, url), "debug", scriptId, "observed", undefined, requestId);
+    log(observedLine(scriptName, handler, url), { tabId, level: "debug", scriptId, kind: "observed", requestId });
 }
 
 /** every tab's retained LOG lines, oldest first (diagnostic report) */
@@ -229,7 +249,7 @@ export function clearTab(tabId: number): void {
 }
 
 export function scriptError(scriptId: string, message: string): void {
-    log(-1, message, "error", scriptId);
+    log(message, { level: "error", scriptId });
 }
 
 // ---- per-script runtime errors (indicator in the manager list + popup) ----

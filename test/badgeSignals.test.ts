@@ -11,9 +11,9 @@ describe("badge signals", () => {
         noteRan(3, "c", "C", "nope", "https://site.test/"); // not a ran api
         noteRan(3, "d", "D", "onPage", "chrome://newtab/"); // not a web page
         noteRan(-1, "e", "E", "onPage", "https://site.test/"); // no tab
-        log(3, "[F] onPage: boom", "error", "f");
-        log(3, "[G] console.error: hi", "error", "g"); // the script's own console.error
-        log(3, "[H] fine", "info", "h");
+        log("[F] onPage: boom", { tabId: 3, level: "error", scriptId: "f" });
+        log("[G] console.error: hi", { tabId: 3, level: "error", scriptId: "g" }); // the script's own console.error
+        log("[H] fine", { tabId: 3, scriptId: "h" });
         off();
         noteRan(3, "z", "Z", "onPage", "https://site.test/");
         expect(seen).toEqual([

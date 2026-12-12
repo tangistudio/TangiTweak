@@ -54,8 +54,10 @@ describe("perfMonitor", () => {
         perf.storeWriteWhileOff("TangiRay", "frame-events#0", "1.1.a");
         perf.storeWriteWhileOff("TangiRay", "frame-events#0", "2.1.b");
         perf.sessionWrite("TangiRay", { stores: ["frame-events#0\u00001.1.a", "frame-events#0\u00002.1.b", "state#1"], bytes: 2_200_000, syncMs: 180, ms: 450 });
-        expect(getDebugBuffer().filter((e) => e.src === "perf").map((e) => e.msg)).toEqual([
-            '"TangiRay" is off, but its store "frame-events#0" still gets writes (page 1.1.a)',
+        const entries = getDebugBuffer().filter((e) => e.src === "perf");
+        expect(entries[0].tags).toEqual({ tweak: "TangiRay" });
+        expect(entries.map((e) => e.msg)).toEqual([
+            'tweak is off, but its store "frame-events#0" still gets writes (page 1.1.a)',
             'slow storeOwner:sessionWrite — 450 ms ("TangiRay" 2148 KB, 180 ms blocking: frame-events#0 ×2, state#1)',
         ]);
     });
@@ -89,7 +91,8 @@ describe("perfMonitor", () => {
         }
         const warns = getDebugBuffer().filter((e) => e.src === "perf" && e.level === "warn");
         expect(warns).toHaveLength(1);
-        expect(warns[0].msg).toContain('high store write rate: "noisy-tweak" store "state"');
+        expect(warns[0].msg).toContain('high store write rate: store "state"');
+        expect(warns[0].tags).toEqual({ tweak: "noisy-tweak" });
     });
 
     it("warns once per 60s window on large store writes", () => {
@@ -100,7 +103,8 @@ describe("perfMonitor", () => {
         perf.storeWrite("heavy-tweak", "cache", 500 * 1024);
         const warns = getDebugBuffer().filter((e) => e.src === "perf" && e.level === "warn");
         expect(warns).toHaveLength(1);
-        expect(warns[0].msg).toContain('large store write: "heavy-tweak" store "cache" is 400 KB');
+        expect(warns[0].msg).toContain('large store write: store "cache" is 400 KB');
+        expect(warns[0].tags).toEqual({ tweak: "heavy-tweak" });
     });
 
     it("warns once per 60s window on high-volume script log spam within 10s", () => {
@@ -115,14 +119,16 @@ describe("perfMonitor", () => {
         perf.scriptLog("s1", "Chatty");
         const warns = getDebugBuffer().filter((e) => e.src === "perf" && e.level === "warn");
         expect(warns).toHaveLength(1);
-        expect(warns[0].msg).toContain('log spam: "Chatty" emitted');
+        expect(warns[0].msg).toContain("log spam:");
+        expect(warns[0].tags).toEqual({ tweak: "Chatty", tweakId: "s1" });
     });
 
     it("warns on slow tweak.every runs and counts them in the 60s summary", () => {
         perf.everyRun("poller", 0, 6200, 10_000);
         const warns = getDebugBuffer().filter((e) => e.src === "perf" && e.level === "warn");
         expect(warns).toHaveLength(1);
-        expect(warns[0].msg).toContain('slow every #0: "poller" ran in 6200 ms (interval 10s)');
+        expect(warns[0].msg).toContain("slow every #0: ran in 6200 ms (interval 10s)");
+        expect(warns[0].tags).toEqual({ tweak: "poller" });
     });
 
     it("warns when a ScriptLife handler blocks synchronously for >= 100 ms", () => {

@@ -38,7 +38,7 @@ import type { SiteBundle } from "./engine/bundleMode";
 import { routePatterns, type RouteMeta } from "../shared/route";
 import { matchPatternsFor } from "../shared/matcher";
 import type { UserScriptsStatus } from "../shared/userScriptsStatus";
-import { dlogLevel } from "../shared/debugLog";
+import { logger } from "../shared/debugLog";
 import { beginBusy } from "./engine/busy";
 import { contentHash } from "../shared/folderSync";
 import { siteScriptSig } from "../shared/siteCode";
@@ -105,6 +105,9 @@ let sweep: ReturnType<typeof setTimeout> | undefined;
 /** the running sync's current step (its busy label), the slower steps so far, and how long it waited for the one before */
 let syncStep = "";
 let syncSteps: string[] = [];
+/** numbers each sync for its log lines (op=userScripts#N) */
+let syncSeq = 0;
+const syncLog = () => logger("userScripts", { op: `userScripts#${syncSeq}` });
 let syncQueuedMs = 0;
 
 async function step<T>(name: string, work: () => Promise<T>): Promise<T> {
@@ -235,11 +238,12 @@ export function syncUserScripts(scripts?: IsoScript[], site?: SiteScript[]): Pro
             queuedSync = null;
             started = true;
             syncStep = "start";
+            syncSeq++;
             syncSteps = [];
             syncQueuedMs = Date.now() - queuedAt;
             return doSync(wanted);
         })
-        .catch((e: any) => dlogLevel("userScripts", "warn", `syncing user scripts failed at ${syncStep}: ${e?.message || e}`))
+        .catch((e: any) => syncLog().warn(`syncing user scripts failed at ${syncStep}`, { error: e }))
         .finally(end);
     return syncing;
 }
@@ -264,9 +268,9 @@ async function ensureWorlds(us: any, perWorld: boolean, ids: string[]): Promise<
 async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
     const t0 = Date.now();
     const st = await step("status", () => userScriptsStatus(true));
-    if (st !== "ok") return dlogLevel("userScripts", "debug", `user scripts: sync skipped, status ${st}`);
+    if (st !== "ok") return syncLog().debug(`user scripts: sync skipped, status ${st}`);
     const us = api();
-    if (!us) return dlogLevel("userScripts", "debug", "user scripts: sync skipped, chrome.userScripts is missing");
+    if (!us) return syncLog().debug("user scripts: sync skipped, chrome.userScripts is missing");
     const perWorld = typeof us.getWorldConfigurations === "function";
     const source = await step("runtime", runtimeSource);
     const fromCache = synced !== null;
@@ -344,15 +348,13 @@ async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
         synced = nextSynced;
         clearTimeout(sweep);
         sweep = idle ? setTimeout(() => void syncUserScripts(), lastIdle + IDLE_MS - now) : undefined;
-        dlogLevel(
-            "userScripts",
-            "debug",
+        syncLog().debug(
             `user scripts: ${next.iso.length} isolated, ${next.site.length} onSite registered (${add.length} new, ${change.length} changed, ${gone.length} removed${idle ? `, ${have.size} idle, removed in ${Math.ceil((lastIdle + IDLE_MS - now) / 1000)} s` : ""})${perWorld ? "" : ", shared world"}${fromCache ? " [cached]" : ""} — ${Date.now() - t0} ms${stepNote(size)}`
         );
     } catch (e) {
         clearSyncCache();
         if (fromCache && allowRetry) {
-            dlogLevel("userScripts", "debug", `user scripts: sync failed at ${syncStep} (${(e as any)?.message || e}), retrying from Chrome's list`);
+            syncLog().debug(`user scripts: sync failed at ${syncStep}, retrying from Chrome's list`, { error: e as Error });
             return doSync(next, false);
         }
         throw e;
@@ -436,11 +438,7 @@ export async function runSiteUnits(target: { tabId: number; frameId: number; doc
         }
         const dt = Date.now() - t0;
         if (dt >= 300)
-            dlogLevel(
-                "userScripts",
-                "debug",
-                `onSite execute tab ${tabId} frame ${frameId}${target.url ? ` ${target.url.split(/[?#]/)[0]}` : ""} (${freshUnits.length} unit(s)) — ${dt} ms (wait ${tExec - t0} ms)`
-            );
+            logger("userScripts", { tabId, frameId, documentId, url: target.url?.split("?")[0] }).debug(`onSite execute — ${dt} ms (wait ${tExec - t0} ms)`, { units: freshUnits.length });
     }
 }
 /**
@@ -467,7 +465,7 @@ export async function runIsoScriptsInTab(tabId: number): Promise<void> {
                 js: [{ code: `${preludeFor(s)}\n${source}` }],
             });
         } catch (e: any) {
-            dlogLevel("userScripts", "debug", `isolated bootstrap for ${s.id} in tab ${tabId} failed: ${e?.message || e}`);
+            logger("userScripts", { tabId, tweakId: s.id }).debug("isolated bootstrap failed", { error: e });
         }
     }
 }

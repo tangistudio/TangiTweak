@@ -186,17 +186,17 @@ describe("body tap registry", () => {
     it("onRequest header taps don't count; terminal onRequest results do", () => {
         const t0 = Date.now() - 10;
         logObserved(3, "S", "onRequest", "https://a.test/h", "s1");
-        log(3, "[S] onRequest → request headers (set x) https://a.test/h", "info", "s1");
+        log("[S] onRequest → request headers (set x) https://a.test/h", { tabId: 3, scriptId: "s1" });
         expect(bodyObservedSince("s1", "https://a.test/h", t0)).toBe(false);
-        log(3, "[S] onRequest → block https://a.test/h", "info", "s1");
+        log("[S] onRequest → block https://a.test/h", { tabId: 3, scriptId: "s1" });
         expect(bodyObservedSince("s1", "https://a.test/h", t0)).toBe(true);
     });
 
     it("a script error counts (it ran), the missed line itself doesn't", () => {
         const t0 = Date.now() - 10;
-        log(3, "[S] onResponseBody never ran for https://a.test/m (document) — x", "warn", "s1", "missed", "https://a.test/m");
+        log("[S] onResponseBody never ran for https://a.test/m (document) — x", { tabId: 3, level: "warn", scriptId: "s1", kind: "missed", url: "https://a.test/m" });
         expect(bodyObservedSince("s1", "https://a.test/m", t0)).toBe(false);
-        log(3, "[S] onResponseBody threw: boom", "error", "s1");
+        log("[S] onResponseBody threw: boom", { tabId: 3, level: "error", scriptId: "s1" });
         expect(bodyObservedSince("s1", "https://a.test/m", t0)).toBe(true);
     });
 });

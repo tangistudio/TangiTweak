@@ -22,7 +22,7 @@ import { resolveWorkspaceIcons } from "../../shared/packageModel";
 import { bundleOf, dataReader, scriptRoles } from "../../shared/tweakBundle";
 import { layerOf } from "../../shared/packageMetadata";
 import { loadPackages, packagesSig, packagesSnapshot, requestPackages } from "./packageImports";
-import { dlog, dlogLevel } from "../../shared/debugLog";
+import { dlog, dlogLevel, logger, senderTags } from "../../shared/debugLog";
 import { isThenable, moduleSideEffectProblems, rulesProblems, siteProblems, toastEveryProblems } from "../../shared/compile";
 import "../../shared/transpile";
 import { log, noteRan, getScriptErrors, getScriptTypeErrors, getScriptRuleErrors, getScriptRouteWarnings, getScriptStoreWarnings, setScriptRouteWarnings, bodyObservedSince, bodySkipSince, noteBodySkip } from "./logs";
@@ -166,7 +166,7 @@ export function createPipeline(
                 renavigated.add(key);
                 setTimeout(() => renavigated.delete(key), 10000);
                 if (await cdp.renavigate(d.tabId, d.url)) {
-                    log(d.tabId, `[debugger] page load ${d.url} left before the debugger attached — re-loaded it through the debugger so it is intercepted`, "info");
+                    log(`[debugger] page load ${d.url} left before the debugger attached — re-loaded it through the debugger so it is intercepted`, { tabId: d.tabId });
                 }
             });
         });
@@ -208,7 +208,7 @@ export function createPipeline(
                         if (wsWarned.has(key) || !routeMatches(w.route, d.url, d.method, d.type)) continue;
                         wsWarned.add(key);
                         if (wsWarned.size > 200) wsWarned.delete(wsWarned.values().next().value!);
-                        log(d.tabId, wsUnseen(w.name, routeLabel(w.route), w.strategy, d.url), "warn", w.id, "missed", d.url, d.requestId);
+                        log(wsUnseen(w.name, routeLabel(w.route), w.strategy, d.url), { tabId: d.tabId, level: "warn", scriptId: w.id, kind: "missed", url: d.url, requestId: d.requestId });
                     }
                 }
                 if (d.tabId < 0 || MISSED_SKIP_TYPES.has(d.type) || !bodyWatch.length || !watchedFor(d.url, d.method, d.type).length) return;
@@ -259,7 +259,7 @@ export function createPipeline(
                     bodySkip,
                 });
                 if (!reason) continue;
-                log(d.tabId, missedLine(w.name, routeLabel(w.route), d.url, missedWhat(d.type), reason), "warn", w.id, "missed", d.url, d.requestId);
+                log(missedLine(w.name, routeLabel(w.route), d.url, missedWhat(d.type), reason), { tabId: d.tabId, level: "warn", scriptId: w.id, kind: "missed", url: d.url, requestId: d.requestId });
             }
         }, MISSED_DELAY_MS);
     }
@@ -318,7 +318,7 @@ export function createPipeline(
                 changed = true;
                 if (first) {
                     const name = siteRouteInfo.get(id)?.name ?? toastScripts.get(id)?.meta.name ?? id;
-                    log(tabId, `[${name}] onSite update needs a page reload to run the new code`, "warn", id);
+                    log(`[${name}] onSite update needs a page reload to run the new code`, { tabId, level: "warn", scriptId: id });
                 }
             }
         }
@@ -424,7 +424,7 @@ export function createPipeline(
                     const what = d.type === "main_frame" ? "page load" : d.type;
                     cdpWarned.add(`${d.tabId}|${d.url}`);
                     setTimeout(() => cdpWarned.delete(`${d.tabId}|${d.url}`), 10000);
-                    log(d.tabId, debuggerMissedLine(what, d.url, names, d.fromCache), "warn");
+                    log(debuggerMissedLine(what, d.url, names, d.fromCache), { tabId: d.tabId, level: "warn" });
                 }, 300);
             },
             { urls: ["<all_urls>"] }
@@ -486,7 +486,7 @@ export function createPipeline(
     const onBeforeRequest = (details: any) => {
         if (bypassed(details, `wr:${details.requestId}`)) return {};
         const tabUrl = tabUrlFor(details.tabId, details.url);
-        dlogLevel("pipeline", "debug", "onBeforeRequest", { url: details.url, type: details.type, tabId: details.tabId });
+        logger("pipeline", { tabId: details.tabId, frameId: details.frameId, requestId: details.requestId, url: details.url }).debug("onBeforeRequest", { type: details.type });
 
         // let the CDP strategy ensure attachment for main frames
         if (details.type === "main_frame" && tabUrl !== null) {
@@ -520,15 +520,15 @@ export function createPipeline(
     function applyDisposition(disposition: any, details: any): any {
         switch (disposition.kind) {
             case "redirect": {
-                log(details.tabId, `redirected ${details.url} → ${disposition.url}`, "info");
+                log(`redirected ${details.url} → ${disposition.url}`, { tabId: details.tabId });
                 return { redirectUrl: disposition.url };
             }
             case "cancel": {
-                log(details.tabId, `blocked ${details.url}`, "info");
+                log(`blocked ${details.url}`, { tabId: details.tabId });
                 return { cancel: true };
             }
             case "needsCdp": {
-                dlogLevel("pipeline", "debug", "needsCdp → attach", { url: details.url, tabId: details.tabId });
+                logger("pipeline", { tabId: details.tabId, requestId: details.requestId, url: details.url }).debug("needsCdp → attach");
                 if (details.tabId === -1) {
                     // worker/service-worker initiated (no content scripts
                     // there) — attach to the worker targets directly
@@ -605,7 +605,7 @@ export function createPipeline(
                 dlogLevel("extension", "debug", `${event} listener registered (${extra.join(", ")})`);
             } catch (e: any) {
                 // e.g. a browser build that dropped blocking webRequest
-                log(-1, `[extension] cannot register blocking ${event} listener — the "extension" strategy is inactive in this browser: ${e?.message || e}`, "error");
+                log(`[extension] cannot register blocking ${event} listener — the "extension" strategy is inactive in this browser: ${e?.message || e}`, { level: "error" });
             }
         };
         addBlocking("onBeforeRequest", onBeforeRequest, ["blocking", "requestBody"]);
@@ -625,7 +625,7 @@ export function createPipeline(
         const tr = (details: any, msg: string, level: "debug" | "warn" = "debug") => {
             const t = traced.get(details.requestId);
             if (!t) return;
-            log(details.tabId, `[extension] ${msg}${details.url !== t.url ? ` (originally ${t.url})` : ""}`, level);
+            log(`[extension] ${msg}${details.url !== t.url ? ` (originally ${t.url})` : ""}`, { tabId: details.tabId, level });
         };
         chrome.webRequest.onBeforeRedirect.addListener(
             (d: any) => tr(d, `browser followed redirect ${d.url} → ${d.redirectUrl} (status ${d.statusCode}${d.fromCache ? ", from cache" : ""})`),
@@ -648,7 +648,7 @@ export function createPipeline(
         // (Chromium only)
         if (!__FIREFOX__) (chrome.webRequest as any).onActionIgnored?.addListener((d: any) => {
             const t = traced.get(d.requestId);
-            log(t?.tabId ?? -1, `[extension] the browser IGNORED this extension's "${d.action}"${t ? ` for ${t.url}` : ""} — another extension's change to the same request took precedence (disable other request-modifying extensions, e.g. a second TangiTweak install)`, "warn");
+            log(`[extension] the browser IGNORED this extension's "${d.action}"${t ? ` for ${t.url}` : ""} — another extension's change to the same request took precedence (disable other request-modifying extensions, e.g. a second TangiTweak install)`, { tabId: t?.tabId ?? -1, level: "warn" });
         });
     } else {
         dlog("pipeline", "Chrome MV3: no blocking webRequest — the page strategy carries page fetch/XHR; the debugger or helper strategy carries browser-initiated loads");
@@ -738,7 +738,7 @@ export function createPipeline(
         storageGet: (s, key) => scriptStorageGet(s, key),
         storageSet: async (s, key, value) => void (await scriptStorageSet(s, key, value)),
         paramSet: (s, key, value, lib) => setParamFromCode(s, key, value, lib),
-        log: (tabId, s, level, msg, ctx) => log(tabId, msg, level, s, undefined, undefined, undefined, ctx),
+        log: (tabId, s, level, msg, ctx) => log(msg, { tabId, level, scriptId: s, ctx }),
         ran: (tabId, s, name, api, url) => noteRan(tabId, s, name, api, url),
         previewRun: async (s) => {
             const { overlayRuns, previewWhy } = await hookBundle("", true, s);
@@ -983,7 +983,7 @@ export function createPipeline(
                 perf.hookBundle(Date.now() - hb0, url);
                 // no onSite code goes with it (frameBundle): only the frame's hook knows which units it holds, and asks for the rest (`siteUnits`)
                 const reply = frameBundle(bundle);
-                dlogLevel("pipeline", "debug", "getHookBundle responding", { routes: bundle.count, dom: bundle.domHandlers.length, iso: bundle.isoHandlers.length, overlays: bundle.overlays.length, kb: Math.round(JSON.stringify(reply).length / 1024), url });
+                logger("pipeline", { ...senderTags(sender), url, bundle: bundle.rev }).debug("getHookBundle responding", { routes: bundle.count, dom: bundle.domHandlers.length, iso: bundle.isoHandlers.length, overlays: bundle.overlays.length, kb: Math.round(JSON.stringify(reply).length / 1024), ms: Date.now() - hb0 });
                 sendResponse(reply);
             })();
             return true; // async sendResponse above
@@ -1015,7 +1015,7 @@ export function createPipeline(
                     });
                     sendResponse({ status: res.status });
                 } catch (e: any) {
-                    dlogLevel("userScripts", "debug", `onSite code didn't reach tab ${tabId}: ${e?.message || e}`);
+                    logger("userScripts", { ...senderTags(sender), url: msg.url || undefined }).debug("onSite code didn't reach the frame", { units: keys.length, error: e });
                     sendResponse({ status: "failed" });
                 }
             })();
@@ -1073,7 +1073,7 @@ export function createPipeline(
                 const s = (await listScripts()).find((x) => x.id === msg.scriptId);
                 if (s) {
                     await setScriptLayer(s.id, layer);
-                    log(-1, `[${s.meta.name}] layer = ${layer ?? "automatic"}`, "info", s.id);
+                    log(`[${s.meta.name}] layer = ${layer ?? "automatic"}`, { scriptId: s.id });
                 }
                 sendResponse({});
             })();
@@ -1085,7 +1085,7 @@ export function createPipeline(
                 const s = scripts.find((x) => x.id === msg.scriptId);
                 if (s) {
                     await setParamValue(s.id, msg.key, msg.value);
-                    log(-1, `[${s.meta.name}] param ${msg.key} = ${JSON.stringify(msg.value)}`, "info", s.id);
+                    log(`[${s.meta.name}] param ${msg.key} = ${JSON.stringify(msg.value)}`, { scriptId: s.id });
                 }
                 sendResponse({});
             })();
@@ -1101,7 +1101,7 @@ export function createPipeline(
         }
         // page strategy (page fetch/XHR) — bodies recorded for the Network tab
         if (msg && msg.type === "runRequestDecision") {
-            dlogLevel("pipeline", "debug", `runRequestDecision ${msg.url}`);
+            logger("pipeline", { ...senderTags(sender), url: msg.url }).debug("runRequestDecision", { method: msg.method });
             const tabId = sender?.tab?.id ?? -1;
             const method = msg.method || "GET";
             pageStrategy.runRequestDecision(msg.url, method, tabId, pageRequestBody(msg)).then((r) => {
@@ -1264,6 +1264,8 @@ export function createPipeline(
     chrome.tabs?.onActivated?.addListener(onTabActivated);
     chrome.tabs?.onRemoved?.addListener(onTabGone);
     async function reloadNow(seq: number): Promise<void> {
+        // every line of this pass carries op=reload#seq, so a report shows what one reload did
+        const L = logger("pipeline", { op: `reload#${seq}` });
         invalidateSnapshot();
         const snapGen = snapshotGen;
         const t0 = performance.now();
@@ -1298,7 +1300,7 @@ export function createPipeline(
             analyzed = await analyzeScripts(stored.map((s) => ({ id: s.id, name: s.meta.name, code: s.code, updatedAt: s.updatedAt })), paramValues);
             scripts = withAnalyzedMeta(stored, analyzed);
         } catch (e: any) {
-            dlogLevel("pipeline", "warn", `script analysis failed, using saved routes: ${e?.message || e}`);
+            L.warn("script analysis failed, using saved routes", { error: e });
         }
         lap("analyze");
         const layers = await scriptLayersOf(scripts);
@@ -1344,7 +1346,7 @@ export function createPipeline(
             planReloadDiff(prevReload, nextReload);
         prevReload = appliedSignatures = nextReload;
 
-        dlog("pipeline", "reload", { total: scripts.length, enabled: scripts.filter((x) => x.enabled).map((x) => x.meta.name) });
+        L.debug("reload", { total: scripts.length, enabled: scripts.filter((x) => x.enabled).map((x) => x.meta.name) });
         const t2 = performance.now();
         extensionStrategy.reload(scripts, paramValues);
         pageStrategy.reload(scripts, paramValues);
@@ -1360,7 +1362,7 @@ export function createPipeline(
         toastScripts = new Map(scripts.map((x) => [x.id, x]));
         for (const id of wasOn) if (!toastScripts.get(id)?.enabled) dismissToasts(id);
         for (const x of scripts) if (x.enabled) restyleToasts(x.id, x.meta.toast?.style);
-        void schedules.reload(scripts, paramValues).catch((e: any) => dlogLevel("pipeline", "warn", `schedules: ${e?.message || e}`));
+        void schedules.reload(scripts, paramValues).catch((e: any) => L.warn("schedules failed to reload", { error: e }));
         const t3 = performance.now();
         refreshBodyWatch(scripts);
         setSkipRoutes(scripts);
@@ -1393,9 +1395,7 @@ export function createPipeline(
         }
         pushPreviewUpdate(scripts.map((x) => ({ s: x.id, codeHash: contentHash(x.code) })));
         const end = performance.now();
-        dlogLevel(
-            "compile",
-            "debug",
+        logger("compile", L.tags).debug(
             `timing: reload — ${Math.round(end - t0)} ms (load ${Math.round(t1 - t0)}, analyze ${Math.round(t2 - t1)}, strategies ${Math.round(t3 - t2)}, push ${Math.round(end - t3)})${steps.length ? `: ${steps.join(", ")}` : ""}`
         );
     }

@@ -44,7 +44,7 @@ import { storeOwner } from "./engine/stores";
 import { jsonEqual } from "../shared/storeOps";
 import { SETTINGS_FILE, touchesSettings } from "../shared/settingsJson";
 import { broadcastToUi } from "./engine/logs";
-import { dlogLevel } from "../shared/debugLog";
+import { logger, type LogTags } from "../shared/debugLog";
 import { imageDataUrlToBytes, isImageDataPath } from "../shared/scriptImports";
 import { ancestorFolders, isInFolder } from "../shared/folders";
 import { PACKAGE_TYPINGS_KEY } from "../shared/packageImports";
@@ -112,9 +112,20 @@ let dataFolder = ".tweak";
 
 // ---- one operation at a time ----
 let chain: Promise<unknown> = Promise.resolve();
+/** numbers each serial() operation; its log lines carry op=sync#N */
+let opSeq = 0;
+let opTag: string | undefined;
+const syncLog = (tags: LogTags = {}) => logger("sync", { op: opTag, ...tags });
 /** run `fn` after every queued sync operation; never await serial() from inside one */
 function serial<T>(fn: () => Promise<T>): Promise<T> {
-    const p = chain.then(fn);
+    const p = chain.then(async () => {
+        opTag = `sync#${++opSeq}`;
+        try {
+            return await fn();
+        } finally {
+            opTag = undefined;
+        }
+    });
     chain = p.catch(() => {});
     return p;
 }
@@ -296,7 +307,7 @@ async function writeFile(fileName: string, content: string, track = true): Promi
         await w.close();
         signal(writeKind);
     } catch (e: any) {
-        dlogLevel("sync", "warn", `Folder sync: writing "${fileName}" failed: ${e?.message || e}`);
+        syncLog({ file: fileName }).warn(`Folder sync: writing "${fileName}" failed: ${e?.message || e}`);
         return false;
     }
     if (track && isSyncedFile(fileName)) {
@@ -399,7 +410,7 @@ async function pullChange(file: string, text: string, s: Script): Promise<boolea
         return false;
     }
     if (rec && rec.file === file && isStaleEcho(file, h)) {
-        dlogLevel("sync", "debug", `Folder sync: "${file}" reported an earlier version written by TangiTweak — kept script "${s.meta.name}" and rewrote the file`);
+        syncLog({ file, tweak: s.meta.name, tweakId: s.id }).debug(`Folder sync: "${file}" reported an earlier version written by TangiTweak — kept script "${s.meta.name}" and rewrote the file`);
         rewrite.add(s.id);
         scheduleReconcile();
         return false;
@@ -409,7 +420,7 @@ async function pullChange(file: string, text: string, s: Script): Promise<boolea
     }
     owned.set(s.id, { file, hash: h });
     await saveFromDisk({ id: s.id, code: text, name: s.meta.name });
-    dlogLevel("sync", "info", `Folder sync: "${file}" changed on disk — script "${s.meta.name}" updated`);
+    syncLog({ file, tweak: s.meta.name, tweakId: s.id }).info(`Folder sync: "${file}" changed on disk — script "${s.meta.name}" updated`);
     return true;
 }
 
@@ -474,14 +485,14 @@ async function applyFolderEvents(events: ReturnType<typeof computeEvents>, progr
             const name = displayNameFromFile(f);
             const clash = caseClash(canonicalFileName(name), scripts, s.id);
             if (clash) {
-                dlogLevel("sync", "warn", `Folder sync: "${old}" was renamed to "${f}", but script "${clash.meta.name}" already uses that name (letter case is ignored on macOS/Windows) — renaming its script skipped`);
+                syncLog({ file: f }).warn(`Folder sync: "${old}" was renamed to "${f}", but script "${clash.meta.name}" already uses that name (letter case is ignored on macOS/Windows) — renaming its script skipped`);
                 owned.set(s.id, { file: f, hash: base });
                 break;
             }
             owned.set(s.id, { file: canonicalFileName(name), hash: contentHash(t) });
             await saveFromDisk({ id: s.id, code: t, name });
             await adoptCanonicalName(f, name, t);
-            dlogLevel("sync", "info", `Folder sync: "${old}" renamed to "${f}" — script renamed to "${name}"`);
+            syncLog({ file: f, tweak: name }).info(`Folder sync: "${old}" renamed to "${f}" — script renamed to "${name}"`);
             announce(f);
             break;
         }
@@ -506,7 +517,7 @@ async function applyFolderEvents(events: ReturnType<typeof computeEvents>, progr
         const name = displayNameFromFile(file);
         const clash = caseClash(canonicalFileName(name), scripts);
         if (clash) {
-            dlogLevel("sync", "warn", `Folder sync: "${file}" not imported — script "${clash.meta.name}" already uses that name (letter case is ignored on macOS/Windows)`);
+            syncLog({ file }).warn(`Folder sync: "${file}" not imported — script "${clash.meta.name}" already uses that name (letter case is ignored on macOS/Windows)`);
             continue;
         }
         const id = newId();
@@ -514,7 +525,7 @@ async function applyFolderEvents(events: ReturnType<typeof computeEvents>, progr
         await saveFromDisk({ id, code: text, name });
         await adoptCanonicalName(file, name, text);
         scripts = await scriptsNow();
-        dlogLevel("sync", "info", `Folder sync: new file "${file}" imported as script "${name}"`);
+        syncLog({ file, tweak: name }).info(`Folder sync: new file "${file}" imported as script "${name}"`);
         announce(file);
     }
 
@@ -527,13 +538,13 @@ async function applyFolderEvents(events: ReturnType<typeof computeEvents>, progr
             // edits would be lost — write the file back instead of deleting
             await writingAs("sending", () => writeFile(file, s.code));
             owned.set(s.id, { file, hash: contentHash(s.code) });
-            dlogLevel("sync", "warn", `Folder sync: "${file}" was deleted on disk, but script "${s.meta.name}" has newer changes in the extension — the file was written back`);
+            syncLog({ file, tweak: s.meta.name, tweakId: s.id }).warn(`Folder sync: "${file}" was deleted on disk, but script "${s.meta.name}" has newer changes in the extension — the file was written back`);
             continue;
         }
         owned.delete(s.id);
         staged?.delete(s.id);
         await deleteScript(s.id);
-        dlogLevel("sync", "info", `Folder sync: "${file}" deleted on disk — script "${s.meta.name}" removed`);
+        syncLog({ file, tweak: s.meta.name, tweakId: s.id }).info(`Folder sync: "${file}" deleted on disk — script "${s.meta.name}" removed`);
         announce(file);
     }
 
@@ -547,10 +558,10 @@ async function applyFolderEvents(events: ReturnType<typeof computeEvents>, progr
         if ((await listFolders()).includes(path)) continue;
         try {
             await createFolder(path);
-            dlogLevel("sync", "info", `Folder sync: new folder "${path}" on disk — added`);
+            syncLog({ file: path }).info(`Folder sync: new folder "${path}" on disk — added`);
             announce(key);
         } catch (e: any) {
-            dlogLevel("sync", "warn", `Folder sync: folder "${path}" not added — ${e?.message || e}`);
+            syncLog({ file: path }).warn(`Folder sync: folder "${path}" not added — ${e?.message || e}`);
         }
     }
     const goneFolders = events.removed.filter((k) => k.endsWith("/")).map((k) => k.slice(0, -1));
@@ -559,7 +570,7 @@ async function applyFolderEvents(events: ReturnType<typeof computeEvents>, progr
         const inside = (p: string) => isInFolder(p, path);
         if ((await scriptsNow()).some((x) => inside(x.meta.name)) || (await listDataFiles()).some((d) => inside(d.path))) continue;
         await deleteFolder(path);
-        dlogLevel("sync", "info", `Folder sync: folder "${path}" deleted on disk — removed`);
+        syncLog({ file: path }).info(`Folder sync: folder "${path}" deleted on disk — removed`);
         announce(path + "/");
     }
     return touched;
@@ -578,7 +589,7 @@ async function storeDataFile(partial: { id: string; path?: string; text?: string
     } catch (e: any) {
         if (prev) ownedData.set(partial.id, prev);
         else ownedData.delete(partial.id);
-        dlogLevel("sync", "warn", `Folder sync: "${file}" not applied — ${e?.message || e}`);
+        syncLog({ file }).warn(`Folder sync: "${file}" not applied — ${e?.message || e}`);
         return false;
     }
 }
@@ -605,7 +616,7 @@ async function pullDataChange(file: string, text: string, d: DataFile): Promise<
         await backup(file, d.text, `"${file}" changed on disk while data file "${d.path}" also changed in the extension; the file wins`);
     }
     if (!(await storeDataFile({ id: d.id, text }, file, text))) return false;
-    dlogLevel("sync", "info", `Folder sync: "${file}" changed on disk — data file "${d.path}" updated`);
+    syncLog({ file }).info(`Folder sync: "${file}" changed on disk — data file "${d.path}" updated`);
     return true;
 }
 
@@ -629,7 +640,7 @@ async function applyDataFileEvents(events: ReturnType<typeof computeEvents>, rea
             newFiles.splice(newFiles.indexOf(f), 1);
             gone.delete(old);
             if (await storeDataFile({ id: d.id, path: f, text: t }, f, t)) {
-                dlogLevel("sync", "info", `Folder sync: "${old}" renamed to "${f}" — data file moved`);
+                syncLog({ file: f }).info(`Folder sync: "${old}" renamed to "${f}" — data file moved`);
                 touched = true;
             }
             break;
@@ -651,7 +662,7 @@ async function applyDataFileEvents(events: ReturnType<typeof computeEvents>, rea
         }
         if (!(await storeDataFile({ id: newDataFileId(), path: file, text }, file, text))) continue;
         files = await listDataFiles();
-        dlogLevel("sync", "info", `Folder sync: new file "${file}" imported as a data file`);
+        syncLog({ file }).info(`Folder sync: new file "${file}" imported as a data file`);
         touched = true;
     }
     for (const file of gone) {
@@ -661,12 +672,12 @@ async function applyDataFileEvents(events: ReturnType<typeof computeEvents>, rea
         if (rec && rec.hash !== contentHash(d.text)) {
             await writingAs("sending", () => writeFile(file, d.text));
             ownedData.set(d.id, { file, hash: contentHash(d.text) });
-            dlogLevel("sync", "warn", `Folder sync: "${file}" was deleted on disk, but data file "${d.path}" has newer changes in the extension — the file was written back`);
+            syncLog({ file }).warn(`Folder sync: "${file}" was deleted on disk, but data file "${d.path}" has newer changes in the extension — the file was written back`);
             continue;
         }
         ownedData.delete(d.id);
         await deleteDataFile(d.id);
-        dlogLevel("sync", "info", `Folder sync: "${file}" deleted on disk — data file removed`);
+        syncLog({ file }).info(`Folder sync: "${file}" deleted on disk — data file removed`);
         touched = true;
     }
     return touched;
@@ -686,7 +697,7 @@ async function adoptCanonicalName(fileName: string, scriptName: string, code: st
         await (await parentDir(fileName)).removeEntry(baseName(fileName));
     } catch {}
     known.delete(fileName);
-    dlogLevel("sync", "info", `Folder sync: renamed "${fileName}" → "${canonical}" to match its script name`);
+    syncLog({ file: canonical, tweak: scriptName }).info(`Folder sync: renamed "${fileName}" → "${canonical}" to match its script name`);
 }
 
 // ---- storage → disk ----
@@ -699,7 +710,7 @@ async function removeIfUnchanged(rec: Owned, why: string): Promise<void> {
         return;
     }
     if (contentHash(cur) !== rec.hash) {
-        dlogLevel("sync", "warn", `Folder sync: "${rec.file}" was left on disk (${why}) — it has edits that never reached the extension`);
+        syncLog({ file: rec.file }).warn(`Folder sync: "${rec.file}" was left on disk (${why}) — it has edits that never reached the extension`);
         return;
     }
     await removeFile(rec.file);
@@ -730,7 +741,7 @@ async function reconcileToDisk(): Promise<void> {
         const key = file.toLowerCase();
         const other = claimed.get(key);
         if (other) {
-            if (!clashWarned.has(key)) dlogLevel("sync", "warn", `Folder sync: scripts "${other.meta.name}" and "${s.meta.name}" would share one file on macOS/Windows — "${s.meta.name}" is not written to the folder; rename one of them`);
+            if (!clashWarned.has(key)) syncLog({ tweak: s.meta.name, tweakId: s.id }).warn(`Folder sync: scripts "${other.meta.name}" and "${s.meta.name}" would share one file on macOS/Windows — "${s.meta.name}" is not written to the folder; rename one of them`);
             clashWarned.add(key);
             continue;
         }
@@ -764,7 +775,7 @@ async function writeOut(ownedMap: Map<string, Owned>, id: string, file: string, 
         if (!(await writeFile(file, text))) return false;
         if (!caseOnly) await removeIfUnchanged(old, `${kind} renamed to "${name}"`);
         ownedMap.set(id, { file, hash: h });
-        dlogLevel("sync", "info", `Folder sync: "${old.file}" → "${file}" (${kind} renamed)`);
+        syncLog({ file }).info(`Folder sync: "${old.file}" → "${file}" (${kind} renamed)`);
         return true;
     }
     if (rec && rec.hash === h && !rewrite.has(id)) return false; // in sync
@@ -799,7 +810,7 @@ async function reconcileFoldersToDisk(): Promise<boolean> {
                 await parentDir(f + "/x", true);
                 signal(writeKind);
             } catch (e: any) {
-                dlogLevel("sync", "warn", `Folder sync: creating folder "${f}" failed: ${e?.message || e}`);
+                syncLog({ file: f }).warn(`Folder sync: creating folder "${f}" failed: ${e?.message || e}`);
                 continue;
             }
         }
@@ -850,7 +861,7 @@ async function initialSync(opts: { dry?: boolean; handle?: any; base?: Map<strin
         for (const id of [...owned.keys()]) if (!live.has(id)) owned.delete(id);
         const liveData = new Set((await listDataFiles()).map((d) => d.id));
         for (const id of [...ownedData.keys()]) if (!liveData.has(id)) ownedData.delete(id);
-        dlogLevel("sync", "info", `Folder sync: reconciled — ${out.imported.length} file(s) imported, ${out.written.length} file(s) written from scripts, ${out.conflicts.length} conflict(s)`);
+        syncLog().info(`Folder sync: reconciled — ${out.imported.length} file(s) imported, ${out.written.length} file(s) written from scripts, ${out.conflicts.length} conflict(s)`);
         if (out.imported.length || out.conflicts.some((c) => c.winner === "file")) broadcastToUi({ type: "scriptsChanged", source: "folder" } as any);
         return out;
     } finally {
@@ -916,7 +927,7 @@ async function reconcile(opts: { dry?: boolean; handle?: any; base?: Map<string,
             const name = displayNameFromFile(fileName);
             const clash = caseClash(canonicalFileName(name), scripts);
             if (clash) {
-                if (!dry) dlogLevel("sync", "warn", `Folder sync: "${fileName}" not imported — script "${clash.meta.name}" already uses that name (letter case is ignored on macOS/Windows)`);
+                if (!dry) syncLog({ file: fileName }).warn(`Folder sync: "${fileName}" not imported — script "${clash.meta.name}" already uses that name (letter case is ignored on macOS/Windows)`);
                 continue;
             }
             out.imported.push(fileName);
@@ -960,7 +971,7 @@ async function reconcile(opts: { dry?: boolean; handle?: any; base?: Map<string,
         if (old && old.toLowerCase() !== fileName.toLowerCase()) {
             await removeFile(old);
             known.delete(old);
-            dlogLevel("sync", "info", `Folder sync: "${old}" → "${fileName}" (script renamed while the folder wasn't watched)`);
+            syncLog({ file: fileName }).info(`Folder sync: "${old}" → "${fileName}" (script renamed while the folder wasn't watched)`);
         }
     }
     await initialSyncData(all, readFrom, out, dry, opts.base ? new Map() : ownedData, dataFiles, skip);
@@ -973,7 +984,7 @@ async function reconcile(opts: { dry?: boolean; handle?: any; base?: Map<string,
         try {
             await createFolder(path);
         } catch (e: any) {
-            dlogLevel("sync", "warn", `Folder sync: folder "${path}" not added — ${e?.message || e}`);
+            syncLog({ file: path }).warn(`Folder sync: folder "${path}" not added — ${e?.message || e}`);
         }
     }
     return out;
@@ -1115,13 +1126,13 @@ async function applyDiskData(path: string, text: string | null): Promise<boolean
         applyingDiskData = false;
     }
     if (error) {
-        if (!dataBroken.has(path)) dlogLevel("sync", "warn", `Folder sync: ${path} has an error and was not applied: ${error}`);
+        if (!dataBroken.has(path)) syncLog({ file: path }).warn(`Folder sync: ${path} has an error and was not applied: ${error}`);
         dataBroken.add(path);
         return false;
     }
     dataBroken.delete(path);
     signal("receiving");
-    dlogLevel("sync", "info", text === null ? `Folder sync: ${path} was deleted — back to its defaults` : `Folder sync: ${path} changed on disk — applied`);
+    syncLog({ file: path }).info(text === null ? `Folder sync: ${path} was deleted — back to its defaults` : `Folder sync: ${path} changed on disk — applied`);
     return true;
 }
 
@@ -1277,7 +1288,7 @@ async function exportTweakDataNow(force = false, only?: TweakTarget[]): Promise<
         }
         perf.exportTweakData(Date.now() - t0, want.size);
     } catch (e: any) {
-        dlogLevel("sync", "warn", `Folder sync: writing the tweaks' ${dataFolder} folders failed: ${e?.message || e}`);
+        syncLog().warn(`Folder sync: writing the tweaks' ${dataFolder} folders failed: ${e?.message || e}`);
     }
 }
 
@@ -1336,7 +1347,7 @@ async function renameDataFolders(to: string): Promise<void> {
             continue;
         }
         if (await folderExists(`${root}${to}`)) {
-            dlogLevel("sync", "warn", `Folder sync: ${root}${to} already exists — ${root}${from} stays where it is (move its files yourself)`);
+            syncLog().warn(`Folder sync: ${root}${to} already exists — ${root}${from} stays where it is (move its files yourself)`);
             continue;
         }
         try {
@@ -1344,7 +1355,7 @@ async function renameDataFolders(to: string): Promise<void> {
             await (await parentDir(`${root}${from}`)).removeEntry(from, { recursive: true });
             signal(writeKind);
         } catch (e: any) {
-            dlogLevel("sync", "warn", `Folder sync: moving ${root}${from} to ${root}${to} failed: ${e?.message || e}`);
+            syncLog().warn(`Folder sync: moving ${root}${from} to ${root}${to} failed: ${e?.message || e}`);
         }
     }
     dataFolder = to;
@@ -1364,7 +1375,7 @@ async function exportSettings(force = false): Promise<void> {
     try {
         const existing = await readSettingsFile();
         if (!force && existing && !settingsTextParses(existing.text)) {
-            if (!settingsBroken) dlogLevel("sync", "warn", `Folder sync: ${SETTINGS_FILE} on disk has a JSON error — it is not overwritten until it is fixed (changes made meanwhile are written then)`);
+            if (!settingsBroken) syncLog({ file: SETTINGS_FILE }).warn(`Folder sync: ${SETTINGS_FILE} on disk has a JSON error — it is not overwritten until it is fixed (changes made meanwhile are written then)`);
             settingsBroken = true;
             return;
         }
@@ -1375,7 +1386,7 @@ async function exportSettings(force = false): Promise<void> {
             settingsSig = (await readSettingsFile())?.sig ?? null;
         }
     } catch (e: any) {
-        dlogLevel("sync", "warn", `Folder sync: writing ${SETTINGS_FILE} failed: ${e?.message || e}`);
+        syncLog({ file: SETTINGS_FILE }).warn(`Folder sync: writing ${SETTINGS_FILE} failed: ${e?.message || e}`);
     }
 }
 
@@ -1469,12 +1480,12 @@ async function pollSettings(): Promise<boolean> {
     await whileBusy(async () => {
         const { error } = await applySettingsText(f.text);
         if (error) {
-            dlogLevel("sync", "warn", `Folder sync: ${SETTINGS_FILE} has an error and was not applied: ${error}`);
+            syncLog({ file: SETTINGS_FILE }).warn(`Folder sync: ${SETTINGS_FILE} has an error and was not applied: ${error}`);
             return;
         }
         settingsBroken = false;
         signal("receiving");
-        dlogLevel("sync", "info", `Folder sync: ${SETTINGS_FILE} changed on disk — reloaded the whole file`);
+        syncLog({ file: SETTINGS_FILE }).info(`Folder sync: ${SETTINGS_FILE} changed on disk — reloaded the whole file`);
         await writingAs("receiving", () => exportSettings());
         await persistState();
     }, "folderSync:pollSettings");
@@ -1542,7 +1553,7 @@ async function pollNow(): Promise<void> {
         } else {
             const msg = String(e?.message || e);
             // the same failure repeats every poll; report it once
-            if (msg !== lastPollError) dlogLevel("sync", "warn", `Folder sync: scanning "${displayPath}" failed: ${msg}`);
+            if (msg !== lastPollError) syncLog().warn(`Folder sync: scanning "${displayPath}" failed: ${msg}`);
             lastPollError = msg;
         }
     }
@@ -1583,7 +1594,7 @@ function stopObserver(): void {
 function fallbackToPolling(reason: string): void {
     if (!dirHandle) return;
     stopObserver();
-    dlogLevel("sync", "warn", `Folder sync: ${reason} — falling back to polling`);
+    syncLog().warn(`Folder sync: ${reason} — falling back to polling`);
     startPolling();
     void pollOnce();
 }
@@ -1679,7 +1690,7 @@ async function processObserverBatch(): Promise<void> {
             pause(`Folder sync paused: lost access to "${displayPath}" — open the Editor and click the folder button to re-grant`);
         } else {
             const msg = String(e?.message || e);
-            if (msg !== lastPollError) dlogLevel("sync", "warn", `Folder sync: watching "${displayPath}" failed: ${msg}`);
+            if (msg !== lastPollError) syncLog().warn(`Folder sync: watching "${displayPath}" failed: ${msg}`);
             lastPollError = msg;
         }
     }
@@ -1712,7 +1723,7 @@ async function startObserver(handle: FileSystemDirectoryHandle): Promise<Observe
             observerMode = "direct";
             return "direct";
         } catch (e: any) {
-            dlogLevel("sync", "debug", `Folder sync: direct FileSystemObserver unavailable (${e?.message || e})`);
+            syncLog().debug(`Folder sync: direct FileSystemObserver unavailable (${e?.message || e})`);
         }
     }
     if (!__FIREFOX__ && typeof chrome !== "undefined" && !!(chrome as any).offscreen && typeof chrome.runtime?.sendMessage === "function") {
@@ -1733,9 +1744,9 @@ async function startObserver(handle: FileSystemDirectoryHandle): Promise<Observe
                 observerMode = "offscreen";
                 return "offscreen";
             }
-            dlogLevel("sync", "debug", `Folder sync: offscreen FileSystemObserver unavailable (${resp?.reason || "unknown"})`);
+            syncLog().debug(`Folder sync: offscreen FileSystemObserver unavailable (${resp?.reason || "unknown"})`);
         } catch (e: any) {
-            dlogLevel("sync", "debug", `Folder sync: offscreen FileSystemObserver failed (${e?.message || e})`);
+            syncLog().debug(`Folder sync: offscreen FileSystemObserver failed (${e?.message || e})`);
         }
     }
     return "none";
@@ -1752,7 +1763,7 @@ async function checkObserverHealth(): Promise<void> {
             });
         });
         if (alive || !dirHandle || observerMode !== "offscreen") return;
-        dlogLevel("sync", "debug", "Folder sync: offscreen FileSystemObserver lost — reconnecting");
+        syncLog().debug("Folder sync: offscreen FileSystemObserver lost — reconnecting");
         const mode = await startObserver(dirHandle);
         if (mode === "none" && dirHandle) startPolling();
         await pollOnce();
@@ -1804,7 +1815,7 @@ function pause(reason: string): void {
     const alarms = alarmsApi();
     if (alarms) alarms.clear(SYNC_ALARM);
     broadcastStatus();
-    dlogLevel("sync", "warn", reason);
+    syncLog().warn(reason);
 }
 
 function startPolling(): void {
@@ -1872,7 +1883,7 @@ export function startFromStoredHandle(opts: { fresh?: boolean; token?: string } 
             // cancelled: forget the half-synced folder (what was already copied stays, on both sides)
             if (e?.name === "AbortError") {
                 await stopNow();
-                dlogLevel("sync", "warn", "Folder sync: cancelled, the folder is no longer synced");
+                syncLog().warn("Folder sync: cancelled, the folder is no longer synced");
             }
             throw e;
         }
@@ -1992,15 +2003,15 @@ async function startWork(handle: FileSystemDirectoryHandle, opts: { fresh?: bool
                 const res = await ensurePackageTypingsFiles();
                 if (res.changed) {
                     await persistState();
-                    dlogLevel("sync", "debug", `Folder sync: typings updated (${res.summary})`);
+                    syncLog().debug(`Folder sync: typings updated (${res.summary})`);
                 }
             }, "folderSync:typings"));
         });
     }
     broadcastStatus();
     const watchMode = mode === "none" ? "polling" : `FileSystemObserver/${mode}`;
-    dlogLevel("sync", "debug", `Folder sync: start timing — ${Date.now() - t0} ms (settings ${tSettings}, poll ${tPoll}, reconcile ${tReconcile}, tweakData ${tData}, support ${tSupport} [${supportSummary}], watch ${watchMode})`);
-    dlogLevel("sync", "info", `Folder sync: watching "${displayPath}" (${watchMode})`);
+    syncLog().debug(`Folder sync: start timing — ${Date.now() - t0} ms (settings ${tSettings}, poll ${tPoll}, reconcile ${tReconcile}, tweakData ${tData}, support ${tSupport} [${supportSummary}], watch ${watchMode})`);
+    syncLog().info(`Folder sync: watching "${displayPath}" (${watchMode})`);
     return true;
 }
 
@@ -2065,14 +2076,14 @@ export async function initFromStorage(): Promise<void> {
     try {
         const perm = await handle.queryPermission({ mode: "readwrite" });
         if (perm !== "granted") {
-            dlogLevel("sync", "warn", `Folder sync paused: the browser needs permission for "${handle.name}" again — open the Editor and click the folder button to re-grant`);
+            syncLog().warn(`Folder sync paused: the browser needs permission for "${handle.name}" again — open the Editor and click the folder button to re-grant`);
             paused = true;
             broadcastStatus();
             return;
         }
         await startFromStoredHandle();
     } catch (e: any) {
-        dlogLevel("sync", "warn", `Folder sync could not resume: ${e?.message || e}`);
+        syncLog().warn(`Folder sync could not resume: ${e?.message || e}`);
     }
 }
 

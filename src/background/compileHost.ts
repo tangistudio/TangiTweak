@@ -17,7 +17,7 @@
 import { withData, type DataFileSource } from "../shared/compile";
 import { defaultMeta, type ResMeta } from "../shared/metaParser";
 import type { ParamTree } from "../shared/scriptDef";
-import { dlogLevel } from "../shared/debugLog";
+import { dlogLevel, logger } from "../shared/debugLog";
 import { sandboxLink, serveSandbox } from "./sandboxLink";
 import type { ScriptRules } from "../shared/rulesProbe";
 import { dataFilesSig, ensureDataFiles, localGet } from "./engine/dataFiles";
@@ -101,7 +101,7 @@ async function sandboxCallSafe(payload: any): Promise<any | null> {
 serveSandbox({
     reverse: async (payload: any) => {
         if (payload.op === "log") {
-            log(typeof payload.tabId === "number" ? payload.tabId : -1, payload.msg, payload.level || "info", payload.scriptId, payload.netKind === "observed" || payload.netKind === "modified" || payload.netKind === "missed" ? payload.netKind : undefined, undefined, typeof payload.requestId === "string" ? payload.requestId : undefined);
+            log(payload.msg, { tabId: typeof payload.tabId === "number" ? payload.tabId : -1, level: payload.level || "info", scriptId: payload.scriptId, kind: payload.netKind === "observed" || payload.netKind === "modified" || payload.netKind === "missed" ? payload.netKind : undefined, requestId: typeof payload.requestId === "string" ? payload.requestId : undefined });
             return {};
         }
         if (payload.op === "paramSet") {
@@ -161,11 +161,10 @@ export async function compileForStorage(
     const resp = await sandboxCallWithData({ op: "compileOne", target, scripts, paramValues: values, extraData: ctx?.data });
     const r = resp?.result;
     if (!r) {
-        dlogLevel("compile", "warn", `compileForStorage "${label}": sandbox compile returned nothing — script meta NOT updated`);
+        logger("compile", { tweak: label, tweakId: ctx?.id }).warn(`compileForStorage "${label}": sandbox compile returned nothing — script meta NOT updated`);
         return { meta: defaultMeta(), paramDefs: {}, error: SANDBOX_COMPILE_FAILED };
     }
-    dlogLevel(
-        "compile", "debug",
+    logger("compile", { tweak: label, tweakId: ctx?.id }).debug(
         `compiled "${label}" → active=${r.meta.active} match=${JSON.stringify(r.meta.match)} params=[${Object.keys(r.paramDefs || {}).join(", ")}] deps=[${(r.deps || []).join(", ")}]${r.error ? " — compile error (in the Problems view)" : ""}`
     );
     return gate({ meta: r.meta, paramDefs: r.paramDefs, error: r.error });
@@ -197,7 +196,7 @@ export async function compileManyForStorage(
     const ungated = new Map<string, Analyzed>();
     const note = (id: string, r: Analyzed) => {
         const name = byId.get(id)?.name;
-        dlogLevel("compile", "debug", `compiled "${name}" → active=${r.meta.active} match=${JSON.stringify(r.meta.match)} params=[${Object.keys(r.paramDefs || {}).join(", ")}] deps=[${(r.deps || []).join(", ")}]${r.error ? " — compile error (in the Problems view)" : ""}`);
+        logger("compile", { tweak: name, tweakId: id }).debug(`compiled "${name}" → active=${r.meta.active} match=${JSON.stringify(r.meta.match)} params=[${Object.keys(r.paramDefs || {}).join(", ")}] deps=[${(r.deps || []).join(", ")}]${r.error ? " — compile error (in the Problems view)" : ""}`);
         ungated.set(id, { meta: r.meta, paramDefs: r.paramDefs || {}, error: r.error, ...(r.syntaxError ? { syntaxError: r.syntaxError } : {}), deps: r.deps || [] });
         out.set(id, bundles.gateCompiled(name ?? "", { meta: r.meta, paramDefs: r.paramDefs || {}, error: r.error }));
     };
@@ -213,7 +212,7 @@ export async function compileManyForStorage(
     for (const id of ids) {
         const r = resp?.results?.[id];
         if (r) note(id, r);
-        else dlogLevel("compile", "warn", `compileManyForStorage: sandbox returned nothing for "${byId.get(id)?.name}" — its meta is NOT updated`);
+        else logger("compile", { tweak: byId.get(id)?.name, tweakId: id }).warn(`compileManyForStorage: sandbox returned nothing for "${byId.get(id)?.name}" — its meta is NOT updated`);
     }
     if (ungated.size) {
         const cached = await readAnalyzeCache();
@@ -359,7 +358,7 @@ async function analyzeNow(
         if (r) {
             out.set(s.id, r);
             nextDeps.set(s.id, r.deps || []);
-        } else dlogLevel("compile", "warn", `sandbox analyze returned no result for "${s.name}" — it will not intercept in this bundle`);
+        } else logger("compile", { tweak: s.name, tweakId: s.id }).warn(`sandbox analyze returned no result for "${s.name}" — it will not intercept in this bundle`);
     }
     dlogLevel("compile", "debug", `timing: sandbox analyzed ${missing.length}/${scripts.length} script(s) (${scripts.length - missing.length} cached) — ${Math.round(performance.now() - t0)} ms`);
     const finalSigs = scriptGraph(scripts, paramValues || {}, dataFiles, pkgs, nextDeps).sigs;

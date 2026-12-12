@@ -264,11 +264,11 @@ describe("per-script runtime error tracking", () => {
     it("records script errors (not console.error), clears on demand", async () => {
         const { log, getScriptErrors, clearScriptErrors } = await import("../src/background/engine/logs");
         await clearScriptErrors();
-        log(1, "[S] onRequest threw: boom", "error", "sx");
-        log(1, "[S] onRequest threw: boom2", "error", "sx");
-        log(1, "[S] console.error: user said so", "error", "sy");
-        log(1, "[S] warned", "warn", "sz");
-        log(1, "[engine] not a script", "error", null);
+        log("[S] onRequest threw: boom", { tabId: 1, level: "error", scriptId: "sx" });
+        log("[S] onRequest threw: boom2", { tabId: 1, level: "error", scriptId: "sx" });
+        log("[S] console.error: user said so", { tabId: 1, level: "error", scriptId: "sy" });
+        log("[S] warned", { tabId: 1, level: "warn", scriptId: "sz" });
+        log("[engine] not a script", { tabId: 1, level: "error", scriptId: null });
         await new Promise((r) => setTimeout(r, 10));
         const errs = await getScriptErrors();
         expect([...errs.keys()]).toEqual(["sx"]);

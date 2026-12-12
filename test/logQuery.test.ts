@@ -3,8 +3,8 @@ import { basicSuggest, compileQuery, complete, parseQuery } from "../src/ui/netw
 import { LOG, logHighlight, type LogLine } from "../src/ui/logQuery";
 
 const lines: LogLine[] = [
-    { message: "pipeline: handled GET https://a.test/x", level: "debug", source: "pipeline" },
-    { message: "page loaded", level: "info", source: "page" },
+    { message: "pipeline: handled GET https://a.test/x", level: "debug", source: "pipeline", tags: { tabId: 812, frameId: 0, op: "reload#4", url: "https://a.test/x" } },
+    { message: "page loaded", level: "info", source: "page", tags: { tabId: 81, frameId: 3, tweak: "Dark mode", tweakId: "s9" } },
     { message: "upstream timeout after 30s", level: "warn", source: "myScript" },
     { message: "Fetch failed: connection refused", level: "error", source: "myScript", observed: true },
     { message: "see https://docs.test/help", level: "info", source: "page" },
@@ -46,6 +46,22 @@ describe("Log query dialect", () => {
         expect(bad.message).toMatch(/level: expects/);
         expect("level:loud".slice(bad.start, bad.end)).toBe("loud");
         expect(parseQuery("is:touched", LOG).error?.message).toMatch(/observed, link/);
+    });
+
+    it("tag fields match a line's tab, frame, tweak, op and url", () => {
+        // tab: is the exact id, not "contains"
+        expect(shown("tab:81")).toEqual(["page"]);
+        expect(shown("tab:812")).toEqual(["pipeline:"]);
+        expect(shown("tab:81,812")).toEqual(["pipeline:", "page"]);
+        expect(shown("frame:0")).toEqual(["pipeline:"]);
+        // by name or id
+        expect(shown('tweak:"dark mode"')).toEqual(["page"]);
+        expect(shown("tweak:s9")).toEqual(["page"]);
+        expect(shown("op:reload#4")).toEqual(["pipeline:"]);
+        expect(shown("url:a.test")).toEqual(["pipeline:"]);
+        // excluding a tag keeps the lines that don't have it
+        expect(shown("-tab:812")).toEqual(["page", "upstream", "Fetch", "see"]);
+        expect(parseQuery("tab:abc", LOG).error?.message).toMatch(/tab: expects a number/);
     });
 
     it("highlights the message words it looks for, not excluded ones", () => {

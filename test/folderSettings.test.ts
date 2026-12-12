@@ -259,7 +259,10 @@ describe("a tweak's data folder in the synced folder", () => {
         clearDebugBuffer();
         await sync.startFromStoredHandle();
         expect((await ss.getParamValues(id)).n).toBe(8);
-        expect(getDebugBuffer().filter((e) => e.src === "sync" && /s\/\.tweak\/settings\.json changed on disk/.test(e.msg))).toHaveLength(1);
+        const applied = getDebugBuffer().filter((e) => e.src === "sync" && /s\/\.tweak\/settings\.json changed on disk/.test(e.msg));
+        expect(applied).toHaveLength(1);
+        // the file is a field, and the line belongs to one numbered sync pass
+        expect(applied[0].tags).toEqual({ op: expect.stringMatching(/^sync#\d+$/), file: "s/.tweak/settings.json" });
         await sync.stop();
     }, 20000);
     it("a script change writes only that tweak's data folder, not every tweak's", async () => {

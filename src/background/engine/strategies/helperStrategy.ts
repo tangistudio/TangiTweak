@@ -17,7 +17,7 @@ import { bytesToBase64, base64ToBytes } from "../../../shared/bytesPack";
 import { headerValue, requestBodyFrom } from "../../../shared/requestBody";
 import { type SystemProxyInfo } from "../../../shared/pac";
 import { indexRoutes, takesBinary, type RouteMeta } from "../../../shared/route";
-import { dlogLevel } from "../../../shared/debugLog";
+import { dlogLevel, logger } from "../../../shared/debugLog";
 import { helperInstallCommand, helperInstallShell, isHelperOutdated, MIN_HELPER_VERSION } from "../../../shared/helperInstall";
 import type { Script } from "../scriptStore";
 import { log, noteHelperSkip } from "../logs";
@@ -495,7 +495,7 @@ export class HelperStrategy {
         let dec = await this.run("requestDecision", args);
         const req = { url: m.url, method: m.method, type: c.type };
         const ws = c.type === "websocket" || /websocket/i.test(headerValue(m.headers, "upgrade") || "");
-        const wsWarn = (d: any, what: "redirect" | "replaceResponse") => log(c.tabId, `[helper] [${d.who?.scriptName ?? d.scriptName}] onRequest → ${wsNotApplied(what, "helper", m.url, d.url)}`, "warn", d.who?.scriptId ?? d.scriptId, undefined, undefined, c.requestId);
+        const wsWarn = (d: any, what: "redirect" | "replaceResponse") => log(`[helper] [${d.who?.scriptName ?? d.scriptName}] onRequest → ${wsNotApplied(what, "helper", m.url, d.url)}`, { tabId: c.tabId, level: "warn", scriptId: d.who?.scriptId ?? d.scriptId, requestId: c.requestId });
         if (ws && (dec?.kind === "redirect" || dec?.kind === "respond")) {
             wsWarn(dec, dec.kind === "redirect" ? "redirect" : "replaceResponse");
             dec = null;
@@ -553,7 +553,7 @@ export class HelperStrategy {
                 const body: string | Uint8Array = binary ? bytes : new TextDecoder().decode(bytes);
                 out = await this.run("transform", { ...base, body, contentType });
             } else {
-                dlogLevel("helper", "debug", `binary body (${contentType || "sniffed"}) skipped: no onResponseBody route with binary: true: ${m.url}`);
+                logger("helper", { tabId: c.tabId, requestId: c.requestId, url: m.url }).debug(`binary body (${contentType || "sniffed"}) skipped: no onResponseBody route with binary: true`);
                 noteHelperSkip(m.url, "binary", contentType, c.requestId);
             }
             recordNetBody({ tabId: c.tabId, url: m.url, method: m.method, original: bytes, modified: out, requestId: c.requestId });
@@ -562,7 +562,7 @@ export class HelperStrategy {
                 return;
             }
         } else if (m.body.startsWith("skipped:") && this.matching(m.url, m.method, c.type, "body")) {
-            dlogLevel("helper", "debug", `onResponseBody not run (${m.body.slice(8)}): ${m.url}`);
+            logger("helper", { tabId: c.tabId, requestId: c.requestId, url: m.url }).debug(`onResponseBody not run (${m.body.slice(8)})`);
             noteHelperSkip(m.url, m.body.slice(8), pairsToObject(m.headers)["content-type"] || "", c.requestId);
         }
         this.send(headersChanged ? { t: "continue", id: m.id, headers } : { t: "continue", id: m.id });

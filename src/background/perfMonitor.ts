@@ -10,7 +10,7 @@
  * - `startLoopWatch`: a 1 s tick that measures how long the event loop was
  *   blocked and names long-running busy work (busy.ts).
  */
-import { dlogLevel } from "../shared/debugLog";
+import { dlogLevel, logger } from "../shared/debugLog";
 import { busyNow } from "./engine/busy";
 
 export const SLOW_OP_MS = 100;
@@ -247,11 +247,11 @@ export const perf = {
         win.storeCounts.set(key, n);
         if (n >= STORE_STORM_COUNT && !win.stormWarned.has(key)) {
             win.stormWarned.add(key);
-            dlogLevel("perf", "warn", `high store write rate: "${scriptName}" store "${storeName}" wrote ${n}x in <60s`);
+            logger("perf", { tweak: scriptName }).warn(`high store write rate: store "${storeName}" wrote ${n}x in <60s`);
         }
         if (typeof bytes === "number" && bytes >= LARGE_STORE_BYTES && !win.largeStoreWarned.has(key)) {
             win.largeStoreWarned.add(key);
-            dlogLevel("perf", "warn", `large store write: "${scriptName}" store "${storeName}" is ${Math.round(bytes / 1024)} KB`);
+            logger("perf", { tweak: scriptName }).warn(`large store write: store "${storeName}" is ${Math.round(bytes / 1024)} KB`);
         }
         maybeFlush();
     },
@@ -260,7 +260,7 @@ export const perf = {
         const key = `${scriptName}/${storeName}`;
         if (win.offWriteWarned.has(key)) return;
         win.offWriteWarned.add(key);
-        dlogLevel("perf", "warn", `"${scriptName}" is off, but its store "${storeName}" still gets writes${page ? ` (page ${page})` : ""}`);
+        logger("perf", { tweak: scriptName }).warn(`tweak is off, but its store "${storeName}" still gets writes${page ? ` (page ${page})` : ""}`);
     },
     /** the store owner snapshotted a script's changed stores to IndexedDB (survives a service-worker restart) */
     sessionWrite(scriptName: string, w: { stores: string[]; bytes: number; syncMs: number; ms: number }): void {
@@ -286,14 +286,14 @@ export const perf = {
             b.count++;
             if (b.count >= LOG_SPAM_COUNT && !win.logSpamWarned.has(scriptId)) {
                 win.logSpamWarned.add(scriptId);
-                dlogLevel("perf", "warn", `log spam: "${label}" emitted ${b.count} logs in <10s`);
+                logger("perf", { tweak: label, tweakId: scriptId }).warn(`log spam: ${b.count} logs in <10s`);
             }
         }
         maybeFlush(now);
     },
     everyRun(scriptName: string, index: number, ms: number, periodMs?: number): void {
         win.everySlow++;
-        dlogLevel("perf", "warn", `slow every #${index}: "${scriptName}" ran in ${Math.round(ms)} ms${periodMs ? ` (interval ${Math.round(periodMs / 1000)}s)` : ""}`);
+        logger("perf", { tweak: scriptName }).warn(`slow every #${index}: ran in ${Math.round(ms)} ms${periodMs ? ` (interval ${Math.round(periodMs / 1000)}s)` : ""}`);
         maybeFlush();
     },
     message(type: string, ms: number): void {
