@@ -677,7 +677,8 @@ export function makeLibRequire<L extends ShippedLib>(
     const pkgLibs = new Map<string, L>();
     for (const l of libs) {
         if (l.pkg) {
-            pkgs.modules[l.name] = l.pkg;
+            // the MV3 hook's modules come without code (it runs their units): the unit's key says when the code changed
+            pkgs.modules[l.name] = opts.packageFn && l.fk ? { ...l.pkg, js: l.fk } : l.pkg;
             pkgLibs.set(l.name, l);
         }
         else if (l.alias !== undefined) pkgs.aliases[l.name] = l.alias;

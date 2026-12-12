@@ -497,6 +497,31 @@ tweak.onRequest({ url: "*://a.test/*", strategy: "helper" }, () => {});`;
         expect(ran).toEqual(["t/util"]);
         expect(() => requireFrom("t/main")("https://unpkg.com/esm-lib@1.0.0")).toThrow(/URL imports aren't supported/);
     });
+
+    it("the MV3 hook's package modules come without code: the realm reuses one while its unit key holds and re-runs it when the key changes", () => {
+        const url = "https://unpkg.com/keyed-lib@1.0.0/index.js";
+        const runs: string[] = [];
+        const load = (fk: string) =>
+            makeLibRequire(
+                [
+                    { name: "https://unpkg.com/keyed-lib@1.0.0", alias: url },
+                    { name: url, fk, pkg: { js: "", requires: {} } },
+                    { name: "t/package.json", json: JSON.stringify({ name: "t", tangitweak: {}, dependencies: { "keyed-lib": "1.0.0" } }) },
+                ],
+                () => {},
+                {
+                    onSite: true,
+                    packageFn: (l) => (_require, module) => {
+                        runs.push(l.fk!);
+                        module.exports = { fk: l.fk };
+                    },
+                }
+            )("t/main")("keyed-lib");
+        expect(load("A").fk).toBe("A");
+        expect(load("A").fk).toBe("A");
+        expect(load("B").fk).toBe("B");
+        expect(runs).toEqual(["A", "B"]);
+    });
 });
 
 describe("package typings", () => {
