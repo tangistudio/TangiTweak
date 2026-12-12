@@ -16,6 +16,7 @@ its section below.
 ### Fixed
 
 - **Pages no longer get onSite code they already have.** After TangiTweak reloaded, turning a tweak on or off (or going back to a page) sent every frame of every open tab all of that tweak's onSite code again, about 3.4 MB per frame for a big tweak, even though the page still had it. Now each frame asks only for the code it's missing.
+- **A page with more than 10 onPage tweaks runs all of them.** Chrome gives a page at most 10 separate worlds for onPage code and runs the rest in its default world, which TangiTweak didn't set up, so the 11th tweak and later ones never started. The default world is now set up too.
 - **Imports in comments and strings are ignored.** A commented-out URL import no longer shows "URL imports aren't supported", and an import written inside a string no longer loads that package. A CommonJS package with `import` in a string is no longer treated as an ES module.
 - **No false "JSX needs a .tsx file" error.** A `.ts` script with a `<HTMLElement>el` cast or a tag-like string, comment or regex such as `/<br\s*\/?>/` was marked as JSX. The Editor now checks with the parser instead.
 - **A store over its 1 MB limit says so once and names what fills it.** A tweak writing to a full store used to log the error on every change (one tweak hit it 206 times). Now it is reported once, until the store shrinks, with its biggest keys, for example `over 1 MB (log 640 KB, entities 410 KB)`.

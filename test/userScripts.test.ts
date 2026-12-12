@@ -109,7 +109,7 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         expect(m.us.register).not.toHaveBeenCalled();
     });
 
-    it("registers one USER_SCRIPT per script, in its own world with messaging and an eval CSP", async () => {
+    it("registers one USER_SCRIPT per script, in its own world with messaging and an eval CSP; so is the default world, where Chrome runs the scripts past 10 worlds in a page", async () => {
         const m = mockChrome();
         expect(await userScriptsStatus(true)).toBe("ok");
         await syncUserScripts([
@@ -117,6 +117,7 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
             { id: "s2", routes: [route("https://b.example/*")] },
         ]);
         expect(m.worlds).toEqual([
+            { csp: ISO_WORLD_CSP, messaging: true },
             { worldId: "s1", csp: ISO_WORLD_CSP, messaging: true },
             { worldId: "s2", csp: ISO_WORLD_CSP, messaging: true },
         ]);
@@ -442,7 +443,7 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         const site1 = { id: "s1", units: ["u1"], routes: [siteRoute("https://a.example/*")] };
         await syncUserScripts([s1, s2], [site1]);
         expect(m.us.getScripts.mock.calls.filter((c: any[]) => c.length === 0)).toHaveLength(1);
-        expect(m.us.configureWorld).toHaveBeenCalledTimes(2);
+        expect(m.us.configureWorld).toHaveBeenCalledTimes(3); // s1, s2 and the default world
 
         m.us.getScripts.mockClear();
         m.us.configureWorld.mockClear();

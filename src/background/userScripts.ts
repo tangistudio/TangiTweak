@@ -215,20 +215,21 @@ export function syncUserScripts(scripts?: IsoScript[], site?: SiteScript[]): Pro
     return syncing;
 }
 
+/**
+ * The default world ("") always: Chrome runs at most 10 user-script worlds in
+ * one document and injects the scripts past them into the default world
+ * (Chromium issue 331680187), where without messaging the runtime never
+ * connects.
+ */
 async function ensureWorlds(us: any, perWorld: boolean, ids: string[]): Promise<void> {
-    if (perWorld) {
-        const missing = ids.filter((id) => !configuredWorlds.has(id));
-        if (!missing.length) return;
-        await Promise.all(
-            missing.map(async (id) => {
-                await us.configureWorld({ worldId: id, csp: ISO_WORLD_CSP, messaging: true });
-                configuredWorlds.add(id);
-            })
-        );
-    } else if (ids.length && !configuredWorlds.has("")) {
-        await us.configureWorld({ csp: ISO_WORLD_CSP, messaging: true });
-        configuredWorlds.add("");
-    }
+    if (!ids.length) return;
+    const missing = ["", ...(perWorld ? ids : [])].filter((id) => !configuredWorlds.has(id));
+    await Promise.all(
+        missing.map(async (id) => {
+            await us.configureWorld({ ...(id ? { worldId: id } : {}), csp: ISO_WORLD_CSP, messaging: true });
+            configuredWorlds.add(id);
+        })
+    );
 }
 
 async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
