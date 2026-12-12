@@ -11,7 +11,7 @@ import { startPackageUpdates } from "./engine/packages";
 import { installTargetUrl } from "../shared/packageSource";
 import { addUiPort, clearTab, clearLogHistory, log, noteRan, broadcastEntry, broadcastToUi, clearScriptErrors, setScriptTypeErrors, onScriptActivity, onScriptProblemsChanged, getScriptProblems } from "./engine/logs";
 import { onScriptsChanged, listScripts, refreshStaleMeta } from "./engine/scriptStore";
-import { dlog, dlogLevel, getDebugBuffer, pushEntry, clearDebugBuffer, setSink, entryText, receivedEntry, senderTags } from "../shared/debugLog";
+import { dlog, dlogLevel, logger, getDebugBuffer, pushEntry, clearDebugBuffer, setSink, entryText, receivedEntry, senderTags } from "../shared/debugLog";
 import * as folderSync from "./folderSync";
 import { addNetworkCountsPort, addNetworkPort } from "./network";
 import { collectDiagnostics } from "./diagnostics";
@@ -308,16 +308,17 @@ chrome.runtime.onMessage.addListener((msg: any, sender, sendResponse) => {
 if (!__FIREFOX__ && chrome.debugger) {
     chrome.debugger.onEvent.addListener((source, method, params) => {
         if (method === "Fetch.requestPaused" && source.tabId !== undefined) {
-            const pp = params as any; dlog("debugger", "requestPaused", { tabId: source.tabId, url: pp?.request?.url, status: pp?.responseStatusCode });
+            const pp = params as any;
+            logger("debugger", { tabId: source.tabId, requestId: pp?.networkId, url: pp?.request?.url }).debug("requestPaused", { status: pp?.responseStatusCode });
             void debuggerStrategy.handlePaused(`tab:${source.tabId}`, params);
         }
     });
     chrome.debugger.onDetach.addListener((source) => {
         if (source.tabId !== undefined) {
-            dlog("debugger", "detached", { tabId: source.tabId });
+            logger("debugger", { tabId: source.tabId }).debug("detached");
             void debuggerStrategy.handleDetach(`tab:${source.tabId}`);
         } else if (source.targetId) {
-            dlog("debugger", "detached", { targetId: source.targetId });
+            logger("debugger").debug("detached", { targetId: source.targetId });
             void debuggerStrategy.handleDetach(`tgt:${source.targetId}`);
         }
     });
@@ -435,7 +436,7 @@ async function bootstrapTab(tabId: number): Promise<boolean> {
         void pipeline.ready.then(() => runIsoScriptsInTab(tabId)).catch(() => {});
         return true;
     } catch (e: any) {
-        dlogLevel("bg", "debug", `bootstrapping tab ${tabId} failed: ${e?.message || e}`);
+        logger("bg", { tabId }).debug("bootstrapping tab failed", { error: e });
         return false;
     } finally {
         bootstrapping.delete(tabId);
