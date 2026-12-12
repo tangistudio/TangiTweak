@@ -314,7 +314,8 @@ export function makeBundleSnapshot(
     pkgs: PackageModules,
     layers: Map<string, ScriptLayers>,
     usStatus: UserScriptsStatus,
-    debuggerOverlays: boolean
+    debuggerOverlays: boolean,
+    unchangedCode?: Pick<BundleSnapshot, "libsOf" | "compiled">
 ): BundleSnapshot {
     const friendly = debuggerFriendly(debuggerOverlays, usStatus, canRunPanes());
     const shadowAll = friendly.overlays;
@@ -345,10 +346,10 @@ export function makeBundleSnapshot(
         analyzed,
         pkgs,
         layers,
-        libsOf: shippedLibs(pageScripts, analyzed, dataFiles, pkgs, paramValues),
+        libsOf: unchangedCode?.libsOf ?? shippedLibs(pageScripts, analyzed, dataFiles, pkgs, paramValues),
         activeEntries,
         isoCandidates,
-        compiled: new Map(),
+        compiled: unchangedCode?.compiled ?? new Map(),
         bundleCache: new Map(),
         isoCache: new Map(),
     };

@@ -28,7 +28,7 @@ import { jsxElementAt } from "../shared/builtinSpecs";
 import { vscodeTargetPath, editorLaunchUrl, launchAppName, type LaunchMode } from "./bundle";
 import { computeDirty } from "./dirtyState";
 import { parseSettings, SETTINGS_FILE, isBodyCap, BODY_CAP_KEY, DEFAULT_BODY_CAP, DEBUGGER_OVERLAYS_KEY, isStoreCap, STORE_CAP_KEY, DEFAULT_STORE_CAP, touchesSettings, isTextTypes, TEXT_TYPES_KEY } from "../shared/settingsJson";
-import { DATA_FOLDER_KEY, dataFolderName, DEFAULT_DATA_FOLDER, TWEAK_SETTINGS_FILE } from "../shared/tweakData";
+import { DATA_FOLDER_KEY, dataFolderName, DEFAULT_DATA_FOLDER, SCRIPT_ENABLED_KEY, TWEAK_SETTINGS_FILE, withScriptSwitch, withSettingsSwitch, type ScriptSwitches } from "../shared/tweakData";
 import { DEFAULT_TEXT_TYPES } from "../shared/bodyKind";
 import { createNetStore, type NetStore } from "./network/netStore";
 import { installTooltips } from "./tooltip";
@@ -36,6 +36,7 @@ import type { ScriptHealthInput } from "../shared/scriptHealth";
 import type { Uri, IPosition, IRange, IKeyboardEvent, editor as MonacoEditor } from "monaco-editor";
 import type { Script } from "../background/engine/scriptStore";
 import type { DataFile } from "../background/engine/dataFiles";
+import type { TweakDataFile } from "../background/tweakDataFiles";
 import { currentSide, currentDock } from "./panelDock";
 import { collectProblems, settingsLink, type Problem, type ProblemGroup, type ProblemMarker } from "./problems";
 import { touchCounts } from "./network/netFormat";
@@ -45,7 +46,7 @@ import { layout, panelTabOf, type PanelTab } from "./state/layout";
 import { appendLog, clearLog, logState } from "./state/log";
 import { badges, badgesChanged, panel, setNetStore, setProblems } from "./state/panel";
 import { actions } from "./shell/actions";
-import { clearSel, everyFolder, explorer, explorerIds, isTweakDataId, isVirtualRootId, moveFocus, pruneCollapsed, revealInExplorer, revealTweakData, setCollapsed, setSel, SETTINGS_ID, startCreate as startCreateRow, syncExplorer, treeRow, treeRows, tweakDataId, tweakDataIn, tweakDataPathOf, visibleRows, type NewKind } from "./state/explorer";
+import { clearSel, everyFolder, explorer, explorerIds, isTweakDataId, isTweakStorePath, isVirtualRootId, moveFocus, pruneCollapsed, revealInExplorer, revealTweakData, setCollapsed, setSel, SETTINGS_ID, startCreate as startCreateRow, syncExplorer, treeRow, treeRows, tweakDataId, tweakDataIn, tweakDataPathOf, visibleRows, type NewKind } from "./state/explorer";
 import { watchPackages } from "./state/packages";
 import { createCodeEditor } from "./shell/codeEditor";
 import { toolbar, type SaveState } from "./state/toolbar";
@@ -57,6 +58,8 @@ import { DIAG_SECTIONS } from "../shared/diagnosticsSections";
 
 // ---- state ----
 let scripts: (Script & { runtimeError?: ScriptHealthInput["runtimeError"]; typeErrors?: string[]; ruleErrors?: string[]; routeWarnings?: string[]; storeWarnings?: string[] } & Partial<Pick<ScriptRole, "role" | "entry">>)[] = [];
+// Also applied to list/settings replies that were already in flight when a switch changed.
+let scriptSwitches: ScriptSwitches = {};
 /** data files (JSON), by path; folders: every folder (explicit + implied), sorted */
 let dataFiles: DataFile[] = [];
 let folders: string[] = [];
@@ -127,8 +130,27 @@ function status(text: string, cls = "", onClick?: () => void): void {
 
 // ---- script list ----
 let settingsModel: any = null;
-let tweakData: { path: string; text: string; root: string; scriptId: string }[] = [];
+let tweakData: TweakDataFile[] = [];
 const tweakDataModels = new Map<string, any>();
+
+function syncTweakDataModel(f: TweakDataFile, force: boolean): void {
+    const id = tweakDataId(f.path);
+    const m = tweakDataModels.get(id);
+    if (!m || m.isDisposed() || m.getValue() === f.text || (!force && selectedId === id && dirty)) return;
+    applyingExternal = true;
+    m.setValue(f.text);
+    applyingExternal = false;
+    setBaseline(m, f.text);
+}
+
+function applySettingsSwitch(f: TweakDataFile): boolean {
+    const enabled = scriptSwitches[f.scriptId];
+    if (typeof enabled !== "boolean" || isTweakStorePath(f.root, f.path)) return false;
+    const text = withSettingsSwitch(f.text, enabled);
+    if (text === f.text) return false;
+    f.text = text;
+    return true;
+}
 
 async function loadSettingsModel(force = false): Promise<void> {
     if (!editor) return;
@@ -157,13 +179,8 @@ async function loadTweakData(force = false): Promise<void> {
     tweakData = files ?? [];
     explorer.tweakData = ref(tweakData.map(({ path, root }) => ({ path, root })));
     for (const f of tweakData) {
-        const id = tweakDataId(f.path);
-        const m = tweakDataModels.get(id);
-        if (!m || m.isDisposed() || m.getValue() === f.text || (!force && selectedId === id && dirty)) continue;
-        applyingExternal = true;
-        m.setValue(f.text);
-        applyingExternal = false;
-        setBaseline(m, f.text);
+        applySettingsSwitch(f);
+        syncTweakDataModel(f, force);
     }
     for (const [id, m] of tweakDataModels) {
         if (tweakData.some((f) => tweakDataId(f.path) === id) || (selectedId === id && dirty)) continue;
@@ -276,11 +293,19 @@ async function saveSettings(): Promise<void> {
     await refresh();
 }
 
-async function refresh(): Promise<void> {
+let refreshVersion = 0;
+let latestRefresh: Promise<void>;
+function refresh(): Promise<void> {
+    return latestRefresh = refreshWorkspace(++refreshVersion);
+}
+
+async function refreshWorkspace(version: number): Promise<void> {
     const prev = scripts;
     const prevData = dataFiles;
-    const [listed, data, dirs] = await Promise.all([send({ type: "listScripts" }), send({ type: "listDataFiles" }), send({ type: "listFolders" })]);
-    scripts = listed;
+    const [listed, data, dirs] = await Promise.all([send<typeof scripts>({ type: "listScripts" }), send({ type: "listDataFiles" }), send({ type: "listFolders" })]);
+    // A newer save may have folded switch overrides into its source records since this read started.
+    if (version !== refreshVersion) return latestRefresh;
+    scripts = listed.map((s) => withScriptSwitch(s, scriptSwitches));
     dataFiles = data || [];
     folders = dirs || [];
     const known = (id: string): boolean => scripts.some((s) => s.id === id) || dataFiles.some((d) => d.id === id);
@@ -322,8 +347,8 @@ function renderList(): void {
 }
 
 async function setScriptEnabled(script: Script, enabled: boolean): Promise<void> {
-    await send({ type: "setEnabled", id: script.id, enabled });
-    await refresh();
+    const res = await send({ type: "setEnabled", id: script.id, enabled });
+    if (res?.error) status(`Couldn't ${enabled ? "enable" : "disable"} ${script.meta.name}: ${res.error}`, "error");
 }
 
 const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
@@ -1533,6 +1558,19 @@ function setupSettings(): void {
         updateOpenVscode();
     });
     chrome.storage.local.onChanged.addListener((c) => {
+        let listChanged = !!(c.resScripts || c.resDataFiles || c.resFolders);
+        if (c[SCRIPT_ENABLED_KEY]) {
+            scriptSwitches = c[SCRIPT_ENABLED_KEY].newValue ?? {};
+            // A save folds overrides back into resScripts. Chrome can omit that key from the
+            // event if the source records were identical, leaving only the cleared switch map.
+            if (!Object.keys(scriptSwitches).length) listChanged = true;
+            if (!listChanged) {
+                scripts = scripts.map((s) => withScriptSwitch(s, scriptSwitches));
+                explorer.scripts = ref(scripts);
+                updateEnabledToggle();
+                for (const f of tweakData) if (applySettingsSwitch(f)) syncTweakDataModel(f, false);
+            }
+        }
         if (c[BODY_CAP_KEY]) settings.bodyCap = bodyCap(c[BODY_CAP_KEY].newValue);
         if (c[STORE_CAP_KEY]) settings.storeCap = storeCap(c[STORE_CAP_KEY].newValue);
         if (c[TEXT_TYPES_KEY]) settings.textTypes = textTypes(c[TEXT_TYPES_KEY].newValue);
@@ -1541,11 +1579,11 @@ function setupSettings(): void {
         if (c.resLogLevel?.newValue) logState.level = c.resLogLevel.newValue;
         if (c.resLogCap?.newValue) logState.cap = c.resLogCap.newValue;
         if (c.resParams || c[DATA_FOLDER_KEY]) void loadTweakData();
-        if (c.resScripts || c.resParams || touchesSettings(c) || c.resDataFiles || c.resFolders) {
+        if (listChanged || c.resParams || touchesSettings(c)) {
             void (async () => {
                 if (selectedId === SETTINGS_ID || settingsModel) await loadSettingsModel();
                 // data files / folders change the script order (folders) or importers' errors
-                if (c.resScripts || c.resDataFiles || c.resFolders) await refresh();
+                if (listChanged) await refresh();
             })();
         }
     });

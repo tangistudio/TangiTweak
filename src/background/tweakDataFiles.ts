@@ -21,6 +21,7 @@ import {
     renderTweakSettings,
     storeFilePath,
     tweakSettingsPath,
+    withScriptSwitch,
 } from "../shared/tweakData";
 
 /** a bundle whose entry owns a data folder */
@@ -38,7 +39,10 @@ export function invalidateTweakTargets(): void {
     cachedTargets = null;
     pendingTargets = null;
 }
-onScriptsChanged(invalidateTweakTargets);
+onScriptsChanged((switches) => {
+    if (!switches || !cachedTargets) return invalidateTweakTargets();
+    cachedTargets = cachedTargets.map((t) => ({ root: t.root, script: withScriptSwitch(t.script, switches) }));
+});
 
 /** the bundles' entries, by bundle folder (cached until scripts or data files change) */
 export async function tweakTargets(): Promise<TweakTarget[]> {
@@ -95,24 +99,30 @@ export interface TweakDataFile {
     scriptId: string;
 }
 
-/** each bundle's data folder files */
-export async function tweakDataFiles(only?: TweakTarget[]): Promise<TweakDataFile[]> {
+/** The canonical settings files, without reading any persisted stores. */
+export async function tweakSettingsFiles(only?: TweakTarget[]): Promise<{ files: TweakDataFile[]; dataFolder: string }> {
     const [df, targets, values, layers] = await Promise.all([getDataFolder(), only ? Promise.resolve(only) : tweakTargets(), loadAllParamValues(), loadScriptLayers()]);
-    const persisted = targets.length ? await storeOwner.exportPersisted(targets.map(({ script }) => ({ id: script.id, name: script.id }))) : {};
-    const out: TweakDataFile[] = [];
-    for (const { root, script } of targets) {
-        const at = { root, scriptId: script.id };
-        out.push({ path: tweakSettingsPath(root, df), text: renderTweakSettings(script.enabled, script.paramDefs, values[script.id], layers[script.id]), ...at });
-        const stores = persisted[script.id] ?? {};
-        for (const id of Object.keys(stores).sort()) if (STORE_ID.test(id)) out.push({ path: storeFilePath(root, df, id), text: renderStoreFile(stores[id] as Record<string, any>), ...at });
-    }
-    return out;
+    const files = targets.map(({ root, script }) => ({
+        root,
+        scriptId: script.id,
+        path: tweakSettingsPath(root, df),
+        text: renderTweakSettings(script.enabled, script.paramDefs, values[script.id], layers[script.id]),
+    }));
+    return { files, dataFolder: df };
 }
 
-/** each bundle's rendered settings.json by folder: what a script change can alter in the data folders */
-export async function tweakSettingsTexts(): Promise<Map<string, string>> {
-    const [df, targets, values, layers] = await Promise.all([getDataFolder(), tweakTargets(), loadAllParamValues(), loadScriptLayers()]);
-    return new Map(targets.map(({ root, script }) => [root, `${df}\0${script.id}\0${renderTweakSettings(script.enabled, script.paramDefs, values[script.id], layers[script.id])}`]));
+/** each bundle's data folder files */
+export async function tweakDataFiles(only?: TweakTarget[]): Promise<TweakDataFile[]> {
+    const { files: settings, dataFolder } = await tweakSettingsFiles(only);
+    const persisted = settings.length ? await storeOwner.exportPersisted(settings.map(({ scriptId }) => ({ id: scriptId, name: scriptId }))) : {};
+    const out: TweakDataFile[] = [];
+    for (const file of settings) {
+        out.push(file);
+        const { root, scriptId } = file;
+        const stores = persisted[scriptId] ?? {};
+        for (const id of Object.keys(stores).sort()) if (STORE_ID.test(id)) out.push({ root, scriptId, path: storeFilePath(root, dataFolder, id), text: renderStoreFile(stores[id] as Record<string, any>) });
+    }
+    return out;
 }
 
 /** `path` is the file a `{ sync: false }` store would have: Folder Sync neither applies nor removes it (another browser's, or from before) */

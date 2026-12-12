@@ -710,7 +710,9 @@ const DAY = 24 * 60 * 60 * 1000;
 
 /** daily update checks (and one at startup when they're overdue) */
 export function startPackageUpdates(): void {
-    onScriptsChanged(() => void serial(prune));
+    onScriptsChanged((switches) => {
+        if (!switches) void serial(prune);
+    });
     const alarms = (chrome as any).alarms;
     if (alarms) {
         // the service worker restarts often: creating it again would push it back each time

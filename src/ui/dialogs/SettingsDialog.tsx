@@ -721,7 +721,7 @@ const STORAGE_GROUP_TIPS = {
 
 const STORAGE_BUCKET_TIPS: Record<string, string> = {
     scripts:
-        "Scripts & code (resScripts in local storage)\n\n" +
+        "Scripts & code (resScripts and switch overrides in resScriptEnabled)\n\n" +
         "Every TangiTweak script and helper module you have created or synced, including its source code, parsed metadata header (name, routes, permissions) and timestamps. Saved permanently on disk.",
     dataFiles:
         "Data files (resDataFiles in local storage)\n\n" +
@@ -739,7 +739,7 @@ const STORAGE_BUCKET_TIPS: Record<string, string> = {
         "Safe to clean: 'Prune caches' removes typings for packages no longer imported.",
     folderSync:
         "Folder sync state (local storage)\n\n" +
-        "Small bookkeeping records used by Folder Sync to track which files were synced, their content hashes, folder layout and script list order (folderSyncKnown, resFolders, resScriptOrder, resMetaVersion).",
+        "Small bookkeeping records used by Folder Sync to track which files were synced, their content hashes, folder layout and script list order (folderSyncKnown, folderSyncDataSigs, resFolders, resScriptOrder, resMetaVersion).",
     settings:
         "Settings, schedules & UI (local storage)\n\n" +
         "Your extension preferences (theme, editor options, network body capture cap, toast placement), scheduled tweak job definitions and run status, site rules and recent script error snapshots.",

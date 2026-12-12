@@ -1,5 +1,6 @@
 import { send, sendWake } from "../lib/messaging";
 import { PACKAGES_KEY } from "../../shared/packageModel";
+import { SCRIPT_ENABLED_KEY, type ScriptSwitches } from "../../shared/tweakData";
 import type { ParamTree } from "../../shared/scriptDef";
 import type { ScriptHealthInput } from "../../shared/scriptHealth";
 import type { ScriptRole } from "../../shared/tweakBundle";
@@ -92,8 +93,8 @@ export interface PopupApi {
     pauseSchedules?(scriptId: string, paused: boolean): Promise<void>;
     /** live per-tweak page overhead on the active tab, keyed by tweak entry script id */
     pageMetrics?(): Promise<Record<string, TweakPageMetrics>>;
-    /** scripts or params changed elsewhere (manager, import, folder sync) — returns an unsubscribe */
-    onChange?(fn: () => void): () => void;
+    /** A switch-only write supplies its small override map; other edits require a fresh list. */
+    onChange?(fn: (switches?: ScriptSwitches) => void): () => void;
 }
 
 // the tab tabStatus() looked at, for fixTab()
@@ -146,7 +147,10 @@ export const chromePopupApi: PopupApi = {
         chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` }, () => void chrome.runtime.lastError);
         window.close();
     },
-    setEnabled: async (id, enabled) => void (await send({ type: "setEnabled", id, enabled })),
+    setEnabled: async (id, enabled) => {
+        const res = await send({ type: "setEnabled", id, enabled });
+        if (res?.error) throw new Error(res.error);
+    },
     clearError: async (id) => void (await send({ type: "clearScriptError", scriptId: id })),
     getParams: (scriptId) => send({ type: "getScriptParams", scriptId }),
     setParam: async (scriptId, key, value) => void (await send({ type: "setScriptParam", scriptId, key, value })),
@@ -188,6 +192,10 @@ export const chromePopupApi: PopupApi = {
     onChange(fn) {
         const l = (c: Record<string, chrome.storage.StorageChange>) => {
             if (c.resScripts || c.resScriptOrder || c.resParams || c.resScriptLayers || c.resDataFiles || c[PACKAGES_KEY]) fn();
+            else if (c[SCRIPT_ENABLED_KEY]) {
+                const switches = c[SCRIPT_ENABLED_KEY].newValue ?? {};
+                fn(Object.keys(switches).length ? switches : undefined);
+            }
         };
         chrome.storage.local.onChanged.addListener(l);
         return () => chrome.storage.local.onChanged.removeListener(l);

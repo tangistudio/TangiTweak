@@ -130,6 +130,23 @@ describe("Popup", () => {
         fireEvent.click(container.querySelector(".switch")!);
         await waitFor(() => expect(container.querySelector(".switch.on")).toBeNull());
         expect(api.calls).toContainEqual(["setEnabled", "a", false]);
+        expect(api.listScripts).toHaveBeenCalledTimes(1);
+    });
+
+    it("applies a switch from another window while the initial list is still loading", async () => {
+        const api = fakeApi([]);
+        let reply!: (s: ScriptInfo[]) => void;
+        api.listScripts = vi.fn(() => new Promise<ScriptInfo[]>((r) => { reply = r; }));
+        let changed!: (switches?: Record<string, boolean>) => void;
+        api.onChange = (fn) => { changed = fn; return () => {}; };
+        render(<Popup api={api} />);
+        changed({ a: false });
+        reply([script("a", "Alpha")]);
+        const toggle = await screen.findByRole("switch");
+        expect(toggle.getAttribute("aria-checked")).toBe("false");
+        changed({ a: true });
+        await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+        expect(api.listScripts).toHaveBeenCalledTimes(1);
     });
 
     it("refreshes the list and an open param fold when storage changes elsewhere", async () => {

@@ -37,7 +37,8 @@ import { effectiveStrategy, indexRoutes, isDebuggerSafeOverlay, isNetKind, isSha
 import { originMatchAny } from "../../shared/matcher";
 import { SiteRulesManager } from "./siteRules";
 import { analyzeScripts, type Analyzed } from "../compileHost";
-import { scriptGraph } from "../../shared/moduleGraph";
+import { scriptGraph, type ScriptGraph } from "../../shared/moduleGraph";
+import { withScriptSwitch, type ScriptSwitches } from "../../shared/tweakData";
 import { ownsAny } from "./strategies/strategyScripts";
 import { recordNetBody } from "../network";
 import { netRouteRefs, reportSkipped, setSkipRoutes, stackFor } from "./skipped";
@@ -893,7 +894,7 @@ export function createPipeline(
             return true;
         }
         if (msg && msg.type === "setEnabled") {
-            setEnabled(msg.id, msg.enabled).then(() => sendResponse({}));
+            setEnabled(msg.id, msg.enabled).then(() => sendResponse({}), (e) => sendResponse({ error: String(e.message ?? e) }));
             return true;
         }
         // packages (install page, Explorer): every reply is the result or {error}
@@ -1143,6 +1144,10 @@ export function createPipeline(
     let userScriptCount = 0;
     /** last applied subsystem signatures for change-set-scoped reloads */
     let prevReload: ReloadSignatures | null = null;
+    // Only a switch may reuse these inputs. A save, a permission/setting change or an
+    // explicit reload invalidates them immediately, even when it joins a running pass.
+    let toggleBase: { snapshot: BundleSnapshot; graph: ScriptGraph; codeHashes: Map<string, string>; checkedStatus?: UserScriptsStatus } | undefined;
+    let pendingSwitches: ScriptSwitches = {};
     /** reload and wait until the current scripts are fully applied, rules included */
     async function settle(): Promise<void> {
         await reload();
@@ -1150,7 +1155,12 @@ export function createPipeline(
         await rulesApplied.catch(() => {});
     }
     /** single-flight coalesced reload: concurrent triggers share one pass and run at most one trailing pass */
-    function reload(): Promise<void> {
+    function reload(switches?: ScriptSwitches): Promise<void> {
+        if (switches) Object.assign(pendingSwitches, switches);
+        else {
+            toggleBase = undefined;
+            pendingSwitches = {};
+        }
         reloadSeq++;
         reloadDirty = true;
         if (!reloadInFlight) {
@@ -1277,62 +1287,72 @@ export function createPipeline(
             if (now - tStep >= 10) steps.push(`${name} ${Math.round(now - tStep)}`);
             tStep = now;
         };
-        await loadTextTypes();
-        lap("textTypes");
-        await loadDataFiles();
-        lap("dataFiles");
-        await loadPackages();
-        lap("packages");
-        const stored = await listScripts();
-        lap("scripts");
-        const paramValues = await loadAllParamValues();
-        lap("params");
-        await prepareStores(stored.map((s) => s.id));
-        lap("stores");
-        // routes come from running each script's top level with its real
-        // params and imports (stored meta had imports stubbed). This
-        // also warms the analyze cache so the next getHookBundle is served
-        // without waking the sandbox (keeps onDocument document_start early).
-        let scripts = stored;
+        const base = toggleBase?.snapshot.pkgs === packagesSnapshot() ? toggleBase : undefined;
+        let scripts: Script[];
+        let paramValues: BundleSnapshot["paramValues"];
+        let layers: BundleSnapshot["layers"];
         let analyzed: Map<string, Analyzed> | undefined;
-        const t1 = performance.now();
-        try {
-            analyzed = await analyzeScripts(stored.map((s) => ({ id: s.id, name: s.meta.name, code: s.code, updatedAt: s.updatedAt })), paramValues);
-            scripts = withAnalyzedMeta(stored, analyzed);
-        } catch (e: any) {
-            L.warn("script analysis failed, using saved routes", { error: e });
+        let t1 = t0;
+        if (base) {
+            ({ paramValues, layers, analyzed } = base.snapshot);
+            scripts = base.snapshot.pageScripts.map((s) => withScriptSwitch(s, pendingSwitches));
+        } else {
+            await loadTextTypes();
+            lap("textTypes");
+            await loadDataFiles();
+            lap("dataFiles");
+            await loadPackages();
+            lap("packages");
+            scripts = await listScripts();
+            lap("scripts");
+            paramValues = await loadAllParamValues();
+            lap("params");
+            await prepareStores(scripts.map((s) => s.id));
+            lap("stores");
+            t1 = performance.now();
+            // Stored meta can have stubbed imports. Analyze with real params and imports before serving frames.
+            try {
+                analyzed = await analyzeScripts(scripts.map((s) => ({ id: s.id, name: s.meta.name, code: s.code, updatedAt: s.updatedAt })), paramValues);
+                scripts = withAnalyzedMeta(scripts, analyzed);
+            } catch (e: any) {
+                L.warn("script analysis failed, using saved routes", { error: e });
+            }
+            lap("analyze");
+            layers = await scriptLayersOf(scripts);
+            lap("layers");
+            scripts = scripts.map((s) => ({ ...s, layers: layers.get(s.id) }));
         }
-        lap("analyze");
-        const layers = await scriptLayersOf(scripts);
-        lap("layers");
-        scripts = scripts.map((s) => ({ ...s, layers: layers.get(s.id) }));
         const isoScripts: IsoScript[] = scripts
             .filter((x) => x.enabled && x.meta.active)
             .map((x) => ({ id: x.id, routes: (x.meta.routes || []).filter((r) => (r.kind === "onDocument" && pageWorld(r) === "isolated") || isShadowOverlay(r, debuggerOverlays)) }))
             .filter((x) => x.routes.length);
         // onSite code: user scripts in the page's world, development or optimized (engine/bundleMode.ts)
         await loadBundleModes();
-        const site = analyzed ? siteScripts(stored, analyzed, packagesSnapshot(), bundleModes) : [];
-        if (analyzed) observeSite(site, stored.map((s) => s.id));
+        const site = analyzed ? siteScripts(scripts, analyzed, packagesSnapshot(), bundleModes) : [];
+        if (analyzed) observeSite(site, scripts.map((s) => s.id));
         lap("site");
-        const usStatus = isoScripts.length || site.length || debuggerOverlays ? await userScriptsStatus(true) : "ok";
+        const needsUserScripts = !!(isoScripts.length || site.length || debuggerOverlays);
+        // A permission change invalidates this generation. The registration sync probes again;
+        // stopping a running tweak mustn't wait behind that browser call.
+        const usStatus = needsUserScripts ? (base?.checkedStatus ?? await userScriptsStatus(true)) : "ok";
         lap("usStatus");
         if (reloadDirty || seq !== reloadSeq) return; // coalesced: a newer trigger will apply the latest state
-        if (analyzed && analyzed.size === stored.length && snapGen === snapshotGen) {
-            snapshot = makeBundleSnapshot(stored, paramValues, analyzed, dataFilesSnapshot(), packagesSnapshot(), layers, usStatus, debuggerOverlays);
-            snapshotStale = false;
-        }
-        lap("snapshot");
-        const analyzedDeps = new Map<string, string[]>();
-        if (analyzed) for (const [id, a] of analyzed) analyzedDeps.set(id, a.deps);
-        const graph = scriptGraph(
-            stored.map((s) => ({ id: s.id, name: s.meta.name, code: s.code })),
+        pendingSwitches = {};
+        const graph = base?.graph ?? scriptGraph(
+            scripts.map((s) => ({ id: s.id, name: s.meta.name, code: s.code })),
             paramValues,
             dataFilesSnapshot(),
             packagesSnapshot(),
-            analyzedDeps
+            analyzed && new Map([...analyzed].map(([id, a]) => [id, a.deps]))
         );
         lap("graph");
+        const codeHashes = base?.codeHashes ?? new Map(scripts.map((s) => [s.id, contentHash(s.code)]));
+        if (analyzed && analyzed.size === scripts.length && snapGen === snapshotGen) {
+            snapshot = makeBundleSnapshot(scripts, paramValues, analyzed, dataFilesSnapshot(), packagesSnapshot(), layers, usStatus, debuggerOverlays, base?.snapshot);
+            snapshotStale = false;
+            toggleBase = { snapshot, graph, codeHashes, checkedStatus: needsUserScripts ? usStatus : base?.checkedStatus };
+        } else toggleBase = undefined;
+        lap("snapshot");
         const nextReload = computeReloadSignatures({
             scripts,
             graphSigs: graph.sigs,
@@ -1354,7 +1374,7 @@ export function createPipeline(
         helperStrategy.reload(scripts, paramValues);
         const prevRulesApplied = rulesApplied;
         rulesApplied = Promise.all([
-            rulesChanged ? rulesStrategy.reload(scripts, paramValues) : prevRulesApplied,
+            rulesChanged ? rulesStrategy.reload(scripts, paramValues, graph) : prevRulesApplied,
             siteRulesChanged ? siteRules.reload(scripts) : Promise.resolve(),
         ]);
         // toasts of tweaks turned off or deleted go; the others take a changed toastStyle
@@ -1386,23 +1406,24 @@ export function createPipeline(
         // (on boot, startup bootstrapping waits for pipeline.ready and fetches fresh bundles).
         if (pageFacingChanged && !isBoot) {
             pushHotUpdate(
-                scripts.filter((x) => x.enabled).map((x) => ({ s: x.id, codeHash: contentHash(x.code) })),
+                scripts.filter((x) => x.enabled).map((x) => ({ s: x.id, codeHash: codeHashes.get(x.id)! })),
                 broadcastAll,
                 allFrames,
                 affectedPatterns,
                 stopped
             );
         }
-        pushPreviewUpdate(scripts.map((x) => ({ s: x.id, codeHash: contentHash(x.code) })));
+        // The editor previews code even when its tweak is off.
+        if (!base) pushPreviewUpdate(scripts.map((x) => ({ s: x.id, codeHash: codeHashes.get(x.id)! })));
         const end = performance.now();
         logger("compile", L.tags).debug(
-            `timing: reload — ${Math.round(end - t0)} ms (load ${Math.round(t1 - t0)}, analyze ${Math.round(t2 - t1)}, strategies ${Math.round(t3 - t2)}, push ${Math.round(end - t3)})${steps.length ? `: ${steps.join(", ")}` : ""}`
+            `timing: reload${base ? " (switch only)" : ""} — ${Math.round(end - t0)} ms (load ${Math.round(t1 - t0)}, analyze ${Math.round(t2 - t1)}, strategies ${Math.round(t3 - t2)}, push ${Math.round(end - t3)})${steps.length ? `: ${steps.join(", ")}` : ""}`
         );
     }
 
-    const off = onScriptsChanged(() => {
+    const off = onScriptsChanged((switches) => {
         invalidateSnapshot();
-        void reload();
+        void reload(switches);
     });
     // a tweak turned stable, its modules got minified, or the bundle mode changed: re-register its onSite code
     installBundleModes();

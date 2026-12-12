@@ -26,7 +26,7 @@ import { probeRules } from "../../compileHost";
 import { log, setScriptRuleErrors } from "../logs";
 import { dataFilesSnapshot } from "../dataFiles";
 import { packagesSnapshot } from "../packageImports";
-import { scriptGraph } from "../../../shared/moduleGraph";
+import { scriptGraph, type ScriptGraph } from "../../../shared/moduleGraph";
 import type { Script } from "../scriptStore";
 import { ownsAny } from "./strategyScripts";
 import { IS_FIREFOX } from "./helperState";
@@ -96,7 +96,7 @@ export class RulesStrategy {
     private observing = false;
     private seen = new Set<string>();
     private readonly onEvent = (d: any): void => this.observe(d);
-    private last: { scripts: Script[]; paramValues: ParamValues } | null = null;
+    private last: { scripts: Script[]; paramValues: ParamValues; graph?: ScriptGraph } | null = null;
     /** scripts that own rules: their stores feed the probe */
     private owners = new Set<string>();
     /** transitive closure of `owners` (owners + their imported libraries): their stores feed the probe */
@@ -112,10 +112,10 @@ export class RulesStrategy {
     /** the rules and errors last applied: a re-probe that finds the same leaves them alone */
     private applied: { sig: string; cache: { active: ActiveRule[]; errors: Record<string, string[]>; names: Record<string, string> } } | null = null;
 
-    reload(scripts: Script[], paramValues?: ParamValues): Promise<void> {
-        this.last = { scripts, paramValues: paramValues || {} };
+    reload(scripts: Script[], paramValues?: ParamValues, graph?: ScriptGraph): Promise<void> {
+        this.last = { scripts, paramValues: paramValues || {}, graph };
         this.chain = this.chain
-            .then(() => this.apply(scripts, paramValues || {}))
+            .then(() => this.apply(scripts, paramValues || {}, graph))
             .catch((e: any) => dlogLevel("rules", "error", `rules reload failed: ${e?.message || e}`));
         return this.chain;
     }
@@ -143,7 +143,7 @@ export class RulesStrategy {
         this.reprobeTimer = setTimeout(() => {
             this.reprobeTimer = null;
             this.nextIsFollowUp = followUp;
-            if (this.last) void this.reload(this.last.scripts, this.last.paramValues);
+            if (this.last) void this.reload(this.last.scripts, this.last.paramValues, this.last.graph);
         }, REPROBE_MS);
     }
 
@@ -155,7 +155,7 @@ export class RulesStrategy {
         return { snaps, revs, tabIds };
     }
 
-    private async apply(scripts: Script[], paramValues: ParamValues): Promise<void> {
+    private async apply(scripts: Script[], paramValues: ParamValues, preparedGraph?: ScriptGraph): Promise<void> {
         if (strategyUnsupported("rules", { firefox: IS_FIREFOX })) return; // routeProblem warns
         const owners = scripts.filter((s) => s.enabled && s.meta.active && ownsAny(s, "rules"));
         this.owners = new Set(owners.map((s) => s.id));
@@ -169,7 +169,7 @@ export class RulesStrategy {
             this.setActive([]);
             return;
         }
-        const graph = scriptGraph(
+        const graph = preparedGraph ?? scriptGraph(
             scripts.map((s) => ({ id: s.id, name: s.meta.name, code: s.code })),
             paramValues,
             dataFilesSnapshot(),

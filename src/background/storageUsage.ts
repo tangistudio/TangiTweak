@@ -277,7 +277,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
     const analyzeCache: Record<string, any> = localAll[STORAGE_KEYS.ANALYZE_CACHE] || {};
 
     // Measure local storage buckets
-    const scriptsBytes = approxBytes(localAll[STORAGE_KEYS.SCRIPTS]);
+    const scriptsBytes = approxBytes(localAll[STORAGE_KEYS.SCRIPTS]) + approxBytes(localAll[STORAGE_KEYS.SCRIPT_ENABLED]);
     const dataFilesBytes = approxBytes(localAll[DATA_FILES_KEY]);
     const pkgModBytes = approxBytes(localAll[PACKAGE_MODULES_KEY]);
     const pkgTypBytes = approxBytes(localAll[PACKAGE_TYPINGS_KEY]);

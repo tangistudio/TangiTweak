@@ -134,6 +134,7 @@ describe("a tweak's data folder in the synced folder", () => {
         await ss.setParamValue(id, "n", 3);
         await sync.flush();
         files.delete("s/.tweak/settings.json");
+        await ss.setEnabled(id, false); // a queued export must leave the unseen deletion for the poller
         await sync.flush();
         expect((await ss.getParamValues(id)).n).toBe(1);
         expect(json("s/.tweak/settings.json")).toEqual({ enabled: true });
@@ -244,6 +245,9 @@ describe("a tweak's data folder in the synced folder", () => {
 
         // clean resume after worker halt: unchanged settings.json and .tweak/settings.json are not re-applied
         sync.halt();
+        // Resume an older profile, which kept the data-folder signatures inside folderSyncKnown.
+        store.folderSyncKnown.dataSigs = store.folderSyncDataSigs;
+        delete store.folderSyncDataSigs;
         clearDebugBuffer();
         const { onBusyChange } = await import("../src/background/engine/busy");
         const busyTransitions: boolean[] = [];
@@ -285,7 +289,7 @@ describe("a tweak's data folder in the synced folder", () => {
         spy.mockRestore();
         await sync.stop();
     }, 20000);
-    it("turning a tweak off re-reads only its settings.json on disk, not its unchanged store files", async () => {
+    it("turning a tweak off touches only its settings.json, without exporting store values or reconciling the workspace", async () => {
         // watched, not polled: the export is the only thing reading the data folder
         (globalThis as any).FileSystemObserver = class {
             async observe() {}
@@ -307,13 +311,24 @@ describe("a tweak's data folder in the synced folder", () => {
             expect(json("kit/.tweak/stores/cart.json")).toEqual({ n: 2 });
 
             const read = new Set<string>();
-            fsOpts.onGetFile = (p) => void (p.includes("/.tweak/") && read.add(p));
+            fsOpts.onGetFile = (p) => void read.add(p);
+            const stores = vi.spyOn(storeOwner, "exportPersisted");
+            const inventory = store.folderSyncKnown;
             const exported = new Promise<void>((r) => vi.spyOn(perf, "exportTweakData").mockImplementationOnce(() => r()));
             await ss.setEnabled(id, false);
             await exported;
             fsOpts.onGetFile = undefined;
             expect(json("kit/.tweak/settings.json")).toEqual({ enabled: false });
             expect([...read]).toEqual(["kit/.tweak/settings.json"]);
+            expect(stores).not.toHaveBeenCalled();
+            expect(store.folderSyncKnown).toBe(inventory);
+            // The worker dies after the next click but before the debounced folder write. Its own previous
+            // write is recognized on resume, so the stale file doesn't undo the latest switch in storage.
+            await ss.setEnabled(id, true);
+            sync.halt();
+            await sync.startFromStoredHandle();
+            expect((await ss.getScript(id))!.enabled).toBe(true);
+            expect(json("kit/.tweak/settings.json")).toEqual({ enabled: true });
             await sync.stop();
         } finally {
             fsOpts.onGetFile = undefined;

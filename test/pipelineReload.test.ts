@@ -21,6 +21,7 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
     let pkgsState: { aliases: Record<string, string>; modules: Record<string, { js: string; requires: Record<string, string> }>; failed: Record<string, string> };
     let syncGate: Promise<void> | null;
     let queryGate: Promise<void> | null;
+    let scriptsChanged: (switches?: Record<string, boolean>) => void;
     let pipeline: { reload(): Promise<void>; ready: Promise<void>; dispose(): void } | null = null;
 
     function makeScript(id: string, name: string, code: string, routes: RouteMeta[], enabled = true): Script {
@@ -128,14 +129,14 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         vi.doMock("../src/background/engine/scriptStore", () => ({
             listScripts: async () => scriptsState,
             getScript: async (id: string) => scriptsState.find((s) => s.id === id),
-            onScriptsChanged: () => () => {},
+            onScriptsChanged: (fn: typeof scriptsChanged) => { scriptsChanged = fn; return () => {}; },
             saveScript: async () => {},
             deleteScript: async () => {},
             setEnabled: async () => {},
             newId: () => "id",
             scriptStorageGet: async () => undefined,
             scriptStorageSet: async () => {},
-            loadAllParamValues: async () => ({}),
+            loadAllParamValues: vi.fn(async () => ({})),
             getParamValues: async () => ({}),
             setParamValue: async () => {},
             setParamFromCode: async () => {},
@@ -153,7 +154,7 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         vi.doMock("../src/background/engine/dataFiles", () => ({
             dataFilesSnapshot: () => [],
             ensureDataFiles: async () => [],
-            loadDataFiles: async () => [],
+            loadDataFiles: vi.fn(async () => []),
         }));
         vi.doMock("../src/background/engine/packageImports", () => ({
             loadPackages: async () => pkgsState,
@@ -225,6 +226,42 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         await p.ready;
         return p;
     }
+
+    it("switches warm bundles without reloading data, analyzing sources or rebuilding the graph; an overlapping edit takes precedence", async () => {
+        const url = "https://example.test/";
+        const route: RouteMeta = { kind: "onDocument", index: 0, url: ["*://example.test/*"], exclude: [] };
+        const script = makeScript("s1", "sample/index", "exports.v = 1", [route]);
+        setScripts([script]);
+        const p = await bootPipeline();
+        const graph = vi.spyOn(await import("../src/shared/moduleGraph"), "scriptGraph");
+        const { loadAllParamValues } = await import("../src/background/engine/scriptStore");
+        const { loadDataFiles } = await import("../src/background/engine/dataFiles");
+        const bundle = () => new Promise<any>((reply) => {
+            for (const listener of msgListeners) listener({ type: "getHookBundle", url }, { frameId: 0 }, reply);
+        });
+        const original = (await bundle()).domHandlers[0].fk;
+        for (const enabled of [false, true]) {
+            setScripts([{ ...script, enabled }]);
+            scriptsChanged({ s1: enabled });
+            await vi.waitFor(async () => expect((await bundle()).domHandlers.map((h: any) => h.fk)).toEqual(enabled ? [original] : []));
+        }
+        expect(analyzeCalls).toBe(1);
+        expect(loadAllParamValues).toHaveBeenCalledTimes(1);
+        expect(loadDataFiles).toHaveBeenCalledTimes(1);
+        expect(graph).not.toHaveBeenCalled();
+
+        let release!: () => void;
+        analyzeGate = new Promise((r) => { release = r; });
+        setScripts([{ ...script, code: "exports.v = 2", enabled: false }]);
+        const edited = p.reload();
+        await vi.waitFor(() => expect(analyzeCalls).toBe(2));
+        setScripts([{ ...script, code: "exports.v = 2", enabled: true }]);
+        scriptsChanged({ s1: true });
+        release();
+        await edited;
+        expect((await bundle()).domHandlers[0].fk).not.toBe(original);
+        expect(graph).toHaveBeenCalledTimes(1);
+    });
 
     it("coalesces overlapping reload() calls into the in-flight pass plus one trailing pass", async () => {
         setScripts([

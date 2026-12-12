@@ -15,6 +15,7 @@ import { allFolders, ancestorFolders, isInFolder, movedPath, stackingOrder } fro
 import { dataFilePathProblem, folderPathProblem, scriptNameProblem, scriptFileKey } from "../../shared/scriptName";
 import { perf } from "../perfMonitor";
 import { STORAGE_KEYS } from "../storageRegistry";
+import { SCRIPT_ENABLED_KEY, withScriptSwitch, type ScriptSwitches } from "../../shared/tweakData";
 import * as storeDb from "./storeDb";
 
 export interface Script {
@@ -36,38 +37,57 @@ const ORDER_KEY = STORAGE_KEYS.SCRIPT_ORDER;
 /** the extension version that compiled the stored meta */
 const META_VERSION_KEY = STORAGE_KEYS.META_VERSION;
 
-const storageGet = localGet;
+/** A source edit folds all outstanding switches into the script records in the same commit.
+ * This also handles explicit enables on save/import, deletions and re-use of an id. */
+async function storageGet(keys: string | string[]): Promise<Record<string, any>> {
+    const wanted = typeof keys === "string" ? [keys] : keys;
+    if (!wanted.includes(STORE_KEY)) return localGet(keys);
+    const obj = await localGet([...wanted, SCRIPT_ENABLED_KEY]);
+    const switches: ScriptSwitches = obj[SCRIPT_ENABLED_KEY] ?? {};
+    const byId: Record<string, Script> = obj[STORE_KEY] ?? {};
+    for (const id of Object.keys(switches)) if (byId[id]) byId[id] = withScriptSwitch(byId[id], switches);
+    return obj;
+}
 
 function storageSet(items: Record<string, any>): Promise<void> {
     const touchesList = LIST_KEYS.some((k) => k in items);
     if (touchesList) dropListCache();
-    return new Promise((resolve) => {
-        chrome.storage.local.set(items, () => {
-            void chrome.runtime.lastError;
+    const patch = STORE_KEY in items ? { ...items, [SCRIPT_ENABLED_KEY]: {} } : items;
+    return new Promise((resolve, reject) => {
+        chrome.storage.local.set(patch, () => {
+            const error = chrome.runtime.lastError;
             if (touchesList) dropListCache();
+            if (error) return reject(new Error(error.message));
+            if (!touchesList && SCRIPT_ENABLED_KEY in items) switchCache = Promise.resolve(items[SCRIPT_ENABLED_KEY]);
             resolve();
         });
     });
 }
 
 // resScripts is ~1.5 MB: reading it on every listScripts() (popup polls, folder sync,
-// diagnostics) stalled the worker for seconds under load. Cache the sorted list; every
-// write here (and any outside change) drops it, so a read that overlaps a write isn't kept.
+// diagnostics) stalled the worker for seconds under load. Source/order changes invalidate
+// both caches; a switch notification can refresh the small map without rereading any source.
 const LIST_KEYS = [STORE_KEY, ORDER_KEY, FOLDERS_KEY];
-let listCache: Promise<{ list: Script[]; byId: Record<string, Script> }> | null = null;
+type ScriptList = { list: Script[]; byId: Record<string, Script> };
+let listCache: Promise<ScriptList> | null = null;
+let switchCache: Promise<ScriptSwitches> | null = null;
 function dropListCache(): void {
     listCache = null;
+    switchCache = null;
 }
 try {
     chrome.storage.local.onChanged.addListener((changes) => {
         if (LIST_KEYS.some((k) => k in changes)) dropListCache();
+        else if (changes[SCRIPT_ENABLED_KEY]) switchCache = null; // a delayed echo mustn't reinstate an older write
     });
 } catch {}
 
-function readList(): Promise<{ list: Script[]; byId: Record<string, Script> }> {
+function readSources(): Promise<ScriptList> {
     if (listCache) return listCache;
     const t0 = Date.now();
-    const p = storageGet(LIST_KEYS).then((obj) => {
+    const stored = localGet([...LIST_KEYS, SCRIPT_ENABLED_KEY]);
+    switchCache = stored.then((obj) => obj[SCRIPT_ENABLED_KEY] ?? {});
+    listCache = stored.then((obj) => {
         const byId: Record<string, Script> = obj[STORE_KEY] || {};
         const order: string[] = obj[ORDER_KEY] || Object.keys(byId);
         const list = stackingOrder(
@@ -78,12 +98,20 @@ function readList(): Promise<{ list: Script[]; byId: Record<string, Script> }> {
         perf.listScripts(Date.now() - t0, list.length);
         return { list, byId };
     });
-    return (listCache = p);
+    return listCache;
 }
 
-const listeners = new Set<() => void>();
+async function readList(): Promise<ScriptList & { switches: ScriptSwitches }> {
+    const sources = readSources();
+    const switches = switchCache ??= localGet(SCRIPT_ENABLED_KEY).then((obj) => obj[SCRIPT_ENABLED_KEY] ?? {});
+    return { ...await sources, switches: await switches };
+}
 
-export function onScriptsChanged(fn: () => void): () => void {
+type ChangeListener = (switches?: ScriptSwitches) => void;
+const listeners = new Set<ChangeListener>();
+
+/** `switches` contains only the changed ids; absent for edits to workspace contents or settings. */
+export function onScriptsChanged(fn: ChangeListener): () => void {
     listeners.add(fn);
     return () => listeners.delete(fn);
 }
@@ -99,13 +127,16 @@ export function onScriptRenamed(fn: RenameListener): () => void {
 
 let holding = 0;
 let held = false;
+let heldSwitches: ScriptSwitches | undefined = {};
 
-function notify(): void {
+function notify(switches?: ScriptSwitches): void {
     if (holding) {
         held = true;
+        if (!switches) heldSwitches = undefined;
+        else if (heldSwitches) Object.assign(heldSwitches, switches);
         return;
     }
-    listeners.forEach((fn) => fn());
+    listeners.forEach((fn) => fn(switches));
 }
 
 /**
@@ -121,7 +152,9 @@ export async function holdingChanges<T>(work: () => Promise<T>): Promise<T> {
     } finally {
         if (--holding === 0 && held) {
             held = false;
-            notify();
+            const switches = heldSwitches;
+            heldSwitches = {};
+            notify(switches);
         }
     }
 }
@@ -129,11 +162,13 @@ export async function holdingChanges<T>(work: () => Promise<T>): Promise<T> {
 /** every script in stacking order (= explorer order: depth-first, subfolders before a folder's scripts) */
 /** shared, cached objects: treat as read-only */
 export async function listScripts(): Promise<Script[]> {
-    return [...(await readList()).list];
+    const { list, switches } = await readList();
+    return list.map((s) => withScriptSwitch(s, switches));
 }
 
 export async function getScript(id: string): Promise<Script | undefined> {
-    return (await readList()).byId[id];
+    const { byId, switches } = await readList();
+    return byId[id] && withScriptSwitch(byId[id], switches);
 }
 
 // ponytail: single FIFO write queue for resScripts/resScriptOrder/resDataFiles/resFolders;
@@ -257,7 +292,7 @@ async function saveScriptNow(partial: Pick<Script, "id" | "code"> & Partial<Scri
     const order: string[] = obj[ORDER_KEY] || Object.keys(byId);
     const prev = byId[partial.id];
     // the script's name is the manager/file name — keep the previous name when the caller didn't pass one
-    // (e.g. setEnabled re-saves the stored script). Resolved BEFORE
+    // (e.g. a code edit). Resolved BEFORE
     // compiling so sandbox analyze logs identify the script.
     const name = partial.name ?? prev?.meta.name;
     // compile (not just parse) so handler routes and params land in meta;
@@ -444,17 +479,14 @@ export function setEnabled(id: string, enabled: boolean): Promise<void> {
     const t0 = performance.now();
     return oneStoreWrite(async () => {
         const t1 = performance.now();
-        const obj = await storageGet(STORE_KEY);
-        const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
+        const { byId, switches } = await readList();
         const prev = byId[id];
-        if (!prev || prev.enabled === enabled) return;
-        // flip enabled in place: code/name/params didn't change, so skip sandbox recompile and keep updatedAt intact
-        byId[id] = { ...prev, enabled };
+        if (!prev || withScriptSwitch(prev, switches).enabled === enabled) return;
         const t2 = performance.now();
-        await storageSet({ [STORE_KEY]: byId });
+        await storageSet({ [SCRIPT_ENABLED_KEY]: { ...switches, [id]: enabled } });
         const t3 = performance.now();
         logger("scripts", { tweak: prev.meta.name, tweakId: id }).info(`"${prev.meta.name}" turned ${enabled ? "on" : "off"} (queued ${Math.round(t1 - t0)} ms, read ${Math.round(t2 - t1)} ms, write ${Math.round(t3 - t2)} ms)`);
-        notify();
+        notify({ [id]: enabled });
     });
 }
 

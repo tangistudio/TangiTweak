@@ -16,6 +16,15 @@ import { STORE_ID } from "./tweakApi";
 import { isLayer, LAYER_ORDER, type Layer } from "./route";
 
 export const DEFAULT_DATA_FOLDER = ".tweak";
+/** Switches changed since the script records were last saved. Older records carry their own enabled bit. */
+export const SCRIPT_ENABLED_KEY = "resScriptEnabled";
+export type ScriptSwitches = Record<string, boolean>;
+
+export function withScriptSwitch<T extends { id: string; enabled: boolean }>(script: T, switches: ScriptSwitches): T {
+    const enabled = switches[script.id];
+    return typeof enabled === "boolean" && enabled !== script.enabled ? { ...script, enabled } : script;
+}
+
 /** chrome.storage key of the data folder's name (absent: DEFAULT_DATA_FOLDER) */
 export const DATA_FOLDER_KEY = "resDataFolder";
 export const TWEAK_SETTINGS_FILE = "settings.json";
@@ -74,6 +83,14 @@ export function nonDefaultParams(defs: ParamTree, vals: Record<string, any> | un
 export function renderTweakSettings(enabled: boolean, defs: ParamTree | undefined, values: Record<string, any> | undefined, layer?: Layer): string {
     const params = defs ? nonDefaultParams(defs, resolveParamValues(defs, values)) : {};
     return JSON.stringify({ enabled, ...(layer ? { layer } : {}), ...(Object.keys(params).length ? { params } : {}) }, null, 2) + "\n";
+}
+
+/** Update an already-rendered settings file without reading its params or stores again. */
+export function withSettingsSwitch(text: string, enabled: boolean): string {
+    const doc = JSON.parse(text);
+    if (doc.enabled === enabled) return text;
+    doc.enabled = enabled;
+    return JSON.stringify(doc, null, 2) + "\n";
 }
 
 export interface TweakSettingsPlan {

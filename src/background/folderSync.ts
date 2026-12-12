@@ -36,10 +36,10 @@ import { progressReporter, type ProgressReporter } from "./engine/progress";
 import { beginBusy, whileBusy } from "./engine/busy";
 import type { DataFile } from "./engine/dataFiles";
 import { getSettingsText, applySettingsText, settingsTextParses } from "./settingsFile";
-import { applyTweakDataFile, getDataFolder, invalidateTweakTargets, isLocalStoreFile, tweakDataFiles, tweakSettingsTexts, tweakTargets, type TweakTarget } from "./tweakDataFiles";
+import { applyTweakDataFile, getDataFolder, invalidateTweakTargets, isLocalStoreFile, tweakDataFiles, tweakSettingsFiles, tweakTargets, type TweakDataFile, type TweakTarget } from "./tweakDataFiles";
 import { perf } from "./perfMonitor";
 import { sandboxLink } from "./sandboxLink";
-import { DATA_FOLDER_KEY, STORES_DIR, TWEAK_SETTINGS_FILE } from "../shared/tweakData";
+import { DATA_FOLDER_KEY, STORES_DIR, TWEAK_SETTINGS_FILE, withSettingsSwitch, type ScriptSwitches } from "../shared/tweakData";
 import { storeOwner } from "./engine/stores";
 import { jsonEqual } from "../shared/storeOps";
 import { SETTINGS_FILE, touchesSettings } from "../shared/settingsJson";
@@ -212,24 +212,27 @@ async function refreshKnown(): Promise<void> {
 // file added/changed/removed while it was down; without `owned` it would
 // lose the merge base and couldn't tell which side changed.
 const KNOWN_KEY = STORAGE_KEYS.FOLDER_SYNC_KNOWN;
+const DATA_SIGS_KEY = STORAGE_KEYS.FOLDER_SYNC_DATA_SIGS;
 
 function storageLocal(): chrome.storage.LocalStorageArea | null {
     return typeof chrome !== "undefined" && chrome.storage?.local ? chrome.storage.local : null;
 }
 
-async function persistState(): Promise<void> {
+async function saveSyncState(items: Record<string, unknown>): Promise<void> {
     const area = storageLocal();
-    if (!area) return;
+    if (area) await new Promise<void>((r) => area.set(items, () => r()));
+}
+
+async function persistState(): Promise<void> {
     const state = {
         files: Object.fromEntries(known),
         owned: Object.fromEntries(owned),
         ownedData: Object.fromEntries(ownedData),
         settingsSig,
-        dataSigs: Object.fromEntries(dataSigs),
         sdkHash,
         typingsHashes: typingsHashes ? Object.fromEntries(typingsHashes) : null,
     };
-    await new Promise<void>((r) => area.set({ [KNOWN_KEY]: state }, () => r()));
+    await saveSyncState({ [KNOWN_KEY]: state, [DATA_SIGS_KEY]: Object.fromEntries(dataSigs) });
 }
 
 async function loadPersistedState(): Promise<{
@@ -243,17 +246,18 @@ async function loadPersistedState(): Promise<{
 } | null> {
     const area = storageLocal();
     if (!area) return null;
-    const obj: any = await new Promise((r) => area.get(KNOWN_KEY, r));
+    const obj: any = await new Promise((r) => area.get([KNOWN_KEY, DATA_SIGS_KEY], r));
     const st = obj?.[KNOWN_KEY];
     if (!st || typeof st !== "object") return null;
     const files = st.files && typeof st.files === "object" ? st.files : {};
+    const savedDataSigs = obj[DATA_SIGS_KEY] ?? st.dataSigs; // older profiles kept these in the full inventory
     const sig = st.settingsSig && typeof st.settingsSig === "object" && typeof st.settingsSig.lastModified === "number" && typeof st.settingsSig.size === "number" ? (st.settingsSig as FileSig) : null;
     return {
         files: new Map(Object.entries(files) as [string, FileSig][]),
         owned: new Map(Object.entries(st.owned && typeof st.owned === "object" ? st.owned : {}) as [string, Owned][]),
         ownedData: new Map(Object.entries(st.ownedData && typeof st.ownedData === "object" ? st.ownedData : {}) as [string, Owned][]),
         settingsSig: sig,
-        dataSigs: new Map(Object.entries(st.dataSigs && typeof st.dataSigs === "object" ? st.dataSigs : {}) as [string, FileSig][]),
+        dataSigs: new Map(Object.entries(savedDataSigs && typeof savedDataSigs === "object" ? savedDataSigs : {}) as [string, FileSig][]),
         sdkHash: typeof st.sdkHash === "string" ? st.sdkHash : null,
         typingsHashes: st.typingsHashes && typeof st.typingsHashes === "object" ? new Map(Object.entries(st.typingsHashes) as [string, string][]) : null,
     };
@@ -262,7 +266,7 @@ async function loadPersistedState(): Promise<{
 async function clearPersistedState(): Promise<void> {
     const area = storageLocal();
     if (!area?.remove) return;
-    await new Promise<void>((r) => area.remove(KNOWN_KEY, () => r()));
+    await new Promise<void>((r) => area.remove([KNOWN_KEY, DATA_SIGS_KEY], () => r()));
 }
 
 /**
@@ -1202,7 +1206,7 @@ async function pollTweakData(paths?: readonly string[]): Promise<boolean> {
             // re-read targets after applyDiskData so settings.json renders the newly applied state, not the pre-apply snapshot
             const fresh = appliedRoots.size ? (await tweakTargets()).filter((t) => appliedRoots.has(t.root)) : undefined;
             // the disk holds what was applied (its reconcile was skipped): turning it back must still write
-            if (exportedSettings) for (const [r, t] of await tweakSettingsTexts()) if (appliedRoots.has(r)) exportedSettings.set(r, t);
+            if (exportedSettings) for (const f of (await tweakSettingsFiles(fresh)).files) exportedSettings.set(f.root, f);
             await writingAs("receiving", () => exportTweakDataNow(false, fresh?.length ? fresh : undefined));
         }
         if (sigsChanged || applied) await persistState();
@@ -1229,6 +1233,34 @@ function sameData(disk: string | null, text: string): boolean {
     }
 }
 
+/** Write one rendered file, leaving unseen disk edits to the poller. True when a file was written. */
+async function writeTweakDataFile(path: string, text: string, force = false): Promise<boolean> {
+    const hash = contentHash(text);
+    if (!force && (dataHashes.get(path) === hash || dataBroken.has(path))) return false;
+    // Take the signature and the content from one snapshot: don't overwrite another profile's newer file.
+    const file = await fileHandleAt(path).then((h: any) => h.getFile()).catch(() => null);
+    const sig: FileSig | null = file && { lastModified: file.lastModified, size: file.size };
+    const tracked = dataSigs.get(path);
+    if (!force && (sig || tracked) && !sameSig(sig, tracked)) return false;
+    let disk: string | null = null;
+    if (file) {
+        try {
+            disk = await file.text();
+        } catch {
+            if (!force) return false;
+        }
+    }
+    const wrote = !sameData(disk, text);
+    if (wrote && !(await writeFile(path, text, false))) return false;
+    dataBroken.delete(path);
+    const now = wrote ? await statFile(path) : sig;
+    if (now) {
+        dataSigs.set(path, now);
+        dataHashes.set(path, hash);
+    }
+    return wrote;
+}
+
 async function exportTweakDataNow(force = false, only?: TweakTarget[]): Promise<void> {
     if (!dirHandle) return;
     const t0 = Date.now();
@@ -1237,35 +1269,7 @@ async function exportTweakDataNow(force = false, only?: TweakTarget[]): Promise<
         const scopeRoots = only ? only.map((t) => `${t.root}${dataFolder}/`) : null;
         const inScope = (p: string) => !scopeRoots || scopeRoots.some((r) => p.startsWith(r));
         await runPool([...want], SUPPORT_CONCURRENCY, async ([path, text]) => {
-            const hash = contentHash(text);
-            // what we last wrote or verified there, or left alone: no disk access (a toggle's export touches its one changed
-            // file, not all its tweak's); an edit or a deletion made on disk since is the poll's to apply
-            if (!force && (dataHashes.get(path) === hash || dataBroken.has(path))) return;
-            // signature and content from one snapshot: another browser's newer write can't pass for the tracked file and be overwritten
-            const file = await fileHandleAt(path)
-                .then((h: any) => h.getFile())
-                .catch(() => null);
-            const sig: FileSig | null = file && { lastModified: file.lastModified, size: file.size };
-            if (!force && sig && !sameSig(sig, dataSigs.get(path))) return;
-            let disk: string | null = null;
-            if (file) {
-                try {
-                    disk = await file.text();
-                } catch {
-                    if (!force) return; // it changed since the snapshot: the poll applies it
-                }
-            }
-            let wrote = false;
-            if (!sameData(disk, text)) {
-                if (!(await writeFile(path, text, false))) return;
-                wrote = true;
-            }
-            dataBroken.delete(path);
-            const now = wrote ? await statFile(path) : sig;
-            if (now) {
-                dataSigs.set(path, now);
-                dataHashes.set(path, hash);
-            }
+            await writeTweakDataFile(path, text, force);
         });
         const dirs = new Set<string>();
         for (const [path, tracked] of [...dataSigs]) {
@@ -1417,48 +1421,82 @@ export function exportSettingsFrom(_text?: string): Promise<void> {
     return serial(() => whileBusy(() => exportSettings(true), "folderSync:exportSettings"));
 }
 
-let exportedSettings: Map<string, string> | null = null;
+let exportedSettings: Map<string, TweakDataFile> | null = null;
 /**
  * A script change: write the data folders of the tweaks whose settings.json
  * changed. A tweak added, moved or deleted (or the first time) writes them all,
  * so an old folder's files go. Exporting all of them every save took seconds.
  */
 async function exportChangedTweakData(): Promise<void> {
-    const now = await tweakSettingsTexts();
+    const now = new Map((await tweakSettingsFiles()).files.map((f) => [f.root, f]));
     const prev = exportedSettings;
     exportedSettings = now;
     if (!prev || prev.size !== now.size || [...prev.keys()].some((r) => !now.has(r))) return exportTweakDataNow();
-    const roots = new Set([...now].filter(([r, t]) => prev.get(r) !== t).map(([r]) => r));
+    const roots = new Set([...now].filter(([r, f]) => {
+        const old = prev.get(r)!;
+        return old.path !== f.path || old.scriptId !== f.scriptId || old.text !== f.text;
+    }).map(([r]) => r));
     if (!roots.size) return;
     await exportTweakDataNow(false, (await tweakTargets()).filter((t) => roots.has(t.root)));
 }
 
-function scheduleReconcile(): void {
-    if (!dirHandle || applyingDiskData) return;
+/** Debounce switches together, including while a previous folder operation holds the queue. A full edit wins. */
+let pendingReconcile: ScriptSwitches | "all" | null = null;
+let reconcileQueued = false;
+
+async function runPendingReconcile(): Promise<void> {
+    reconcileQueued = false;
+    const changes = pendingReconcile;
+    pendingReconcile = null;
+    if (!dirHandle || !changes) return;
+    if (changes !== "all" && exportedSettings) {
+        const t0 = Date.now();
+        let count = 0;
+        let wrote = false;
+        for (const [root, f] of exportedSettings) {
+            const enabled = changes[f.scriptId];
+            if (typeof enabled !== "boolean") continue;
+            const text = withSettingsSwitch(f.text, enabled);
+            if (await writeTweakDataFile(f.path, text)) wrote = true;
+            if (dataHashes.get(f.path) === contentHash(text)) exportedSettings.set(root, { ...f, text });
+            count++;
+        }
+        // A restart must recognize our own write. Only these signatures moved, not the source/typings inventory.
+        if (wrote) await saveSyncState({ [DATA_SIGS_KEY]: Object.fromEntries(dataSigs) });
+        perf.exportTweakData(Date.now() - t0, count);
+        return;
+    }
+    // A tweak deleted or moved takes its data files along before its old folder goes.
+    await exportChangedTweakData();
+    await reconcileToDisk();
+    await exportSettings();
+}
+
+function scheduleReconcile(switches?: ScriptSwitches): void {
+    if (!dirHandle || (applyingDiskData && !switches)) return;
     markSyncActive();
+    pendingReconcile = switches && pendingReconcile !== "all" ? { ...pendingReconcile, ...switches } : "all";
+    if (reconcileQueued) return;
     if (reconcileTimer) clearTimeout(reconcileTimer);
     reconcileTimer = setTimeout(() => {
         reconcileTimer = null;
-        void serial(() => whileBusy(async () => {
-            // first: a tweak deleted or moved takes its data folder files along, so its old folder can go
-            await exportChangedTweakData();
-            await reconcileToDisk();
-            await exportSettings();
-        }, "folderSync:reconcile"));
+        reconcileQueued = true;
+        void serial(() => whileBusy(runPendingReconcile, "folderSync:reconcile"));
     }, 300);
 }
 
 /** Test seam: run pending storage → disk work and one poll now. */
 export async function flush(): Promise<void> {
     if (reconcileTimer || dataTimer) {
+        const exportStores = !!dataTimer;
         if (reconcileTimer) clearTimeout(reconcileTimer);
         if (dataTimer) clearTimeout(dataTimer);
         reconcileTimer = null;
         dataTimer = null;
+        pendingDataScripts = null;
         await serial(async () => {
-            await exportTweakDataNow();
-            await reconcileToDisk();
-            await exportSettings();
+            await runPendingReconcile();
+            if (exportStores) await exportTweakDataNow();
         });
     }
     await pollOnce();
@@ -1974,22 +2012,8 @@ async function startWork(handle: FileSystemDirectoryHandle, opts: { fresh?: bool
         }
         tSettings += Date.now() - ts2;
     }
-    // the data folders on disk win; then the missing files are written
-    checkCancel();
-    const td0 = Date.now();
-    await pollTweakData();
-    exportedSettings = null;
-    await exportChangedTweakData();
-    await persistState();
-    const tData = Date.now() - td0;
-    checkCancel();
-    const ts0 = Date.now();
-    const supportSummary = await ensureSupportFiles();
-    const tSupport = Date.now() - ts0;
-    const mode = await startObserver(handle);
-    if (mode === "none") startPolling();
-    startKeepAlive();
-    void ensureSyncAlarm();
+    // Listen before rendering the initial data folders: a switch while they or the SDK are being
+    // written must queue its settings file behind this pass.
     if (!settingsHooked) {
         settingsHooked = true;
         onScriptsChanged(scheduleReconcile);
@@ -2008,6 +2032,22 @@ async function startWork(handle: FileSystemDirectoryHandle, opts: { fresh?: bool
             }, "folderSync:typings"));
         });
     }
+    // the data folders on disk win; then the missing files are written
+    checkCancel();
+    const td0 = Date.now();
+    await pollTweakData();
+    exportedSettings = null;
+    await exportChangedTweakData();
+    await persistState();
+    const tData = Date.now() - td0;
+    checkCancel();
+    const ts0 = Date.now();
+    const supportSummary = await ensureSupportFiles();
+    const tSupport = Date.now() - ts0;
+    const mode = await startObserver(handle);
+    if (mode === "none") startPolling();
+    startKeepAlive();
+    void ensureSyncAlarm();
     broadcastStatus();
     const watchMode = mode === "none" ? "polling" : `FileSystemObserver/${mode}`;
     syncLog().debug(`Folder sync: start timing — ${Date.now() - t0} ms (settings ${tSettings}, poll ${tPoll}, reconcile ${tReconcile}, tweakData ${tData}, support ${tSupport} [${supportSummary}], watch ${watchMode})`);
@@ -2023,6 +2063,7 @@ export function halt(): void {
     quietPolls = 0;
     if (reconcileTimer) clearTimeout(reconcileTimer);
     reconcileTimer = null;
+    pendingReconcile = null;
     if (dataTimer) clearTimeout(dataTimer);
     dataTimer = null;
     pendingDataScripts = null;
@@ -2039,6 +2080,7 @@ async function stopNow(): Promise<void> {
     quietPolls = 0;
     if (reconcileTimer) clearTimeout(reconcileTimer);
     reconcileTimer = null;
+    pendingReconcile = null;
     if (dataTimer) clearTimeout(dataTimer);
     dataTimer = null;
     pendingDataScripts = null;

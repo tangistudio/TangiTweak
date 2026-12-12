@@ -8,11 +8,12 @@
  */
 import { PACKAGE_MODULES_KEY, PACKAGE_TYPINGS_KEY } from "../shared/packageImports";
 import { PACKAGES_KEY } from "../shared/packageModel";
-import { DATA_FOLDER_KEY } from "../shared/tweakData";
+import { DATA_FOLDER_KEY, SCRIPT_ENABLED_KEY } from "../shared/tweakData";
 
 export const STORAGE_KEYS = {
     // ---- chrome.storage.local ----
     SCRIPTS: "resScripts",
+    SCRIPT_ENABLED: SCRIPT_ENABLED_KEY,
     DATA_FILES: "resDataFiles",
     FOLDERS: "resFolders",
     SCRIPT_ORDER: "resScriptOrder",
@@ -25,6 +26,7 @@ export const STORAGE_KEYS = {
     SCRIPT_LAYERS: "resScriptLayers",
     ANALYZE_CACHE: "resAnalyzeCache",
     FOLDER_SYNC_KNOWN: "folderSyncKnown",
+    FOLDER_SYNC_DATA_SIGS: "folderSyncDataSigs",
     PACKAGE_MODULES: PACKAGE_MODULES_KEY,
     PACKAGE_TYPINGS: PACKAGE_TYPINGS_KEY,
     PACKAGES: PACKAGES_KEY,
@@ -80,6 +82,7 @@ export interface StorageKeySpec {
 export const STORAGE_REGISTRY: readonly StorageKeySpec[] = [
     // Local: user scripts & assets
     { area: "local", match: "exact", key: STORAGE_KEYS.SCRIPTS, bucket: "scripts", retention: "persistent", owner: "engine/scriptStore" },
+    { area: "local", match: "exact", key: STORAGE_KEYS.SCRIPT_ENABLED, bucket: "scripts", retention: "persistent", owner: "engine/scriptStore" },
     { area: "local", match: "exact", key: STORAGE_KEYS.DATA_FILES, bucket: "dataFiles", retention: "persistent", owner: "engine/dataFiles" },
     // Local: per-script stores, params, layers
     { area: "local", match: "prefix", key: STORAGE_KEYS.SCRIPT_STORE_PREFIX, bucket: "tweakStores", retention: "persistent", owner: "engine/scriptStore" },
@@ -92,6 +95,7 @@ export const STORAGE_REGISTRY: readonly StorageKeySpec[] = [
     { area: "local", match: "exact", key: STORAGE_KEYS.ANALYZE_CACHE, bucket: "analyzeCache", retention: "cache", owner: "compileHost" },
     // Local: folder sync metadata & ordering
     { area: "local", match: "exact", key: STORAGE_KEYS.FOLDER_SYNC_KNOWN, bucket: "folderSync", retention: "sync-state", owner: "folderSync" },
+    { area: "local", match: "exact", key: STORAGE_KEYS.FOLDER_SYNC_DATA_SIGS, bucket: "folderSync", retention: "sync-state", owner: "folderSync" },
     { area: "local", match: "exact", key: STORAGE_KEYS.FOLDERS, bucket: "folderSync", retention: "sync-state", owner: "engine/dataFiles" },
     { area: "local", match: "exact", key: STORAGE_KEYS.SCRIPT_ORDER, bucket: "folderSync", retention: "sync-state", owner: "engine/scriptStore" },
     { area: "local", match: "exact", key: STORAGE_KEYS.META_VERSION, bucket: "folderSync", retention: "sync-state", owner: "engine/scriptStore" },

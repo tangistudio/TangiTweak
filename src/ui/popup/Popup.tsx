@@ -12,11 +12,28 @@ import type { PopupApi, ScriptInfo, ScriptLayer, ScriptParams, SiteTabState, Toa
 import { TAB_NOTICE, type TabStatus } from "../../shared/tabStatus";
 import { USER_SCRIPTS_NOTICE, type UserScriptsStatus } from "../../shared/userScriptsStatus";
 import { formatMs, type TweakPageMetrics } from "../../shared/pageMetrics";
+import { withScriptSwitch, type ScriptSwitches } from "../../shared/tweakData";
 
 type Load = { state: "loading" } | { state: "ready"; scripts: ScriptInfo[] } | { state: "error" };
 
 export function Popup({ api }: { api: PopupApi }) {
     const [load, setLoad] = useState<Load>({ state: "loading" });
+    const switches = useRef<ScriptSwitches>({});
+    const listVersion = useRef(0);
+    const applySwitches = (next: ScriptSwitches) => {
+        switches.current = next;
+        setLoad((prev) => prev.state === "ready" ? { ...prev, scripts: prev.scripts.map((s) => withScriptSwitch(s, next)) } : prev);
+    };
+    const toggleScript = async (id: string, enabled: boolean) => {
+        const before = switches.current;
+        try {
+            await api.setEnabled(id, enabled);
+            // A storage event can arrive before the reply, including a newer toggle in another window.
+            if (switches.current === before || !api.onChange) applySwitches({ ...switches.current, [id]: enabled });
+        } catch {
+            setLoad({ state: "error" });
+        }
+    };
     // scripts counted in the toolbar badge for the current tab
     const [active, setActive] = useState<ReadonlySet<string>>(new Set());
     const [toasts, setToasts] = useState<Record<string, ToastActivity>>({});
@@ -36,13 +53,15 @@ export function Popup({ api }: { api: PopupApi }) {
         );
 
     const refresh = async () => {
+        const version = ++listVersion.current;
         void refreshActive();
         void refreshToasts();
         void refreshMetrics();
         try {
-            setLoad({ state: "ready", scripts: await api.listScripts() });
+            const scripts = await api.listScripts();
+            if (version === listVersion.current) setLoad({ state: "ready", scripts: scripts.map((s) => withScriptSwitch(s, switches.current)) });
         } catch {
-            setLoad({ state: "error" });
+            if (version === listVersion.current) setLoad({ state: "error" });
         }
     };
     // bumped on outside changes so open param folds re-fetch too
@@ -59,12 +78,22 @@ export function Popup({ api }: { api: PopupApi }) {
         api.tabStatus().then(setTab, () => {});
         void refreshUs();
         let t: ReturnType<typeof setTimeout> | undefined;
-        const off = api.onChange?.(() => {
+        let listChanged = false;
+        const off = api.onChange?.((next) => {
+            if (next) applySwitches(next);
+            else {
+                switches.current = {};
+                listVersion.current++;
+                listChanged = true;
+            }
             clearTimeout(t);
             t = setTimeout(() => {
-                void refresh();
+                if (listChanged) {
+                    listChanged = false;
+                    void refresh();
+                    setVersion((v) => v + 1);
+                } else void refreshActive();
                 void refreshSiteTab();
-                setVersion((v) => v + 1);
             }, 150);
         });
         // the page keeps making requests while the popup is open
@@ -150,7 +179,7 @@ export function Popup({ api }: { api: PopupApi }) {
             )}
             <ul id="script-list">
                 {visible.map((s) => (
-                    <ScriptRow key={s.id} script={s} api={api} onChanged={refresh} version={version} activeHere={active.has(s.id)} toasts={toasts[s.id]} metrics={metrics[s.id]} />
+                    <ScriptRow key={s.id} script={s} api={api} onChanged={refresh} onToggle={(enabled) => void toggleScript(s.id, enabled)} version={version} activeHere={active.has(s.id)} toasts={toasts[s.id]} metrics={metrics[s.id]} />
                 ))}
             </ul>
             {load.state === "error" && <div id="empty">Could not reach the extension — close and reopen the popup.</div>}
@@ -179,7 +208,7 @@ function formatMetricsTip(m: TweakPageMetrics): string {
     return parts.join("\n");
 }
 
-function ScriptRow({ script, api, onChanged, version, activeHere, toasts, metrics }: { script: ScriptInfo; api: PopupApi; onChanged: () => void; version: number; activeHere: boolean; toasts?: ToastActivity; metrics?: TweakPageMetrics }) {
+function ScriptRow({ script, api, onChanged, onToggle, version, activeHere, toasts, metrics }: { script: ScriptInfo; api: PopupApi; onChanged: () => void; onToggle: (enabled: boolean) => void; version: number; activeHere: boolean; toasts?: ToastActivity; metrics?: TweakPageMetrics }) {
     const [open, setOpen] = useState(false);
     const [iconBroken, setIconBroken] = useState(false);
     useEffect(() => setIconBroken(false), [script.iconUrl]);
@@ -208,10 +237,7 @@ function ScriptRow({ script, api, onChanged, version, activeHere, toasts, metric
                 <Switch
                     on={script.enabled}
                     title={script.enabled ? "Disable" : "Enable"}
-                    onToggle={async (next) => {
-                        await api.setEnabled(script.id, next);
-                        onChanged();
-                    }}
+                    onToggle={onToggle}
                 />
                 <span
                     className="active-ind"
