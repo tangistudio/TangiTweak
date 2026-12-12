@@ -17,6 +17,8 @@ import {
     isTextTypes,
     isBodyCap,
     isStoreCap,
+    SETTINGS_STORAGE_KEYS,
+    TEXT_TYPES_KEY,
     type GlobalSettings,
     type SettingsDoc,
     type SettingsPlan,
@@ -41,7 +43,7 @@ function storageRemove(key: string): Promise<void> {
 }
 
 export async function currentSettings(): Promise<GlobalSettings> {
-    const g = await storageGet(["resLogLevel", "resLogCap", TEXT_TYPES_KEY, BODY_CAP_KEY, STORE_CAP_KEY, DATA_FOLDER_KEY, DEBUGGER_OVERLAYS_KEY]);
+    const g = await storageGet([...SETTINGS_STORAGE_KEYS]);
     const globals: GlobalSettings = { logLevel: g.resLogLevel ?? DEFAULT_LOG_LEVEL, logCap: g.resLogCap ?? DEFAULT_LOG_CAP, dataFolder: dataFolderName(g[DATA_FOLDER_KEY]) };
     if (isTextTypes(g[TEXT_TYPES_KEY])) globals.textTypes = g[TEXT_TYPES_KEY];
     if (isBodyCap(g[BODY_CAP_KEY])) globals.bodyCap = g[BODY_CAP_KEY];
@@ -49,9 +51,6 @@ export async function currentSettings(): Promise<GlobalSettings> {
     if (g[DEBUGGER_OVERLAYS_KEY] === true) globals.debuggerFriendlyOverlays = true;
     return globals;
 }
-
-/** chrome.storage key of textTypes (absent: DEFAULT_TEXT_TYPES) */
-export const TEXT_TYPES_KEY = "resTextTypes";
 
 export function settingsTextParses(text: string): boolean {
     try {

@@ -27,7 +27,7 @@ import { isTsxName, scriptNameProblem, scriptFileName, scriptFileKey, scriptPath
 import { jsxElementAt } from "../shared/builtinSpecs";
 import { vscodeTargetPath, editorLaunchUrl, launchAppName, type LaunchMode } from "./bundle";
 import { computeDirty } from "./dirtyState";
-import { parseSettings, SETTINGS_FILE, isBodyCap, BODY_CAP_KEY, DEFAULT_BODY_CAP, DEBUGGER_OVERLAYS_KEY, isStoreCap, STORE_CAP_KEY, DEFAULT_STORE_CAP } from "../shared/settingsJson";
+import { parseSettings, SETTINGS_FILE, isBodyCap, BODY_CAP_KEY, DEFAULT_BODY_CAP, DEBUGGER_OVERLAYS_KEY, isStoreCap, STORE_CAP_KEY, DEFAULT_STORE_CAP, touchesSettings } from "../shared/settingsJson";
 import { DATA_FOLDER_KEY, dataFolderName, DEFAULT_DATA_FOLDER, TWEAK_SETTINGS_FILE } from "../shared/tweakData";
 import { createNetStore, type NetStore } from "./network/netStore";
 import { installTooltips } from "./tooltip";
@@ -1537,7 +1537,7 @@ function setupSettings(): void {
         if (c.resLogLevel?.newValue) logState.level = c.resLogLevel.newValue;
         if (c.resLogCap?.newValue) logState.cap = c.resLogCap.newValue;
         if (c.resParams || c[DATA_FOLDER_KEY]) void loadTweakData();
-        if (c.resScripts || c.resParams || c.resLogLevel || c.resLogCap || c[BODY_CAP_KEY] || c[STORE_CAP_KEY] || c[DEBUGGER_OVERLAYS_KEY] || c.resDataFiles || c.resFolders) {
+        if (c.resScripts || c.resParams || touchesSettings(c) || c.resDataFiles || c.resFolders) {
             void (async () => {
                 if (selectedId === SETTINGS_ID || settingsModel) await loadSettingsModel();
                 // data files / folders change the script order (folders) or importers' errors

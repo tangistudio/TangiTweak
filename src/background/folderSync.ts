@@ -42,7 +42,7 @@ import { sandboxLink } from "./sandboxLink";
 import { DATA_FOLDER_KEY, STORES_DIR, TWEAK_SETTINGS_FILE } from "../shared/tweakData";
 import { storeOwner } from "./engine/stores";
 import { jsonEqual } from "../shared/storeOps";
-import { SETTINGS_FILE } from "../shared/settingsJson";
+import { SETTINGS_FILE, touchesSettings } from "../shared/settingsJson";
 import { broadcastToUi } from "./engine/logs";
 import { dlogLevel } from "../shared/debugLog";
 import { imageDataUrlToBytes, isImageDataPath } from "../shared/scriptImports";
@@ -1986,7 +1986,7 @@ async function startWork(handle: FileSystemDirectoryHandle, opts: { fresh?: bool
             if (!page && !storeOwner.isLocalNow(scriptId, name)) scheduleDataExport(scriptId);
         });
         chrome.storage.local.onChanged.addListener((c) => {
-            if (c.resLogLevel || c.resLogCap || c.resTextTypes || c.resBodyCap || c.resDebuggerOverlays || c[DATA_FOLDER_KEY]) scheduleReconcile();
+            if (touchesSettings(c)) scheduleReconcile();
             if (c[DATA_FOLDER_KEY] && dirHandle) void serial(() => whileBusy(async () => renameDataFolders(await getDataFolder()), "folderSync:renameDataFolders"));
             if (c[PACKAGE_TYPINGS_KEY] && dirHandle) void serial(() => whileBusy(async () => {
                 const res = await ensurePackageTypingsFiles();

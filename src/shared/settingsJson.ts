@@ -12,7 +12,7 @@
  *   }
  */
 import { DEFAULT_TEXT_TYPES } from "./bodyKind";
-import { DEFAULT_DATA_FOLDER, dataFolderProblem } from "./tweakData";
+import { DATA_FOLDER_KEY, DEFAULT_DATA_FOLDER, dataFolderProblem } from "./tweakData";
 
 export const SETTINGS_FILE = "settings.json";
 /** written to the synced folder before 0.40.1-alpha; an old one is removed, and never read as a data file */
@@ -43,6 +43,8 @@ export const BODY_CAP_DESC = `Network view: kB of each request/response body kep
 
 /** a valid textTypes value: a non-empty list of non-empty strings */
 export const isTextTypes = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string" && x.trim() !== "");
+/** chrome.storage key of textTypes (absent: DEFAULT_TEXT_TYPES) */
+export const TEXT_TYPES_KEY = "resTextTypes";
 export const TEXT_TYPES_DESC = "Content-Types onResponseBody gets as text (globs; `*` = anything). Other bodies are binary and reach only handlers with `binary: true` or `binary: both`.";
 
 export interface GlobalSettings {
@@ -59,6 +61,20 @@ export interface GlobalSettings {
     /** every onOverlay and toast pane renders in a closed shadow root (no extension iframe); undefined = false */
     debuggerFriendlyOverlays?: boolean;
 }
+
+/** where each settings.json global lives in chrome.storage.local: everything that reads or watches them goes through this */
+export const SETTINGS_STORAGE: Record<keyof GlobalSettings, string> = {
+    logLevel: "resLogLevel",
+    logCap: "resLogCap",
+    textTypes: TEXT_TYPES_KEY,
+    bodyCap: BODY_CAP_KEY,
+    storeCap: STORE_CAP_KEY,
+    dataFolder: DATA_FOLDER_KEY,
+    debuggerFriendlyOverlays: DEBUGGER_OVERLAYS_KEY,
+};
+export const SETTINGS_STORAGE_KEYS: readonly string[] = Object.values(SETTINGS_STORAGE);
+/** a chrome.storage change touches settings.json */
+export const touchesSettings = (changes: object): boolean => SETTINGS_STORAGE_KEYS.some((k) => k in changes);
 
 export interface SettingsDoc {
     globals: Partial<GlobalSettings>;

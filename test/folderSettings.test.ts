@@ -78,6 +78,19 @@ describe("settings.json folder sync", () => {
         expect(store.resLogLevel).toBe("error");
         await sync.stop();
     }, 20000);
+
+    it("a Settings dialog change to any setting reaches settings.json in the folder", async () => {
+        const sync = await import("../src/background/folderSync");
+        await sync.startFromStoredHandle();
+        await sleep(600);
+        chrome.storage.local.set({ resStoreCap: 4 });
+        await sleep(1500);
+        expect(json("settings.json")).toEqual({ storeCap: 4 });
+        chrome.storage.local.set({ resTextTypes: ["text/*"] });
+        await sleep(1500);
+        expect(json("settings.json")).toEqual({ storeCap: 4, textTypes: ["text/*"] });
+        await sync.stop();
+    }, 20000);
 });
 
 describe("a tweak's data folder in the synced folder", () => {
