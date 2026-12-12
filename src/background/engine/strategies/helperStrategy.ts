@@ -495,7 +495,7 @@ export class HelperStrategy {
         let dec = await this.run("requestDecision", args);
         const req = { url: m.url, method: m.method, type: c.type };
         const ws = c.type === "websocket" || /websocket/i.test(headerValue(m.headers, "upgrade") || "");
-        const wsWarn = (d: any, what: "redirect" | "replaceResponse") => log(c.tabId, `[helper] [${d.who?.scriptName ?? d.scriptName}] onRequest → ${wsNotApplied(what, "helper", m.url, d.url)}`, "warn", d.who?.scriptId ?? d.scriptId, undefined, undefined, c.requestId);
+        const wsWarn = (d: any, what: "redirect" | "replaceResponse") => log(`[helper] [${d.who?.scriptName ?? d.scriptName}] onRequest → ${wsNotApplied(what, "helper", m.url, d.url)}`, { tabId: c.tabId, level: "warn", scriptId: d.who?.scriptId ?? d.scriptId, requestId: c.requestId });
         if (ws && (dec?.kind === "redirect" || dec?.kind === "respond")) {
             wsWarn(dec, dec.kind === "redirect" ? "redirect" : "replaceResponse");
             dec = null;

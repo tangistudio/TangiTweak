@@ -106,7 +106,7 @@ export class DebuggerStrategy {
         const names = [...new Set(owned.map((o) => o.name))];
         const summary = JSON.stringify(names);
         if (summary !== this.summary && names.length) {
-            log(-1, `[debugger] debugger strategy active for ${names.map((n) => `"${n}"`).join(", ")} — Chrome shows a "started debugging this browser" banner while attached`, "info");
+            log(`[debugger] debugger strategy active for ${names.map((n) => `"${n}"`).join(", ")} — Chrome shows a "started debugging this browser" banner while attached`);
         }
         this.summary = summary;
         dlog("debugger", "debugger strategy reloaded", { scripts: names, patterns: this.patterns.length });
@@ -299,13 +299,13 @@ export class DebuggerStrategy {
                 }
                 this.attached.add(key);
                 dlogLevel("debugger", "info", "attached + Fetch.enabled", { tabId, attempt });
-                log(tabId, "[debugger] debugger attached — debugger routes active in this tab", "info");
+                log("[debugger] debugger attached — debugger routes active in this tab", { tabId });
                 return;
             } catch (e: any) {
                 dlogLevel("debugger", "warn", `attach attempt ${attempt} failed`, { tabId, error: e.message || e });
                 if (attempt === 1) {
                     dlogLevel("debugger", "error", "debugger attach failed after all retries", { tabId, error: e.message || e });
-                    log(tabId, `[debugger] debugger attach failed: ${e.message || e}`, "error");
+                    log(`[debugger] debugger attach failed: ${e.message || e}`, { tabId, level: "error" });
                     return;
                 }
                 await new Promise((r) => setTimeout(r, 150));
@@ -459,7 +459,7 @@ export class DebuggerStrategy {
             });
             dlogLevel("debugger", "info", "served modified body", { url, resourceType, len: outBytes.length });
         } catch (e: any) {
-            log(tabId, `[debugger] debugger interception failed for ${url}: ${e?.message || e} — the load continues UNMODIFIED`, "error");
+            log(`[debugger] debugger interception failed for ${url}: ${e?.message || e} — the load continues UNMODIFIED`, { tabId, level: "error" });
             await cont();
         } finally {
             claims.forget(claimKey);
@@ -476,7 +476,7 @@ export class DebuggerStrategy {
         try {
             await debuggerSend(d, "Fetch.fulfillRequest", { requestId, responseCode: status, responseHeaders, body: bytesToBase64(new TextEncoder().encode(content)) });
         } catch (e: any) {
-            log(tabId, `${what} failed: ${e?.message || e} — the request continues UNMODIFIED ${url}`, "error", scriptId, undefined, undefined, webRequestId);
+            log(`${what} failed: ${e?.message || e} — the request continues UNMODIFIED ${url}`, { tabId, level: "error", scriptId, requestId: webRequestId });
             await cont();
         }
     }

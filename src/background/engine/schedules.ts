@@ -184,7 +184,7 @@ export function createSchedules(runner: ScheduleRunner): Schedules {
         const p = why ? undefined : (period ?? (await periodOf(s, e)));
         const off = why ?? (p && "error" in p ? p.error : p && "off" in p ? "off (interval returned false)" : undefined);
         if (off || !p || !("ms" in p)) {
-            if (st.off !== off) log(-1, `every #${e.index} ${off}`, "info", s);
+            if (st.off !== off) log(`every #${e.index} ${off}`, { scriptId: s });
             st.off = off;
             delete st.periodMs;
             await clearAlarm(name);
@@ -241,7 +241,7 @@ export function createSchedules(runner: ScheduleRunner): Schedules {
         if (!e || !st || !scriptOf(s)?.enabled) return undefined;
         if (reason !== "manual" && (saved.pauseAll || st.paused || st.stopped || st.off)) return undefined;
         if (running.has(k)) {
-            log(-1, `every #${i}: still running, skipped this turn`, "info", s);
+            log(`every #${i}: still running, skipped this turn`, { scriptId: s });
             return undefined;
         }
         running.add(k);
@@ -255,21 +255,21 @@ export function createSchedules(runner: ScheduleRunner): Schedules {
             if (out.ok) {
                 now.failures = 0;
                 delete now.lastError;
-                log(-1, `every #${i}: ran in ${out.ms} ms${reason === "alarm" ? "" : ` (${reason})`}`, "info", s);
+                log(`every #${i}: ran in ${out.ms} ms${reason === "alarm" ? "" : ` (${reason})`}`, { scriptId: s });
                 if (out.ms >= SLOW_EVERY_MS || (now.periodMs && out.ms >= now.periodMs * EVERY_PERIOD_RATIO)) {
                     const name = scriptOf(s)?.meta.name || s;
-                    log(-1, `[perf] slow every #${i}: ran in ${out.ms} ms${now.periodMs ? ` (interval ${Math.round(now.periodMs / 1000)}s)` : ""}`, "warn", s);
+                    log(`[perf] slow every #${i}: ran in ${out.ms} ms${now.periodMs ? ` (interval ${Math.round(now.periodMs / 1000)}s)` : ""}`, { level: "warn", scriptId: s });
                     perf.everyRun(name, i, out.ms, now.periodMs);
                 }
             } else {
                 now.failures++;
                 now.lastError = out.error;
-                log(-1, `every #${i} failed: ${out.error}`, "error", s);
-                if (now.failures === EVERY_BACKOFF_AFTER) log(-1, `every #${i} failed ${EVERY_BACKOFF_AFTER} times in a row; it waits longer after each failure until it succeeds`, "error", s);
+                log(`every #${i} failed: ${out.error}`, { level: "error", scriptId: s });
+                if (now.failures === EVERY_BACKOFF_AFTER) log(`every #${i} failed ${EVERY_BACKOFF_AFTER} times in a row; it waits longer after each failure until it succeeds`, { level: "error", scriptId: s });
             }
             if (out.stopped) {
                 now.stopped = true;
-                log(-1, `every #${i} stopped (ctx.stop)`, "info", s);
+                log(`every #${i} stopped (ctx.stop)`, { scriptId: s });
             }
             // a manual run of a stopped one starts it again
             if (reason === "manual" && !out.stopped) delete now.stopped;
@@ -300,7 +300,7 @@ export function createSchedules(runner: ScheduleRunner): Schedules {
         if (connect) throw new Error(`tweak.fetch in tweak.every reaches only the hosts in package.json's "tangitweak.connect" (and their subdomains); add "${host}" to it`);
         if (!warnedLocal.has(`${s}:${host}`)) {
             warnedLocal.add(`${s}:${host}`);
-            log(-1, `tweak.fetch in tweak.every reaches ${host}; in a package it would have to be in package.json's "tangitweak.connect"`, "warn", s);
+            log(`tweak.fetch in tweak.every reaches ${host}; in a package it would have to be in package.json's "tangitweak.connect"`, { level: "warn", scriptId: s });
         }
     });
 

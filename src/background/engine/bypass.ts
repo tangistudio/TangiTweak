@@ -72,7 +72,7 @@ export function bypassed(req: { method: string; url: string; tabId?: number }, i
     if (i < 0) return false;
     const [e] = entries.splice(i, 1);
     if (id) ids.set(id, now + ID_TTL_MS);
-    log(tabId, `[${e.scriptName}] tweak.fetch bypass: ${method} ${req.url} — no script's handlers run for it`, "info", e.scriptId, "observed", req.url);
+    log(`[${e.scriptName}] tweak.fetch bypass: ${method} ${req.url} — no script's handlers run for it`, { tabId, scriptId: e.scriptId, kind: "observed", url: req.url });
     return true;
 }
 

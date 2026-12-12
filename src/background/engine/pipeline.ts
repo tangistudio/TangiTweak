@@ -166,7 +166,7 @@ export function createPipeline(
                 renavigated.add(key);
                 setTimeout(() => renavigated.delete(key), 10000);
                 if (await cdp.renavigate(d.tabId, d.url)) {
-                    log(d.tabId, `[debugger] page load ${d.url} left before the debugger attached — re-loaded it through the debugger so it is intercepted`, "info");
+                    log(`[debugger] page load ${d.url} left before the debugger attached — re-loaded it through the debugger so it is intercepted`, { tabId: d.tabId });
                 }
             });
         });
@@ -208,7 +208,7 @@ export function createPipeline(
                         if (wsWarned.has(key) || !routeMatches(w.route, d.url, d.method, d.type)) continue;
                         wsWarned.add(key);
                         if (wsWarned.size > 200) wsWarned.delete(wsWarned.values().next().value!);
-                        log(d.tabId, wsUnseen(w.name, routeLabel(w.route), w.strategy, d.url), "warn", w.id, "missed", d.url, d.requestId);
+                        log(wsUnseen(w.name, routeLabel(w.route), w.strategy, d.url), { tabId: d.tabId, level: "warn", scriptId: w.id, kind: "missed", url: d.url, requestId: d.requestId });
                     }
                 }
                 if (d.tabId < 0 || MISSED_SKIP_TYPES.has(d.type) || !bodyWatch.length || !watchedFor(d.url, d.method, d.type).length) return;
@@ -259,7 +259,7 @@ export function createPipeline(
                     bodySkip,
                 });
                 if (!reason) continue;
-                log(d.tabId, missedLine(w.name, routeLabel(w.route), d.url, missedWhat(d.type), reason), "warn", w.id, "missed", d.url, d.requestId);
+                log(missedLine(w.name, routeLabel(w.route), d.url, missedWhat(d.type), reason), { tabId: d.tabId, level: "warn", scriptId: w.id, kind: "missed", url: d.url, requestId: d.requestId });
             }
         }, MISSED_DELAY_MS);
     }
@@ -318,7 +318,7 @@ export function createPipeline(
                 changed = true;
                 if (first) {
                     const name = siteRouteInfo.get(id)?.name ?? toastScripts.get(id)?.meta.name ?? id;
-                    log(tabId, `[${name}] onSite update needs a page reload to run the new code`, "warn", id);
+                    log(`[${name}] onSite update needs a page reload to run the new code`, { tabId, level: "warn", scriptId: id });
                 }
             }
         }
@@ -424,7 +424,7 @@ export function createPipeline(
                     const what = d.type === "main_frame" ? "page load" : d.type;
                     cdpWarned.add(`${d.tabId}|${d.url}`);
                     setTimeout(() => cdpWarned.delete(`${d.tabId}|${d.url}`), 10000);
-                    log(d.tabId, debuggerMissedLine(what, d.url, names, d.fromCache), "warn");
+                    log(debuggerMissedLine(what, d.url, names, d.fromCache), { tabId: d.tabId, level: "warn" });
                 }, 300);
             },
             { urls: ["<all_urls>"] }
@@ -520,11 +520,11 @@ export function createPipeline(
     function applyDisposition(disposition: any, details: any): any {
         switch (disposition.kind) {
             case "redirect": {
-                log(details.tabId, `redirected ${details.url} → ${disposition.url}`, "info");
+                log(`redirected ${details.url} → ${disposition.url}`, { tabId: details.tabId });
                 return { redirectUrl: disposition.url };
             }
             case "cancel": {
-                log(details.tabId, `blocked ${details.url}`, "info");
+                log(`blocked ${details.url}`, { tabId: details.tabId });
                 return { cancel: true };
             }
             case "needsCdp": {
@@ -605,7 +605,7 @@ export function createPipeline(
                 dlogLevel("extension", "debug", `${event} listener registered (${extra.join(", ")})`);
             } catch (e: any) {
                 // e.g. a browser build that dropped blocking webRequest
-                log(-1, `[extension] cannot register blocking ${event} listener — the "extension" strategy is inactive in this browser: ${e?.message || e}`, "error");
+                log(`[extension] cannot register blocking ${event} listener — the "extension" strategy is inactive in this browser: ${e?.message || e}`, { level: "error" });
             }
         };
         addBlocking("onBeforeRequest", onBeforeRequest, ["blocking", "requestBody"]);
@@ -625,7 +625,7 @@ export function createPipeline(
         const tr = (details: any, msg: string, level: "debug" | "warn" = "debug") => {
             const t = traced.get(details.requestId);
             if (!t) return;
-            log(details.tabId, `[extension] ${msg}${details.url !== t.url ? ` (originally ${t.url})` : ""}`, level);
+            log(`[extension] ${msg}${details.url !== t.url ? ` (originally ${t.url})` : ""}`, { tabId: details.tabId, level });
         };
         chrome.webRequest.onBeforeRedirect.addListener(
             (d: any) => tr(d, `browser followed redirect ${d.url} → ${d.redirectUrl} (status ${d.statusCode}${d.fromCache ? ", from cache" : ""})`),
@@ -648,7 +648,7 @@ export function createPipeline(
         // (Chromium only)
         if (!__FIREFOX__) (chrome.webRequest as any).onActionIgnored?.addListener((d: any) => {
             const t = traced.get(d.requestId);
-            log(t?.tabId ?? -1, `[extension] the browser IGNORED this extension's "${d.action}"${t ? ` for ${t.url}` : ""} — another extension's change to the same request took precedence (disable other request-modifying extensions, e.g. a second TangiTweak install)`, "warn");
+            log(`[extension] the browser IGNORED this extension's "${d.action}"${t ? ` for ${t.url}` : ""} — another extension's change to the same request took precedence (disable other request-modifying extensions, e.g. a second TangiTweak install)`, { tabId: t?.tabId ?? -1, level: "warn" });
         });
     } else {
         dlog("pipeline", "Chrome MV3: no blocking webRequest — the page strategy carries page fetch/XHR; the debugger or helper strategy carries browser-initiated loads");
@@ -738,7 +738,7 @@ export function createPipeline(
         storageGet: (s, key) => scriptStorageGet(s, key),
         storageSet: async (s, key, value) => void (await scriptStorageSet(s, key, value)),
         paramSet: (s, key, value, lib) => setParamFromCode(s, key, value, lib),
-        log: (tabId, s, level, msg, ctx) => log(tabId, msg, level, s, undefined, undefined, undefined, ctx),
+        log: (tabId, s, level, msg, ctx) => log(msg, { tabId, level, scriptId: s, ctx }),
         ran: (tabId, s, name, api, url) => noteRan(tabId, s, name, api, url),
         previewRun: async (s) => {
             const { overlayRuns, previewWhy } = await hookBundle("", true, s);
@@ -1071,7 +1071,7 @@ export function createPipeline(
                 const s = (await listScripts()).find((x) => x.id === msg.scriptId);
                 if (s) {
                     await setScriptLayer(s.id, layer);
-                    log(-1, `[${s.meta.name}] layer = ${layer ?? "automatic"}`, "info", s.id);
+                    log(`[${s.meta.name}] layer = ${layer ?? "automatic"}`, { scriptId: s.id });
                 }
                 sendResponse({});
             })();
@@ -1083,7 +1083,7 @@ export function createPipeline(
                 const s = scripts.find((x) => x.id === msg.scriptId);
                 if (s) {
                     await setParamValue(s.id, msg.key, msg.value);
-                    log(-1, `[${s.meta.name}] param ${msg.key} = ${JSON.stringify(msg.value)}`, "info", s.id);
+                    log(`[${s.meta.name}] param ${msg.key} = ${JSON.stringify(msg.value)}`, { scriptId: s.id });
                 }
                 sendResponse({});
             })();

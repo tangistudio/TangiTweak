@@ -23,8 +23,8 @@ describe("GUI context tags (Log / Problems)", () => {
     it("the background log carries the tag to the Log view", () => {
         const got: any[] = [];
         addUiPort({ postMessage: (m: any) => got.push(m), onDisconnect: { addListener: () => {} } } as any);
-        log(3, "[S] hello", "info", null, undefined, undefined, undefined, "overlay › a.example");
-        log(3, "[S] plain", "info");
+        log("[S] hello", { tabId: 3, scriptId: null, ctx: "overlay › a.example" });
+        log("[S] plain", { tabId: 3 });
         const entries = got.filter((m) => m.type === "log").map((m) => m.entry);
         expect(entries.find((e) => e.message === "[S] hello").ctx).toBe("overlay › a.example");
         expect(entries.find((e) => e.message === "[S] plain")).not.toHaveProperty("ctx");

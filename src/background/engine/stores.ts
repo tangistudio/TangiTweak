@@ -19,7 +19,7 @@ import { pages, pagesReady } from "./pages";
 import { showToast } from "./toastCenter";
 import { perf } from "../perfMonitor";
 
-const ownerLog = (s: string, msg: string, level: "info" | "warn" | "error") => log(-1, msg, level, s);
+const ownerLog = (s: string, msg: string, level: "info" | "warn" | "error") => log(msg, { level, scriptId: s });
 
 export const storeOwner = new StoreOwner({
     // lambdas: scriptStore is part of an import cycle

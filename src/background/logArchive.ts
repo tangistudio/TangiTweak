@@ -5,11 +5,14 @@
  * A heartbeat (perfMonitor) says what the last background was doing.
  */
 import type { Heartbeat } from "./perfMonitor";
+import type { LogTags } from "../shared/debugLog";
 
 export interface SavedLine {
     at: number;
     level: string;
     text: string;
+    /** tab, tweak, frame…; lines saved by older versions have none (their text began with "tab=X script=Y") */
+    tags?: LogTags;
 }
 
 const DB = "tangitweak-log";
@@ -52,9 +55,10 @@ function run<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<
     );
 }
 
-export function saveLine(level: string, text: string, at = Date.now()): void {
+export function saveLine(level: string, text: string, at = Date.now(), tags?: LogTags): void {
     if (typeof indexedDB === "undefined") return;
-    queue.push({ at, level, text: text.length > TEXT_CAP ? text.slice(0, TEXT_CAP) + "…" : text });
+    const t = tags && Object.keys(tags).length ? tags : undefined;
+    queue.push({ at, level, text: text.length > TEXT_CAP ? text.slice(0, TEXT_CAP) + "…" : text, ...(t ? { tags: t } : {}) });
     if (level === "error") {
         void flushSaved();
     } else {

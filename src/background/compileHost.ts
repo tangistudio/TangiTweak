@@ -101,7 +101,7 @@ async function sandboxCallSafe(payload: any): Promise<any | null> {
 serveSandbox({
     reverse: async (payload: any) => {
         if (payload.op === "log") {
-            log(typeof payload.tabId === "number" ? payload.tabId : -1, payload.msg, payload.level || "info", payload.scriptId, payload.netKind === "observed" || payload.netKind === "modified" || payload.netKind === "missed" ? payload.netKind : undefined, undefined, typeof payload.requestId === "string" ? payload.requestId : undefined);
+            log(payload.msg, { tabId: typeof payload.tabId === "number" ? payload.tabId : -1, level: payload.level || "info", scriptId: payload.scriptId, kind: payload.netKind === "observed" || payload.netKind === "modified" || payload.netKind === "missed" ? payload.netKind : undefined, requestId: typeof payload.requestId === "string" ? payload.requestId : undefined });
             return {};
         }
         if (payload.op === "paramSet") {

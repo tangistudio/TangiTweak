@@ -333,14 +333,14 @@ export class RulesStrategy {
             const to = sub ? substitute(r.spec.condition.regexFilter, sub, d.url) : r.spec.action.redirect?.url;
             const label = `[rules] [${r.name}] ${routeLabel(r.route).replace(/ #\d+$/, "")}`;
             if (d.type === "websocket" && r.spec.action.type === "redirect" && !IS_FIREFOX) {
-                log(d.tabId ?? -1, `${label} → ${wsNotApplied(what === "redirect" ? "redirect" : "replaceResponse", "rules", d.url, to)}`, "warn", r.scriptId, undefined, d.url);
+                log(`${label} → ${wsNotApplied(what === "redirect" ? "redirect" : "replaceResponse", "rules", d.url, to)}`, { tabId: d.tabId ?? -1, level: "warn", scriptId: r.scriptId, url: d.url });
                 continue;
             }
             if (r.spec.action.type === "allow") {
-                log(d.tabId ?? -1, `${label} → allow ${d.url}`, "info", r.scriptId, undefined, d.url);
+                log(`${label} → allow ${d.url}`, { tabId: d.tabId ?? -1, scriptId: r.scriptId, url: d.url });
                 continue;
             }
-            log(d.tabId ?? -1, to ? `${label} → redirect ${d.url} → ${to}` : `${label} → ${what} ${d.url}`, "info", r.scriptId, "modified", d.url);
+            log(to ? `${label} → redirect ${d.url} → ${to}` : `${label} → ${what} ${d.url}`, { tabId: d.tabId ?? -1, scriptId: r.scriptId, kind: "modified", url: d.url });
             if (r === final) {
                 const block = r.spec.action.type === "block";
                 reportSkipped(d.tabId ?? -1, { url: d.url, method: d.method, type: d.type }, { scriptId: r.scriptId, scriptName: r.name, kind: r.route.kind as NetKind, index: r.route.index, strategy: "rules", outcome: block ? "block" : "redirect", target: block ? undefined : to });

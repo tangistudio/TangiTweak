@@ -123,7 +123,7 @@ export class ExtensionStrategy implements InterceptionStrategy {
         }
         const status = d.status ?? 200;
         if (status !== 200) {
-            log(details.tabId, `[${d.scriptName}] onRequest → replaceResponse ${status} not served: webRequest can't set a response status (only 200). Set strategy: "debugger" or "helper" on this route ${details.url}`, "warn", d.scriptId, undefined, undefined, details.requestId);
+            log(`[${d.scriptName}] onRequest → replaceResponse ${status} not served: webRequest can't set a response status (only 200). Set strategy: "debugger" or "helper" on this route ${details.url}`, { tabId: details.tabId, level: "warn", scriptId: d.scriptId, requestId: details.requestId });
             this.queueStreams(details, tabUrl);
             return { kind: "allow" };
         }
@@ -252,7 +252,7 @@ export class ExtensionStrategy implements InterceptionStrategy {
 
 /** request-level diagnostics: visible in the LOG panel at logLevel: debug */
 function trace(details: WebRequestDetailsLike, msg: string): void {
-    log(details.tabId, `[extension] ${msg}`, "debug");
+    log(`[extension] ${msg}`, { tabId: details.tabId, level: "debug" });
 }
 
 /** the request headers, lowercased (ctx.requestHeaders) */

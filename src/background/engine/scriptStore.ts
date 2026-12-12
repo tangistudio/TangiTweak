@@ -811,15 +811,15 @@ async function paramFromCode(scriptId: string, key: unknown, value: unknown, lib
     if (lib !== undefined) {
         const users = typeof lib === "string" ? dependantsOf(lib, plain(byId)) : [];
         t = Object.values(byId).find((x) => x.meta.name === lib && users.includes(scriptId));
-        if (!t) return log(-1, `[${s.meta.name}] param ${key}: ${JSON.stringify(lib)} isn't a library this script imports`, "error", scriptId);
+        if (!t) return log(`[${s.meta.name}] param ${key}: ${JSON.stringify(lib)} isn't a library this script imports`, { level: "error", scriptId });
     }
     const found = findParamDef(t.paramDefs, key);
-    if (!found) return log(-1, `[${t.meta.name}] param ${key}: there's no such parameter`, "error", scriptId);
-    if (!isValidParamValue(found.def, value)) return log(-1, `[${t.meta.name}] param ${key} can't be ${JSON.stringify(value)}`, "error", scriptId);
+    if (!found) return log(`[${t.meta.name}] param ${key}: there's no such parameter`, { level: "error", scriptId });
+    if (!isValidParamValue(found.def, value)) return log(`[${t.meta.name}] param ${key} can't be ${JSON.stringify(value)}`, { level: "error", scriptId });
     const now = getParamAtPath(resolveParamValues(t.paramDefs!, await getParamValues(t.id)), found.path);
     if (JSON.stringify(now) === JSON.stringify(value)) return;
     await writeParamValue(t.id, key, value, found.path);
-    log(-1, `[${t.meta.name}] param ${key} = ${JSON.stringify(value)} (set by ${t === s ? "the script" : s.meta.name})`, "info", t.id);
+    log(`[${t.meta.name}] param ${key} = ${JSON.stringify(value)} (set by ${t === s ? "the script" : s.meta.name})`, { scriptId: t.id });
 }
 
 export function setParamValue(scriptId: string, key: string, value: any): Promise<void> {

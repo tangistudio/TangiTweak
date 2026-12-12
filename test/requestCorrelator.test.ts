@@ -144,8 +144,8 @@ describe("two requests to the same URL", () => {
         addNetworkPort(p.port);
         L.before({ ...wr("1"), timeStamp: Date.now() } as any);
         L.before({ ...wr("2"), timeStamp: Date.now() + 3 } as any);
-        log(4, `[helper] [S] onResponseBody applied (1b → 2b) ${URL}`, "info", "s1", undefined, undefined, "1");
-        log(4, `[S] onResponseBody never ran for ${URL} (fetch/XHR) — ${MISSED_REASONS.cache}`, "warn", "s1", "missed", URL, "2");
+        log(`[helper] [S] onResponseBody applied (1b → 2b) ${URL}`, { tabId: 4, scriptId: "s1", requestId: "1" });
+        log(`[S] onResponseBody never ran for ${URL} (fetch/XHR) — ${MISSED_REASONS.cache}`, { tabId: 4, level: "warn", scriptId: "s1", kind: "missed", url: URL, requestId: "2" });
         recordNetBody({ tabId: -1, url: URL, original: "a", modified: "ab", requestId: "1" });
         expect(entries.get("1")!.outcomes.map((o) => o.kind)).toEqual(["modified"]);
         expect(entries.get("1")!.responseBody?.text).toBe("ab");
@@ -154,14 +154,14 @@ describe("two requests to the same URL", () => {
         // the log lines carry their request
         expect(allLogs().filter((l) => l.scriptId === "s1").map((l) => l.requestId)).toEqual(["1", "2"]);
         // no requestId: the newest same-URL row, as before
-        log(4, `[S] onResponseBody applied (1b → 2b) ${URL}`, "info", "s1");
+        log(`[S] onResponseBody applied (1b → 2b) ${URL}`, { tabId: 4, scriptId: "s1" });
         expect(entries.get("2")!.outcomes).toHaveLength(2);
         p.disconnect();
     });
 
     it("while idle (no Network tab) they become two synthetic rows; a row recorded later adopts its own", () => {
-        log(4, `[S] onResponseBody applied (1b → 2b) ${URL}`, "info", "s1", undefined, undefined, "10");
-        log(4, `[S] onResponseBody never ran for ${URL} (fetch/XHR) — x`, "warn", "s1", "missed", URL, "11");
+        log(`[S] onResponseBody applied (1b → 2b) ${URL}`, { tabId: 4, scriptId: "s1", requestId: "10" });
+        log(`[S] onResponseBody never ran for ${URL} (fetch/XHR) — x`, { tabId: 4, level: "warn", scriptId: "s1", kind: "missed", url: URL, requestId: "11" });
         expect([...entries.keys()]).toEqual(["10", "11"]);
         expect(entries.get("10")!.synthetic).toBe(true);
         // a blocking listener annotated it before the recorder's onBeforeRequest ran
@@ -191,12 +191,12 @@ describe("two requests to the same URL", () => {
 
     it("only the request a handler ran for counts as tapped", () => {
         const since = Date.now() - 10;
-        log(4, `[helper] [S] onResponseBody applied (1b → 2b) ${URL}`, "info", "s1", undefined, undefined, "1");
+        log(`[helper] [S] onResponseBody applied (1b → 2b) ${URL}`, { tabId: 4, scriptId: "s1", requestId: "1" });
         expect(bodyObservedSince("s1", URL, since, "1")).toBe(true);
         expect(bodyObservedSince("s1", URL, since, "2")).toBe(false);
         expect(bodyObservedSince("s2", URL, since, "1")).toBe(false);
         // a line without a requestId counts for any request to the URL
-        log(4, `[S] onResponseBody applied (1b → 2b) ${URL}`, "info", "s1");
+        log(`[S] onResponseBody applied (1b → 2b) ${URL}`, { tabId: 4, scriptId: "s1" });
         expect(bodyObservedSince("s1", URL, since, "2")).toBe(true);
     });
 
