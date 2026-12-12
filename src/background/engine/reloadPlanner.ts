@@ -10,6 +10,7 @@
  */
 import type { Script } from "./scriptStore";
 import type { IsoScript, SiteScript } from "../userScripts";
+import { siteScriptSig } from "../../shared/siteCode";
 import type { UserScriptsStatus } from "../../shared/userScriptsStatus";
 import { effectiveStrategy, hookCanSee, isNetKind, isShadowOverlay, isSiteRoute, pageWorld, routePatterns, type RouteMeta } from "../../shared/route";
 import { ownsAny } from "./strategies/strategyScripts";
@@ -74,7 +75,8 @@ export function computeReloadSignatures(input: {
             .map((s) => [s.id, s.meta.name, (s.meta.routes || []).filter(isSiteRoute)])
             .filter(([, , rs]) => (rs as RouteMeta[]).length > 0)
     );
-    const userScriptsSig = JSON.stringify([usStatus, debuggerOverlays, isoScripts, site]);
+    // the onSite units by key, not their code: the code made this signature (held between builds) ~18 MB
+    const userScriptsSig = JSON.stringify([usStatus, debuggerOverlays, isoScripts, site && site.map((s) => [s.id, s.routes, siteScriptSig(s)])]);
     const isoSigs = new Map<string, string>();
     for (const iso of isoScripts) isoSigs.set(iso.id, JSON.stringify([iso.routes, graphSigs.get(iso.id), debuggerOverlays]));
     const pageGlobalSig = JSON.stringify([textTypes, debuggerOverlays, usStatus]);

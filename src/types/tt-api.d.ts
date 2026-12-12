@@ -2158,7 +2158,7 @@ declare namespace TangiTweak {
          *   `tweak.onOverlay`, and top-level/timer code. **Throws in `tweak.onSite`**
          *   (untrusted site world: use {@link siteStore}).
          *
-         * Call at top level; values must be JSON (≤ 1 MB).
+         * Call at top level; values must be JSON (≤ 1 MB, or Settings `storeCap`, up to 10 MB).
          *
          * @param id The store's ID, unique in the tweak: lowercase letters,
          *   digits, `-`, `_` and `.` (not first).

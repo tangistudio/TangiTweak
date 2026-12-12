@@ -10,19 +10,24 @@ import { panel } from "../state/panel";
 import { saveTheme, type ThemePref } from "../theme";
 import { aboutText } from "../about";
 import { cleanFolderPath, copyPathHint, hostOs, type LaunchMode } from "../bundle";
-import { BODY_CAP_KEY, BODY_CAP_MAX, BODY_CAP_MIN, DEBUGGER_OVERLAYS_KEY, DEFAULT_BODY_CAP } from "../../shared/settingsJson";
+import { BODY_CAP_KEY, BODY_CAP_MAX, BODY_CAP_MIN, DEBUGGER_OVERLAYS_KEY, DEFAULT_BODY_CAP, DEFAULT_STORE_CAP, STORE_CAP_KEY, STORE_CAP_MAX, STORE_CAP_MIN } from "../../shared/settingsJson";
 import { DEFAULT_DATA_FOLDER } from "../../shared/tweakData";
+import { storeAlertBytes, storeSizeWarning } from "../../shared/storeOps";
 import { Overlay, useControl, useFlash } from "./controls";
 import { toastsApi, type ToastPrefs, type ToastPrefsPatch } from "../lib/toastsApi";
 import { TOAST_POSITIONS } from "../../shared/toast";
 import { formatBytes } from "../network/netFormat";
 import type { CleanupAction, HeapUsage, StorageUsageReport, TweakUsage, UsageBucket } from "../../background/storageUsage";
 import { formatMs, type PageMetricsReport, type TweakPageMetrics } from "../../shared/pageMetrics";
+import { explorer } from "../state/explorer";
+import { bundleBadge, bundleView, saveBundleModes, watchBundleModes, withTweakMode } from "../state/bundleModes";
+import type { BundleMode } from "../../background/engine/bundleMode";
 
 const SECTIONS: [string, string][] = [
     ["settings-sec-appearance", "Appearance"],
     ["settings-sec-folder", "Synced folder"],
     ["settings-sec-tweaks", "Tweaks"],
+    ["settings-sec-code", "Optimized code"],
     ["settings-sec-toasts", "Toasts"],
     ["settings-sec-io", "Import / Export"],
     ["settings-sec-helper", "Local helper"],
@@ -75,6 +80,7 @@ export function SettingsDialog() {
                         <Appearance />
                         <SyncedFolder />
                         <Tweaks />
+                        <OptimizedCode open={snap.settings} />
                         <Toasts open={snap.settings} />
                         <section id="settings-sec-io" className="settings-section">
                             <h3>Import / Export</h3>
@@ -380,6 +386,110 @@ function Tweaks() {
     );
 }
 
+/** development vs optimized, side by side: each row's example is a measured tweak (TangiRay, 389 package modules) */
+const CODE_COMPARE: [string, string, string][] = [
+    ["Package code pages load", "As written. TangiRay: 2.6 MB", "Minified, about half. TangiRay: 1.1 MB"],
+    ["Your own code and libraries", "As written", "As written: error lines still match the Editor"],
+    ["An error inside a package", "Readable: index.js:120 in render()", "Names kept, lines not: index.js:1:48213 in render()"],
+    ["Stepping into a package in DevTools", "Readable source", "One long line: use DevTools' {} pretty-print"],
+    ["Background work", "None", "Once per package version, in a worker, at most half a core. TangiRay: about 2 s"],
+    ["After you edit a tweak", "Runs the edit at once", "Auto: back to development at once. Always optimized: new modules run as written until minified"],
+    ["Disk", "Nothing extra", "The minified copies (TangiRay: 1.1 MB)"],
+];
+
+const MODE_NAMES: Record<BundleMode, string> = { auto: "Auto", dev: "Always development", optimized: "Always optimized" };
+
+/** Optimized code: which code tweaks' onSite pages run (background/engine/bundleMode.ts) */
+function OptimizedCode({ open }: { open: boolean }) {
+    const b = useSnapshot(bundleView);
+    const { scripts } = useSnapshot(explorer);
+    useEffect(() => (open ? watchBundleModes() : undefined), [open]);
+    const settings = b.settings;
+    const now = Date.now();
+    const names = new Map(scripts.map((s) => [s.id, s.meta.name]));
+    const rows = Object.entries(b.statuses)
+        .filter(([, st]) => st.modules > 0)
+        .map(([id, st]) => ({ id, st, name: names.get(id) ?? id }))
+        .sort((x, y) => x.name.localeCompare(y.name));
+    return (
+        <section id="settings-sec-code" className="settings-section">
+            <h3>Optimized code</h3>
+            {b.error && <p className="setting-help error">{b.error}</p>}
+            <div className="setting">
+                <label className="setting-label" htmlFor="settings-bundle-mode">onSite packages</label>
+                <div className="setting-control">
+                    <select
+                        id="settings-bundle-mode"
+                        value={settings?.mode ?? "auto"}
+                        disabled={!settings}
+                        onChange={(e) => settings && void saveBundleModes({ ...settings, mode: e.target.value as BundleMode })}
+                    >
+                        <option value="auto">Auto: optimize after 30 minutes without changes (recommended)</option>
+                        <option value="dev">Always development</option>
+                        <option value="optimized">Always optimized</option>
+                    </select>
+                    <p className="setting-help">
+                        Optimized code is a tweak&apos;s npm packages minified, so pages load less code. Your own code and library scripts always run as written.
+                        <br />
+                        Auto keeps the code you&apos;re working on readable and optimizes a tweak once you leave it alone. Any edit takes it back to development at once.
+                    </p>
+                    <table className="storage-table bundle-compare" id="settings-bundle-compare">
+                        <thead>
+                            <tr><th /><th>Development</th><th>Optimized</th></tr>
+                        </thead>
+                        <tbody>
+                            {CODE_COMPARE.map(([what, dev, opt]) => (
+                                <tr key={what}><th scope="row">{what}</th><td>{dev}</td><td>{opt}</td></tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <div className="setting">
+                <span className="setting-label">Tweaks</span>
+                <div className="setting-control">
+                    {!rows.length ? (
+                        <p className="muted">No enabled tweak&apos;s onSite code imports npm packages: there&apos;s nothing to optimize.</p>
+                    ) : (
+                        <table className="storage-table" id="settings-bundle-tweaks">
+                            <thead>
+                                <tr><th>Tweak</th><th>Runs</th><th className="num">Packages</th><th>Mode</th></tr>
+                            </thead>
+                            <tbody>
+                                {rows.map(({ id, st, name }) => {
+                                    const badge = bundleBadge(st, now)!;
+                                    const own = settings?.tweaks?.[id] ?? "follow";
+                                    return (
+                                        <tr key={id} data-tweak={id}>
+                                            <td>{name}</td>
+                                            <td><span className="bundle-badge" data-state={badge.state} title={badge.title}>{badge.label}</span></td>
+                                            <td className="num mono" title={`${st.modules} modules; ${st.done} minified or kept as written`}>
+                                                {st.state === "optimized" ? `${formatBytes(st.devBytes)} → ${formatBytes(st.optimizedBytes)}` : formatBytes(st.devBytes)}
+                                            </td>
+                                            <td>
+                                                <select
+                                                    aria-label={`${name}: mode`}
+                                                    value={own}
+                                                    disabled={!settings}
+                                                    onChange={(e) => settings && void saveBundleModes(withTweakMode(settings, id, e.target.value as "follow" | "dev" | "optimized"))}
+                                                >
+                                                    <option value="follow">{settings ? `Like the setting (${MODE_NAMES[settings.mode]})` : "Like the setting"}</option>
+                                                    <option value="dev">Always development</option>
+                                                    <option value="optimized">Always optimized</option>
+                                                </select>
+                                            </td>
+                                        </tr>
+                                    );
+                                })}
+                            </tbody>
+                        </table>
+                    )}
+                </div>
+            </div>
+        </section>
+    );
+}
+
 const CORNER_NAMES: Record<string, string> = {
     "top-left": "Top left",
     "top-center": "Top center",
@@ -490,6 +600,29 @@ function Network() {
     );
 }
 
+function StoreCap() {
+    const { storeCap } = useSnapshot(settings);
+    const cap = useControl<HTMLInputElement>(String(storeCap), (el) => {
+        const n = Math.max(STORE_CAP_MIN, Math.min(STORE_CAP_MAX, Math.round(Number(el.value)) || DEFAULT_STORE_CAP));
+        el.value = String(n);
+        settings.storeCap = n;
+        if (n === DEFAULT_STORE_CAP) chrome.storage.local.remove(STORE_CAP_KEY);
+        else chrome.storage.local.set({ [STORE_CAP_KEY]: n });
+    });
+    const bytes = storeCap * 1024 * 1024;
+    return (
+        <div className="setting">
+            <label className="setting-label" htmlFor="settings-store-cap">Store size limit</label>
+            <div className="setting-control">
+                <div className="setting-inline"><input id="settings-store-cap" ref={cap} type="number" min={STORE_CAP_MIN} max={STORE_CAP_MAX} step="1" title="Max MB of JSON in one tweak store" />{" "}<span className="muted">MB per store</span></div>
+                <p className="setting-help">
+                    How big one tweak.globalStore, tweak.tabStore or tweak.pageStore can grow ({STORE_CAP_MIN}–{STORE_CAP_MAX} MB); changes past it are refused. A store gets a warning at {formatBytes(bytes / 4)} and a red one at {formatBytes(storeAlertBytes(bytes))}. Every tab running the tweak keeps its own copy, so {storeCap} MB in 20 tabs can use {storeCap * 20} MB. tweak.siteStore stays at 1 MB.
+                </p>
+            </div>
+        </div>
+    );
+}
+
 type TweakSort = "total" | "name" | "code" | "files" | "stores" | "memory";
 
 const STORAGE_OVERVIEW_TIPS = {
@@ -548,8 +681,8 @@ const STORAGE_BUCKET_TIPS: Record<string, string> = {
         "Data files (resDataFiles in local storage)\n\n" +
         "All non-script files stored inside TangiTweak, such as package.json, JSON datasets, markdown notes, CSS or text files attached to your tweaks. Saved permanently on disk.",
     tweakStores:
-        "Tweak stores & KV (resStore.*, resParams, resScriptLayers in local storage)\n\n" +
-        "Persistent data written by your tweaks using global ctx.store keys, plus saved tweak parameter overrides (ctx.params) and overlay/layer settings. Survives restarts; grows when tweaks store large objects or history.",
+        "Tweak stores & KV (IndexedDB: tangitweak-stores; resParams, resScriptLayers in local storage)\n\n" +
+        "Persistent data written by your tweaks: saved global stores and tweak.storage keys, one record per key, plus saved tweak parameter overrides (ctx.params) and overlay/layer settings. Survives restarts; grows when tweaks store large objects or history.",
     packageModules:
         "Package cache (resPackageModules in local storage)\n\n" +
         "Downloaded JavaScript code for npm packages imported by your tweaks (for example from unpkg/esm). Shared across all tweaks so each package version is stored only once.\n\n" +
@@ -565,7 +698,7 @@ const STORAGE_BUCKET_TIPS: Record<string, string> = {
         "Settings, schedules & UI (local storage)\n\n" +
         "Your extension preferences (theme, editor options, network body capture cap, toast placement), scheduled tweak job definitions and run status, site rules and recent script error snapshots.",
     orphans:
-        "Orphaned script storage (leftover resStore.* keys)\n\n" +
+        "Orphaned script storage (deleted scripts' saved stores and keys)\n\n" +
         "Saved store data left behind by scripts that were previously deleted. No existing tweak reads these keys anymore, so they only take up space.\n\n" +
         "Click 'Prune caches' to delete these leftovers safely without affecting active tweaks.",
     logArchive:
@@ -604,10 +737,14 @@ const STORAGE_BUCKET_TIPS: Record<string, string> = {
     onSiteCode:
         "onSite code (RAM)\n\n" +
         "The page code of every enabled tweak that uses onSite (its own code plus the libraries and npm packages it imports), kept to register with Chrome.\n\n" +
-        "Each tweak holds its own copy of shared packages, so many tweaks importing one big package add up.",
+        "Each package version a tweak imports is one unit, held once however many tweaks import the same parts of it.",
+    minifiedCode:
+        "Optimized package code (RAM)\n\n" +
+        "The minified copies of package modules that optimized tweaks run (Settings → Optimized code). Each module version is minified once and also kept on disk, so a restart doesn't minify it again.\n\n" +
+        "Example: a tweak whose packages are 2.6 MB as written holds about 1.1 MB here.",
     reloadSignatures:
         "Reload change signatures (RAM)\n\n" +
-        "A snapshot of what the last reload pushed to Chrome, compared on the next reload to skip anything that didn't change. Today it embeds code rather than hashes, so it grows with your onSite code.",
+        "A snapshot of what the last reload pushed to Chrome, compared on the next reload to skip anything that didn't change. It names onSite code by hash, so it stays small however big that code is.",
     packagesInMemory:
         "Package code & typings (RAM)\n\n" +
         "npm packages and their type definitions loaded into the background worker for compiling and running tweaks. The same data shows under 'Package cache' and 'Package typings' in Persistent storage; this row is its copy in memory.",
@@ -646,8 +783,8 @@ const STORAGE_DETAIL_TIPS = {
         "Data files in this TangiTweak (local storage)\n\n" +
         "Count and total size of non-script files inside this tweak's folder (package.json, JSON, markdown, CSS, text), saved permanently in chrome.storage.local.",
     diskStores:
-        "Disk stores, params & cache (local storage)\n\n" +
-        "Permanent data saved on disk for this tweak: global-scoped ctx.store values (resStore.*), saved parameter overrides (resParams), overlay/layer settings (resScriptLayers) and its cached compile analysis (resAnalyzeCache). Survives browser restarts and extension reloads.",
+        "Disk stores, params & cache (IndexedDB and local storage)\n\n" +
+        "Permanent data saved on disk for this tweak: saved global stores and tweak.storage keys (IndexedDB: tangitweak-stores), saved parameter overrides (resParams), overlay/layer settings (resScriptLayers) and its cached compile analysis (resAnalyzeCache). Survives browser restarts and extension reloads.",
     liveStores:
         "Live stores in RAM\n\n" +
         "Active ctx.store data currently loaded in background worker memory for this tweak, broken down by scope:\n" +
@@ -730,6 +867,7 @@ function StorageMemory({ open }: { open: boolean }) {
     const [busy, setBusy] = useState<string | null>(null);
     const [error, setError] = useState("");
     const [tab, setTab] = useState<"global" | "tweaks" | "activity">("global");
+    const capBytes = useSnapshot(settings).storeCap * 1024 * 1024;
     const [sort, setSort] = useState<TweakSort>("total");
     const [actSort, setActSort] = useState<ActivitySort>("recent");
     const [filter, setFilter] = useState("");
@@ -837,6 +975,7 @@ function StorageMemory({ open }: { open: boolean }) {
                     </button>
                 </div>
             </div>
+            <StoreCap />
             {error && <p className="setting-help error">{error}</p>}
             {!report && !error && <p className="muted">Measuring storage and memory…</p>}
             {report && s && (
@@ -1037,6 +1176,7 @@ function StorageMemory({ open }: { open: boolean }) {
                                                       `Direct footprint is ${formatBytes(t.totalBytes)} (Code + Files + Disk stores + Runtime memory & session cache).` +
                                                       (t.sharedPackageCount ? ` Also references ${t.sharedPackageCount} shared npm ${t.sharedPackageCount === 1 ? "package" : "packages"} (${formatBytes(t.sharedPackageBytes)}, counted once under Global).` : "") +
                                                       "\n\nClick row to expand or collapse details.";
+                                            const bigLevel = !t.bigStores?.length ? "" : t.bigStores[0].bytes >= storeAlertBytes(capBytes) ? " err" : " warn";
                                             return (
                                                 <Fragment key={t.id}>
                                                     <tr className={`storage-tweak-row${openRow ? " open" : ""}${!t.enabled && t.id !== "__unbundled__" ? " off" : ""}`} onClick={() => setExpanded(openRow ? null : t.id)}>
@@ -1045,6 +1185,11 @@ function StorageMemory({ open }: { open: boolean }) {
                                                                 <span className="storage-chev">{openRow ? "▾" : "▸"}</span>
                                                                 <span className="storage-tweak-label" title={rowTip}>{t.name}</span>
                                                                 {!t.enabled && t.id !== "__unbundled__" && <span className="storage-pill">off</span>}
+                                                                {bigLevel && (
+                                                                    <span className={`storage-pill${bigLevel}`} title={t.bigStores!.map((b) => storeSizeWarning(b.name, b.scope, b.bytes, capBytes)).join("\n\n")}>
+                                                                        {bigLevel === " err" ? "store near limit" : t.bigStores!.length === 1 ? "large store" : "large stores"}
+                                                                    </span>
+                                                                )}
                                                             </div>
                                                             <div className="storage-mini-bar" aria-hidden="true">
                                                                 <span style={{ width: `${pct}%` }} />
@@ -1053,7 +1198,7 @@ function StorageMemory({ open }: { open: boolean }) {
                                                         <td className="num mono">{formatBytes(t.codeBytes)}</td>
                                                         <td className="num mono">{formatBytes(t.filesBytes)}</td>
                                                         <td className="num mono">{formatBytes(t.storeDiskBytes)}</td>
-                                                        <td className="num mono">{formatBytes(mem)}</td>
+                                                        <td className={`num mono${bigLevel}`}>{formatBytes(mem)}</td>
                                                         <td className="num mono strong">{formatBytes(t.totalBytes)}</td>
                                                     </tr>
                                                     {openRow && (
@@ -1067,6 +1212,11 @@ function StorageMemory({ open }: { open: boolean }) {
                                                                     <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.session}>Store snapshots</span>: <strong>{formatBytes(t.sessionBytes)}</strong></span>
                                                                     <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.sharedNpm}>Shared npm cache</span>: <strong>{formatBytes(t.sharedPackageBytes)}</strong>{t.sharedPackageCount ? ` (${t.sharedPackageCount} pkg, shared)` : ""}</span>
                                                                 </div>
+                                                                {t.bigStores?.map((b) => (
+                                                                    <p key={`${b.scope}:${b.name}`} className={`storage-store-warning${b.bytes >= storeAlertBytes(capBytes) ? " err" : " warn"}`}>
+                                                                        ⚠ {storeSizeWarning(b.name, b.scope, b.bytes, capBytes)}
+                                                                    </p>
+                                                                ))}
                                                             </td>
                                                         </tr>
                                                     )}

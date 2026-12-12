@@ -145,13 +145,25 @@ describe("storageUsage", () => {
         expect(report.tweaks[0].id).toBe(alpha!.id);
     });
 
+    it("lists each tweak's stores over 256 KB, biggest first", async () => {
+        local.store["resStore.s1"]["$store:seen"] = { ids: "x".repeat(300 * 1024) };
+        const { collectStorageUsage } = await import("../src/background/storageUsage");
+        const report = await collectStorageUsage();
+        const alpha = report.tweaks.find((t) => t.name === "alpha-tweak")!;
+        expect(alpha.bigStores).toEqual([{ name: "seen", scope: "global", bytes: expect.any(Number) }]);
+        expect(alpha.bigStores![0].bytes).toBeGreaterThan(300 * 1024);
+        expect(report.tweaks.find((t) => t.name === "beta")!.bigStores).toBeUndefined();
+    });
+
     it("cleanupStorage('caches') clears analyze cache and orphaned script storage without touching active tweaks", async () => {
         const { cleanupStorage } = await import("../src/background/storageUsage");
         const after = await cleanupStorage("caches");
 
         expect(after.counts.orphanStores).toBe(0);
-        expect(local.store["resStore.deleted-id"]).toBeUndefined();
-        expect(local.store["resStore.s1"]).toBeDefined();
+        // the tweaks' data moved to IndexedDB; the deleted script's is gone there
+        expect(Object.keys(local.store).filter((k) => k.startsWith("resStore."))).toEqual([]);
+        const storeDb = await import("../src/background/engine/storeDb");
+        expect(Object.keys(await storeDb.all())).toEqual(["s1"]);
         expect(local.store.resAnalyzeCache).toBeUndefined();
         expect(after.tweaks.find((t) => t.name === "alpha-tweak")?.storeDiskBytes).toBeGreaterThan(0);
     });
@@ -172,7 +184,22 @@ describe("storageUsage", () => {
         expect(row(after, "parseCache").bytes - row(before, "parseCache").bytes).toBeGreaterThanOrEqual(1600 * 150);
         expect(row(after, "codeScanCache").bytes - row(before, "codeScanCache").bytes).toBe(2 * "const π = 1;".length);
         const caches = after.global.filter((b) => b.kind === "cache");
-        expect(caches.map((b) => b.id)).toEqual(["parseCache", "codeScanCache", "onSiteCode", "reloadSignatures", "packagesInMemory", "supportFiles"]);
+        expect(caches.map((b) => b.id)).toEqual(["parseCache", "codeScanCache", "onSiteCode", "minifiedCode", "reloadSignatures", "packagesInMemory", "supportFiles"]);
         expect(after.summary.cacheBytes).toBe(caches.reduce((n, b) => n + b.bytes, 0));
+    });
+
+    it("onSite code counts a package unit once, however many tweaks register it", async () => {
+        const pkg = "P".repeat(10_000);
+        vi.doMock("../src/background/userScripts", async (orig) => ({
+            ...(await orig<typeof import("../src/background/userScripts")>()),
+            wantedSite: () => [
+                { id: "a", routes: [], units: ["a-own", pkg] },
+                { id: "b", routes: [], units: ["b-own", pkg] },
+            ],
+        }));
+        const { collectStorageUsage } = await import("../src/background/storageUsage");
+        const row = (await collectStorageUsage()).global.find((b) => b.id === "onSiteCode")!;
+        expect(row.bytes).toBe(10_000 + 2 * "a-own".length);
+        expect(row.detail).toBe("2 scripts, 3 units");
     });
 });

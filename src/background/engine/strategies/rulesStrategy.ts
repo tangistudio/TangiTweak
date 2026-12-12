@@ -104,6 +104,11 @@ export class RulesStrategy {
     private probing = false;
     private quietUntil = 0;
     private reprobeTimer: ReturnType<typeof setTimeout> | null = null;
+    /** a store write came while probing: the probe read the stores before it */
+    private missedWrite = false;
+    /** the next probe is the one after {@link missedWrite}, and the last probe was */
+    private nextIsFollowUp = false;
+    private followUp = false;
     /** the rules and errors last applied: a re-probe that finds the same leaves them alone */
     private applied: { sig: string; cache: { active: ActiveRule[]; errors: Record<string, string[]>; names: Record<string, string> } } | null = null;
 
@@ -121,9 +126,23 @@ export class RulesStrategy {
      * Writes made by the probe itself don't trigger another one.
      */
     storeChanged(scriptId: string): void {
-        if (!this.owners.size || !this.ownerClosure.has(scriptId) || this.probing || Date.now() < this.quietUntil || this.reprobeTimer) return;
+        if (!this.owners.size || !this.ownerClosure.has(scriptId) || this.reprobeTimer) return;
+        // during a probe or just after: the probe's own write, or one it read the stores too early for
+        // (an overlay turning a tab's store on as the tab loads). Probe once more, not again after
+        // that: a handler writing on every probe would loop.
+        if (this.probing || Date.now() < this.quietUntil) {
+            if (this.followUp) return;
+            if (this.probing) this.missedWrite = true;
+            else this.reprobe(true);
+            return;
+        }
+        this.reprobe(false);
+    }
+
+    private reprobe(followUp: boolean): void {
         this.reprobeTimer = setTimeout(() => {
             this.reprobeTimer = null;
+            this.nextIsFollowUp = followUp;
             if (this.last) void this.reload(this.last.scripts, this.last.paramValues);
         }, REPROBE_MS);
     }
@@ -168,11 +187,16 @@ export class RulesStrategy {
 
         let probed: Map<string, ScriptRules>;
         this.probing = true;
+        this.followUp = this.nextIsFollowUp;
+        this.nextIsFollowUp = false;
+        this.missedWrite = false;
         try {
             probed = await this.probe(scripts, owners, paramValues, state.tabIds, state.snaps);
         } finally {
             this.probing = false;
             this.quietUntil = Date.now() + REPROBE_MS;
+            if (this.missedWrite && !this.reprobeTimer) this.reprobe(true);
+            this.missedWrite = false;
         }
         const errors = new Map<string, string[]>();
         const addError = (id: string, line: string) => errors.set(id, [...(errors.get(id) || []), line]);

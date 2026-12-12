@@ -32,6 +32,14 @@ describe("settings.json", () => {
         expect(planSettings(parseSettings(`{"debuggerFriendlyOverlays":"yes"}`), G)).toEqual({});
     });
 
+    it("storeCap: whole MB from 1 to 10, written only when not 1", () => {
+        expect(JSON.parse(renderSettings({ ...G, storeCap: 5 }))).toEqual({ storeCap: 5 });
+        expect(renderSettings({ ...G, storeCap: 1 })).toBe("{}\n");
+        expect(planSettings(parseSettings(`{"storeCap":10}`), G)).toEqual({ storeCap: 10 });
+        expect(planSettings(parseSettings("{}"), { ...G, storeCap: 5 })).toEqual({ storeCap: 1 });
+        for (const bad of [0, 11, 2.5, "5"]) expect(planSettings(parseSettings(JSON.stringify({ storeCap: bad })), G)).toEqual({});
+    });
+
     it("rejects non-object JSON roots and invalid JSON syntax", () => {
         expect(() => parseSettings("{bad")).toThrow(/invalid JSON/);
         expect(() => parseSettings("[]")).toThrow(/JSON object/);

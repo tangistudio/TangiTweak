@@ -1,13 +1,14 @@
 /**
  * Storage and runtime memory overview: measures chrome.storage.local,
- * chrome.storage.session, IndexedDB (log archive and store snapshots),
+ * chrome.storage.session, IndexedDB (tweak data, log archive and store snapshots),
  * in-memory buffers (stores, network, logs) and the engine's in-memory caches,
  * broken down globally and per TangiTweak.
  */
 import { listScripts, type Script } from "./engine/scriptStore";
 import { DATA_FILES_KEY, ensureDataFiles, localGet, type DataFile } from "./engine/dataFiles";
-import { listAllStores } from "./engine/stores";
+import { listAllStores, storeOwner } from "./engine/stores";
 import { all as snapshotsAll } from "./engine/snapshots";
+import * as storeDb from "./engine/storeDb";
 import { allLogs, clearLogHistory } from "./engine/logs";
 import { clearDebugBuffer, getDebugBuffer } from "../shared/debugLog";
 import { clearSaved, savedLines } from "./logArchive";
@@ -15,13 +16,14 @@ import { clearNetwork, networkSnapshot } from "./network";
 import { clearAnalyzeCache } from "./compileHost";
 import { loadedPackages, packageUrlsIn, prunePackages } from "./engine/packageImports";
 import { reloadSignatures } from "./engine/pipeline";
+import { minifiedHeld } from "./engine/bundleMode";
 import { wantedSite } from "./userScripts";
 import { loadedSupportFiles } from "./folderSync/supportFiles";
 import { cachedParses } from "../shared/scriptSource";
 import { cachedCodeOnly } from "../shared/codeScan";
 import { PACKAGE_MODULES_KEY, PACKAGE_TYPINGS_KEY, packageClosure, type PackageModules, type StoredTypings } from "../shared/packageImports";
 import { bundleOf, dataReader, scriptRoles } from "../shared/tweakBundle";
-import { jsonBytes } from "../shared/storeOps";
+import { storeWarnBytes, jsonBytes } from "../shared/storeOps";
 import {
     STORAGE_KEYS,
     classifyLocalKey,
@@ -63,6 +65,8 @@ export interface TweakUsage {
     /** Direct footprint: code + files + disk stores + live stores + session snapshots/cache. */
     totalBytes: number;
     stores: { global: number; tab: number; page: number };
+    /** stores of a quarter of the cap (storeWarnBytes) or more, biggest first (a tab or page store: its biggest copy) */
+    bigStores?: { name: string; scope: "global" | "tab" | "page"; bytes: number }[];
 }
 
 export interface StorageUsageReport {
@@ -214,7 +218,10 @@ async function engineCaches(): Promise<UsageBucket[]> {
     }
     const scans = [...cachedCodeOnly()];
     const site = wantedSite();
-    const units = site.reduce((n, s) => n + s.units.length, 0);
+    // a package's unit is one string however many tweaks register it
+    const units = new Set(site.flatMap((s) => s.units));
+    const unitBytes = [...units].reduce((n, u) => n + strBytes(u), 0);
+    const min = minifiedHeld();
     const pkgs = loadedPackages();
     const modCount = Object.keys(pkgs.modules).length;
     const typCount = Object.keys(pkgs.typings).length;
@@ -223,7 +230,8 @@ async function engineCaches(): Promise<UsageBucket[]> {
     const rows: Omit<UsageBucket, "kind">[] = [
         { id: "parseCache", label: "Parsed script ASTs", bytes: nodes * AST_NODE_BYTES + esmBytes, count: parses, detail: `${plural(parses, "source")}, ${nodes.toLocaleString("en-US")} nodes` },
         { id: "codeScanCache", label: "Code scan cache", bytes: heldStringBytes(scans), count: scans.length, detail: plural(scans.length, "source") },
-        { id: "onSiteCode", label: "onSite code", bytes: heldStringBytes(site), count: site.length, detail: `${plural(site.length, "script")}, ${plural(units, "unit")}` },
+        { id: "onSiteCode", label: "onSite code", bytes: unitBytes, count: site.length, detail: `${plural(site.length, "script")}, ${plural(units.size, "unit")}` },
+        { id: "minifiedCode", label: "Optimized package code", bytes: min.reduce((n, b) => n + strBytes(b), 0), count: min.length, detail: plural(min.length, "minified module") },
         { id: "reloadSignatures", label: "Reload change signatures", bytes: heldStringBytes(reloadSignatures()), detail: "the last reload's" },
         { id: "packagesInMemory", label: "Package code & typings", bytes: heldStringBytes(pkgs), count: modCount + typCount, detail: `${plural(modCount, "module")}, ${plural(typCount, "typing")}` },
         { id: "supportFiles", label: "SDK & built-in typings", bytes: heldStringBytes(support), count: supportCount, detail: support.length ? plural(supportCount, "file") : "not loaded" },
@@ -231,7 +239,18 @@ async function engineCaches(): Promise<UsageBucket[]> {
     return rows.map((r) => ({ ...r, kind: "cache", ...(r.bytes >= CACHE_WARN_BYTES ? { warn: true } : {}) }));
 }
 
+/** every tweak's saved keys in IndexedDB, by script id ({} while they're still in chrome.storage.local) */
+async function tweakDataAll(): Promise<Record<string, Record<string, any>>> {
+    try {
+        return (await storeDb.backend()) === "idb" ? await storeDb.all() : {};
+    } catch {
+        return {};
+    }
+}
+
 export async function collectStorageUsage(): Promise<StorageUsageReport> {
+    // first: on the first run it moves resStore.* out of chrome.storage.local
+    const tweakData = await tweakDataAll();
     const [localAll, sessionAll, snapshots, localNativeBytes, sessionNativeBytes, scripts, saved, originEst] = await Promise.all([
         localGet(null),
         sessionGetAll(),
@@ -296,6 +315,17 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
         }
     }
 
+    for (const [sid, v] of Object.entries(tweakData)) {
+        const b = approxBytes(v);
+        if (scriptsById[sid]) {
+            liveScriptStoreBytes += b;
+            liveScriptStoreKeys += Object.keys(v).length;
+        } else {
+            orphanStores++;
+            orphanBytes += b;
+        }
+    }
+
     // Measure session storage and the IndexedDB store snapshots
     let sessionOtherBytes = 0;
     let sessionSumBytes = 0;
@@ -336,6 +366,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
         storeMemBytes: number;
         sessionBytes: number;
         stores: { global: number; tab: number; page: number };
+        bigStores: Map<string, { name: string; scope: "global" | "tab" | "page"; bytes: number }>;
     }
 
     const groups = new Map<string, GroupAcc>();
@@ -358,6 +389,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
                 storeMemBytes: 0,
                 sessionBytes: 0,
                 stores: { global: 0, tab: 0, page: 0 },
+                bigStores: new Map(),
             };
             groups.set(id, g);
             if (root !== null) groupByRoot.set(root.toLowerCase(), g);
@@ -392,7 +424,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
     for (const s of scripts) {
         const g = scriptToGroup.get(s.id)!;
         g.codeBytes += approxBytes(scriptsById[s.id] ?? s);
-        const storeVal = localAll[STORAGE_KEYS.SCRIPT_STORE_PREFIX + s.id];
+        const storeVal = tweakData[s.id] ?? localAll[STORAGE_KEYS.SCRIPT_STORE_PREFIX + s.id];
         if (storeVal !== undefined) g.storeDiskBytes += approxBytes(storeVal);
         if (paramsMap[s.id] !== undefined) g.storeDiskBytes += approxBytes(paramsMap[s.id]);
         if (layersMap[s.id] !== undefined) g.storeDiskBytes += approxBytes(layersMap[s.id]);
@@ -424,6 +456,10 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
         if (!g) continue;
         g.storeMemBytes += st.bytes;
         g.stores[st.scope]++;
+        if (st.bytes >= storeWarnBytes(storeOwner.maxBytes)) {
+            const k = `${st.scriptId}\u0000${st.scope}\u0000${st.name}`;
+            if ((g.bigStores.get(k)?.bytes ?? -1) < st.bytes) g.bigStores.set(k, { name: st.name, scope: st.scope, bytes: st.bytes });
+        }
     }
 
     // Compute shared package cache footprint referenced by each tweak (memoized per module/typing file)
@@ -471,6 +507,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
             sharedPackageCount: urls.size,
             totalBytes,
             stores: g.stores,
+            ...(g.bigStores.size ? { bigStores: [...g.bigStores.values()].sort((a, b) => b.bytes - a.bytes) } : {}),
         };
     });
 
@@ -560,13 +597,15 @@ export async function cleanupStorage(action: CleanupAction): Promise<StorageUsag
         await clearAnalyzeCache();
         const scripts = await listScripts();
         await prunePackages(scripts.map((s) => ({ name: s.meta.name, code: s.code })));
-        // Drop orphaned resStore.<deletedScriptId> keys whose script no longer exists
+        // Drop the saved data of scripts that no longer exist
         const localAll = await localGet(null);
         const liveIds = new Set(Object.keys(localAll[STORAGE_KEYS.SCRIPTS] || {}));
         const orphans = findOrphanScriptStoreKeys(localAll, liveIds);
         if (orphans.length && (globalThis as any).chrome?.storage?.local?.remove) {
             await new Promise<void>((resolve) => chrome.storage.local.remove(orphans, () => (void chrome.runtime?.lastError, resolve())));
         }
+        const goneData = Object.keys(await tweakDataAll()).filter((id) => !liveIds.has(id));
+        if (goneData.length) await storeDb.removeScripts(goneData);
     }
     return collectStorageUsage();
 }

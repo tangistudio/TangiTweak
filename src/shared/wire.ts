@@ -218,7 +218,7 @@ export interface WireOps {
      * A replica's local changes. Its hub sends one per store per microtask
      * of writes and sends still-pending ones again after it resyncs. The
      * owner ignores a duplicate `op` or a dead page's copy, checks the ops
-     * and the result's size (`STORE_MAX_BYTES`), then applies them and
+     * and the result's size (Settings `storeCap`), then applies them and
      * commits a `store.patch`. A refused set comes back as `store.reject`.
      */
     "store.set": {
@@ -267,6 +267,8 @@ export interface WireOps {
             op: string;
             /** Why it was refused, for the script's Log. */
             reason: string;
+            /** Refused for size: the cap in bytes, so the replica reports it once until the store shrinks under it. */
+            max?: number;
             /** Which page or tab copy (see `store.sub`). */
             page?: string;
         };

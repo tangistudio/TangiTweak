@@ -12,6 +12,7 @@
 import { packBytes, unpackBytes } from "../shared/bytesPack";
 import { watchCall, type CallWatch } from "../shared/callWatch";
 import { loadSavedHandle } from "../shared/folderSync";
+import { minifyInWorker } from "./minifierWorker";
 
 // ---- FileSystemObserver bridge (Chrome MV3: Window context has FileSystemObserver) ----
 let fsObserver: any = null;
@@ -124,6 +125,10 @@ chrome.runtime.onMessage.addListener((msg: any, _sender, sendResponse) => {
     if (msg?.type === "__resFsWatchAlive?") {
         sendResponse({ alive: !!fsObserver });
         return false;
+    }
+    if (msg?.type === "__resMinify") {
+        void minifyInWorker(String(msg.js ?? "")).then(sendResponse);
+        return true;
     }
     if (msg?.type === "__resSandboxWire") {
         // the SW's side of the L1 wire link (store patches, call results)

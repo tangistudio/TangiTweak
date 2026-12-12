@@ -13,7 +13,7 @@ import type { TabBadge } from "./logBadge";
 
 /** `info` is a hint (e.g. two tweaks' handlers overlap): listed but not counted. */
 export type ProblemSeverity = "error" | "warning" | "info";
-export type ProblemKind = "compile" | "rules" | "runtime" | "ts" | "route" | "settings" | "json";
+export type ProblemKind = "compile" | "rules" | "runtime" | "ts" | "route" | "store" | "settings" | "json";
 
 /** Settings dialog sections a message can point at ("… (Settings → Local helper)") → their element id */
 const SETTINGS_SECTIONS: Record<string, string> = {
@@ -85,6 +85,8 @@ export interface ProblemScript {
     /** saved-code TypeScript errors, "line N: message" */
     typeErrors?: string[];
     routeWarnings?: string[];
+    /** stores past the size warning threshold (storeOps.storeSizeWarning) */
+    storeWarnings?: string[];
     /** the script's handlers and their registration lines ("onRequest #2" → its line) */
     routes?: { kind: string; api?: string; index: number; n?: number; lib?: string; line?: number; url?: string[] }[];
     /** the saved source: positions get a range (the token, the URL pattern) */
@@ -245,6 +247,15 @@ function rulesUseRange(msg: string, s: ProblemScript, taken: Set<number>): Range
     return undefined;
 }
 
+/** a store size warning (`tweak.globalStore "seen" is …`) → that store's name where it's declared */
+function storeDeclRange(msg: string, lines: string[]): Range | undefined {
+    const m = /^tweak\.(\w+Store) "([^"]*)"/.exec(msg);
+    if (!m) return undefined;
+    const name = m[2].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const decl = new RegExp(`\\b${m[1]}\\s*\\(\\s*["'\`](${name})["'\`]`).exec(lines.join("\n"));
+    return decl ? rangeAt(lines, decl.index + decl[0].length - m[2].length - 1, m[2].length) : undefined;
+}
+
 /** a stack position → the token there (or the rest of the line) */
 function tokenRange(lines: string[], p: Position): Range {
     if (!p.column) return lineRange(lines, p.line);
@@ -318,6 +329,7 @@ export function collectProblems(scripts: ProblemScript[], liveMarkers: Map<strin
             }
             problems.push({ severity: w.includes(USER_SCRIPTS_PROBLEM) || w.includes(NO_SITE_STORE) || w.includes(SITE_NO_STORES) ? "error" : "warning", kind: "route", message: w, ...(siteUseRange(w, s) ?? rulesUseRange(w, s, taken) ?? handler(w)) });
         }
+        for (const w of s.storeWarnings || []) problems.push({ severity: "warning", kind: "store", message: w, ...((lines && storeDeclRange(w, lines)) ?? (lines ? lineRange(lines, 1) : { line: 1 })) });
         if (problems.length) groups.push({ id: s.id, label: s.label, file: s.label.endsWith(".tsx") ? "tsx" : "ts", problems: problems.sort(byPosition) });
     }
     for (const d of dataFiles) if (d.markers.length) groups.push({ id: d.id, label: d.label, file: "json", problems: fromMarkers(d.markers, "json").sort(byPosition) });

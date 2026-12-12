@@ -1,6 +1,6 @@
 /** The toolbar badge's inputs from the log: page code ran/failed on a tab, and scripts' problems. */
 import { describe, it, expect, vi } from "vitest";
-import { log, noteRan, onScriptActivity, onScriptProblemsChanged, getScriptProblems, recordScriptError, clearScriptErrors, setScriptTypeErrors, setScriptRouteWarnings } from "../src/background/engine/logs";
+import { log, noteRan, onScriptActivity, onScriptProblemsChanged, getScriptProblems, recordScriptError, clearScriptErrors, setScriptTypeErrors, setScriptRouteWarnings, setScriptStoreWarnings, retainScriptStoreWarnings } from "../src/background/engine/logs";
 
 describe("badge signals", () => {
     it("reports page code that ran or failed on a tab", () => {
@@ -38,5 +38,12 @@ describe("badge signals", () => {
         expect(p.get("w")).toBe("warning");
         expect(p.has("x")).toBe(false);
         off();
+    });
+
+    it("counts a store size warning as a warning until its tweak is deleted", async () => {
+        await setScriptStoreWarnings("big", ['tweak.globalStore "seen" is 300 KB. …']);
+        expect((await getScriptProblems()).get("big")).toBe("warning");
+        await retainScriptStoreWarnings(["other"]);
+        expect((await getScriptProblems()).has("big")).toBe(false);
     });
 });

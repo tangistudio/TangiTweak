@@ -126,8 +126,9 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         // the prelude names the script and its routes; the code itself is fetched over L6
         expect(r.js[0].code).toContain('"s":"s1"');
         expect(r.js[0].code).toContain("https://a.example/*");
-        // the runtime inlined: Chrome injects a file only once per document, whatever registrations name it
-        expect(r.js).toHaveLength(1);
+        // the runtime inlined: Chrome injects a file only once per document, whatever registrations name it; then the code's hash
+        expect(r.js).toHaveLength(2);
+        expect(r.js[1].code).toMatch(/^\/\/ tt-sig:/);
         expect(r.js[0].code.endsWith("\n/*isolated runtime*/")).toBe(true);
         expect(m.registered.get("tt-iso-s2").js[0].code).toContain("/*isolated runtime*/");
         expect([...m.registered.keys()]).toEqual(["tt-iso-s1", "tt-iso-s2"]);
@@ -188,7 +189,7 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         m.us.execute = vi.fn(async () => []);
         await syncUserScripts([], [{ id: "s1", units: ["u1", "lib"], routes: anyHost }]);
         const reg = m.registered.get("tt-main-s1");
-        expect(reg).toMatchObject({ matches: ["*://*/*"], allFrames: true, runAt: "document_start", world: "MAIN", js: [{ code: "u1" }, { code: "lib" }] });
+        expect(reg).toMatchObject({ matches: ["*://*/*"], allFrames: true, runAt: "document_start", world: "MAIN", js: [{ code: "u1" }, { code: "lib" }, { code: expect.stringMatching(/^\/\/ tt-sig:/) }] });
         await syncUserScripts([], [{ id: "s1", units: ["u2", "lib"], routes: anyHost }, { id: "s2", units: ["v1"], routes: anyHost }]);
         expect(m.calls).toEqual(["register tt-main-s1", "update tt-main-s1", "register tt-main-s2"]);
         // unchanged: nothing re-registered; undefined keeps the onSite list
@@ -199,6 +200,28 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         await vi.waitFor(() => expect(m.registered.has("tt-main-s1")).toBe(false));
         // open pages ask for what they lack (runSiteUnits): a tab that can't run code now holds up no sync
         expect(m.us.execute).not.toHaveBeenCalled();
+    });
+
+    it("registrations compare by their units' keys, also when read back from Chrome after a restart, not by hashing their code", async () => {
+        const m = mockChrome();
+        const iso = [{ id: "s1", routes: [route("https://a.example/*")] }];
+        const site = (code: string, key: string) => [{ id: "s1", units: [code], keys: [key], routes: anyHost }];
+        await syncUserScripts(iso, site("u1", "k1"));
+        m.calls.length = 0;
+        // same keys: nothing to do, in this worker and in a restarted one (reading Chrome's list)
+        await syncUserScripts(iso, site("u1 (same key)", "k1"));
+        resetUserScripts();
+        await syncUserScripts(iso, site("u1", "k1"));
+        expect(m.calls).toEqual([]);
+        await syncUserScripts(iso, site("u2", "k2"));
+        expect(m.calls).toEqual(["update tt-main-s1"]);
+        // one registered by an older version (no signature entry) is updated once
+        m.registered.get("tt-main-s1").js.pop();
+        resetUserScripts();
+        m.calls.length = 0;
+        await syncUserScripts(iso, site("u2", "k2"));
+        await syncUserScripts(iso, site("u2", "k2"));
+        expect(m.calls).toEqual(["update tt-main-s1"]);
     });
 
     it("isolated and onSite registrations change in one Chrome call per kind (each call re-sends every registered script to every renderer)", async () => {

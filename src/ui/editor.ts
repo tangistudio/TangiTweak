@@ -27,7 +27,7 @@ import { isTsxName, scriptNameProblem, scriptFileName, scriptFileKey, scriptPath
 import { jsxElementAt } from "../shared/builtinSpecs";
 import { vscodeTargetPath, editorLaunchUrl, launchAppName, type LaunchMode } from "./bundle";
 import { computeDirty } from "./dirtyState";
-import { parseSettings, SETTINGS_FILE, isBodyCap, BODY_CAP_KEY, DEFAULT_BODY_CAP, DEBUGGER_OVERLAYS_KEY } from "../shared/settingsJson";
+import { parseSettings, SETTINGS_FILE, isBodyCap, BODY_CAP_KEY, DEFAULT_BODY_CAP, DEBUGGER_OVERLAYS_KEY, isStoreCap, STORE_CAP_KEY, DEFAULT_STORE_CAP } from "../shared/settingsJson";
 import { DATA_FOLDER_KEY, dataFolderName, DEFAULT_DATA_FOLDER, TWEAK_SETTINGS_FILE } from "../shared/tweakData";
 import { createNetStore, type NetStore } from "./network/netStore";
 import { installTooltips } from "./tooltip";
@@ -55,7 +55,7 @@ import { collectDiagnostics, diagnosticsFileName, downloadText, installedExtensi
 import { DIAG_SECTIONS } from "../shared/diagnosticsSections";
 
 // ---- state ----
-let scripts: (Script & { runtimeError?: ScriptHealthInput["runtimeError"]; typeErrors?: string[]; ruleErrors?: string[]; routeWarnings?: string[] } & Partial<Pick<ScriptRole, "role" | "entry">>)[] = [];
+let scripts: (Script & { runtimeError?: ScriptHealthInput["runtimeError"]; typeErrors?: string[]; ruleErrors?: string[]; routeWarnings?: string[]; storeWarnings?: string[] } & Partial<Pick<ScriptRole, "role" | "entry">>)[] = [];
 /** data files (JSON), by path; folders: every folder (explicit + implied), sorted */
 let dataFiles: DataFile[] = [];
 let folders: string[] = [];
@@ -1153,6 +1153,7 @@ function connectLogs(): void {
                 s.typeErrors = msg.typeErrors?.[s.id] ?? [];
                 s.ruleErrors = msg.ruleErrors?.[s.id] ?? [];
                 s.routeWarnings = msg.routeWarnings?.[s.id] ?? [];
+                s.storeWarnings = msg.storeWarnings?.[s.id] ?? [];
             }
             renderList();
             // scripts or their routes changed: is isolated code waiting for user scripts?
@@ -1171,6 +1172,8 @@ function connectLogs(): void {
                 if (data && dirty && m && baselines.get(m.uri.toString()) !== data.text) status("data file changed on disk — the Code view has unsaved edits", "dirty");
             })();
         }
+        // a tweak's saved stores changed (they're in IndexedDB: no storage.onChanged)
+        if (msg.type === "tweakDataChanged") void loadTweakData();
         if (msg.type === "progress") showProgress(msg);
         if (msg.type === "sync") {
             renderFolderSync(msg.status);
@@ -1324,6 +1327,7 @@ function updateProblems(): void {
             runtimeError: s.runtimeError,
             typeErrors: s.typeErrors,
             routeWarnings: s.routeWarnings,
+            storeWarnings: s.storeWarnings,
             routes: s.meta.routes,
             code: s.code,
         })),
@@ -1510,13 +1514,15 @@ function setupSettings(): void {
     });
     settings.folder.supported = fsBridge.isSupported();
     const bodyCap = (v: unknown): number => (isBodyCap(v) ? v : DEFAULT_BODY_CAP);
-    chrome.storage.local.get(["resLogLevel", "resMonacoVerbose", "resLogBadge", "resLogCap", BODY_CAP_KEY, DEBUGGER_OVERLAYS_KEY, DATA_FOLDER_KEY, "resVscodePath", "resVscodeLaunch", "resEditorUrl"], (d) => {
+    const storeCap = (v: unknown): number => (isStoreCap(v) ? v : DEFAULT_STORE_CAP);
+    chrome.storage.local.get(["resLogLevel", "resMonacoVerbose", "resLogBadge", "resLogCap", BODY_CAP_KEY, STORE_CAP_KEY, DEBUGGER_OVERLAYS_KEY, DATA_FOLDER_KEY, "resVscodePath", "resVscodeLaunch", "resEditorUrl"], (d) => {
         settings.dataFolder = dataFolderName(d?.[DATA_FOLDER_KEY]);
         if (d?.resLogLevel) logState.level = d.resLogLevel;
         setMonacoVerbose(!!d?.resMonacoVerbose);
         panel.statusBar = d?.resLogBadge !== false;
         if (d?.resLogCap) logState.cap = d.resLogCap;
         settings.bodyCap = bodyCap(d?.[BODY_CAP_KEY]);
+        settings.storeCap = storeCap(d?.[STORE_CAP_KEY]);
         settings.debuggerOverlays = d?.[DEBUGGER_OVERLAYS_KEY] === true;
         if (d?.resVscodePath) settings.vscodePath = d.resVscodePath;
         settings.launchMode = d?.resVscodeLaunch || "vscode";
@@ -1525,13 +1531,13 @@ function setupSettings(): void {
     });
     chrome.storage.local.onChanged.addListener((c) => {
         if (c[BODY_CAP_KEY]) settings.bodyCap = bodyCap(c[BODY_CAP_KEY].newValue);
+        if (c[STORE_CAP_KEY]) settings.storeCap = storeCap(c[STORE_CAP_KEY].newValue);
         if (c[DEBUGGER_OVERLAYS_KEY]) settings.debuggerOverlays = c[DEBUGGER_OVERLAYS_KEY].newValue === true;
         if (c[DATA_FOLDER_KEY]) settings.dataFolder = dataFolderName(c[DATA_FOLDER_KEY].newValue);
         if (c.resLogLevel?.newValue) logState.level = c.resLogLevel.newValue;
         if (c.resLogCap?.newValue) logState.cap = c.resLogCap.newValue;
-        const storeChanged = Object.keys(c).some((k) => k.startsWith("resStore."));
-        if (storeChanged || c.resParams || c[DATA_FOLDER_KEY]) void loadTweakData();
-        if (c.resScripts || c.resParams || c.resLogLevel || c.resLogCap || c[BODY_CAP_KEY] || c[DEBUGGER_OVERLAYS_KEY] || c.resDataFiles || c.resFolders) {
+        if (c.resParams || c[DATA_FOLDER_KEY]) void loadTweakData();
+        if (c.resScripts || c.resParams || c.resLogLevel || c.resLogCap || c[BODY_CAP_KEY] || c[STORE_CAP_KEY] || c[DEBUGGER_OVERLAYS_KEY] || c.resDataFiles || c.resFolders) {
             void (async () => {
                 if (selectedId === SETTINGS_ID || settingsModel) await loadSettingsModel();
                 // data files / folders change the script order (folders) or importers' errors

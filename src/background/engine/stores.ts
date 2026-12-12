@@ -7,9 +7,12 @@
 import { Endpoint, type Json, type StorePersist, type WireRequest, type WireResponse } from "../../shared/wire";
 import { sandboxLink, serveSandbox } from "../sandboxLink";
 import { isTabScope, jsonBytes, tabScopeId } from "../../shared/storeOps";
+import { DEFAULT_STORE_CAP, STORE_CAP_KEY, isStoreCap } from "../../shared/settingsJson";
 import { StoreOwner } from "./storeOwner";
+import { localGet } from "./dataFiles";
 import * as snapshots from "./snapshots";
-import { log } from "./logs";
+import { getScriptStoreWarnings, log, retainScriptStoreWarnings, setScriptStoreWarnings } from "./logs";
+import { watchStoreSizes } from "./storeWarnings";
 import { scriptStorageAll, scriptStorageSet, scriptStorageDelete, getScript, listScripts } from "./scriptStore";
 import { backgroundFetch } from "./ttFetch";
 import { ensureDataFiles } from "./dataFiles";
@@ -21,27 +24,48 @@ import { perf } from "../perfMonitor";
 
 const ownerLog = (s: string, msg: string, level: "info" | "warn" | "error") => log(msg, { level, scriptId: s });
 
+/** Settings storeCap (MB; invalid or absent: the default) */
+function setStoreCap(mb: unknown): void {
+    storeOwner.setMaxBytes((isStoreCap(mb) ? mb : DEFAULT_STORE_CAP) * 1024 * 1024);
+}
+/** stores load after it, so a write on waking is checked against the user's cap */
+let storeCapRead: Promise<void> | undefined;
+const readStoreCap = (): Promise<void> => (storeCapRead ??= localGet(STORE_CAP_KEY).then((d) => setStoreCap(d[STORE_CAP_KEY])));
+
 export const storeOwner = new StoreOwner({
     // lambdas: scriptStore is part of an import cycle
     storageAll: (s) => scriptStorageAll(s),
-    storageSet: (s, k, v) => scriptStorageSet(s, k, v),
+    storageSet: (s, k, v) => scriptStorageSet(s, k, v, true),
     storageDelete: (s, k) => scriptStorageDelete(s, k),
     ...(typeof indexedDB !== "undefined" && (globalThis as any).chrome?.storage?.session
         ? {
               sessionGet: snapshots.get,
               sessionGetMany: snapshots.getMany,
               sessionSetMany: snapshots.setMany,
+              sessionLogGet: snapshots.getPrefixed,
               sessionRemove: snapshots.remove,
           }
         : {}),
     log: ownerLog,
     onSessionWrite: (s, w) => void nameOf(s).then((name) => perf.sessionWrite(name, w)),
     pageAlive: (p) => pages.isAlive(p),
-    ready: () => pagesReady,
+    ready: () => Promise.all([pagesReady, readStoreCap()]),
+});
+void readStoreCap();
+globalThis.chrome?.storage?.local?.onChanged?.addListener((c) => {
+    if (c[STORE_CAP_KEY]) setStoreCap(c[STORE_CAP_KEY].newValue);
 });
 // a page ended: its tweak.pageStore copies go; a tab closed: its tweak.tabStore copies go
 pages.onEnd((key) => storeOwner.dropPage(key));
 pages.onTabEnd((tabKey) => storeOwner.dropPage(tabKey));
+watchStoreSizes({
+    largeStores: (s, min) => storeOwner.largeStores(s, min),
+    onChange: (fn) => storeOwner.onChange(fn),
+    current: async () => (await getScriptStoreWarnings()).keys(),
+    set: (s, w) => void setScriptStoreWarnings(s, w),
+    log: (s, msg) => ownerLog(s, msg, "warn"),
+    cap: () => storeOwner.maxBytes,
+});
 
 export interface InspectedStoreEntry {
     /** unique row key: `${scriptId}\0${name}` or `${scriptId}\0${name}\0${page}` */
@@ -166,6 +190,7 @@ export async function pageFetchFor(scriptId: string, request: WireRequest, bypas
 /** Before scripts compile (reload): drop the stores of deleted scripts. The sandbox primes its own hub (store.init). */
 export async function prepareStores(scriptIds: string[]): Promise<void> {
     storeOwner.retain(scriptIds);
+    void retainScriptStoreWarnings(scriptIds);
 }
 
 // ---- the L1 link to the sandbox ----

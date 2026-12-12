@@ -66,13 +66,29 @@ export async function get(key: string): Promise<unknown> {
     return (await getMany([key]))[key];
 }
 
-/** copies `items` before it returns (put() does; before the database is open, done here): later changes to them aren't saved */
-export async function setMany(items: Record<string, unknown>): Promise<void> {
+const prefixRange = (prefix: string) => IDBKeyRange.bound(prefix, prefix + "\uffff");
+
+/**
+ * Removes every key starting with one of `clearPrefixes`, then puts `items`, in
+ * one transaction. Copies `items` before it returns (put() does; before the
+ * database is open, done here): later changes to them aren't saved.
+ */
+export async function setMany(items: Record<string, unknown>, clearPrefixes: string[] = []): Promise<void> {
     const values = db ? items : structuredClone(items);
     const tx = (db ?? (await open())).transaction(STORE, "readwrite");
     const s = tx.objectStore(STORE);
+    for (const p of clearPrefixes) s.delete(prefixRange(p));
     for (const [k, v] of Object.entries(values)) s.put(v, k);
     await done(tx);
+}
+
+/** for each prefix, the values of the keys starting with it, in key order */
+export async function getPrefixed(prefixes: string[]): Promise<unknown[][]> {
+    const tx = (db ?? (await open())).transaction(STORE, "readonly");
+    const s = tx.objectStore(STORE);
+    const reqs = prefixes.map((p) => s.getAll(prefixRange(p)));
+    await done(tx);
+    return reqs.map((r) => r.result);
 }
 
 export async function remove(keys: string | string[]): Promise<void> {

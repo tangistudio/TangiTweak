@@ -91,6 +91,11 @@ function entriesFor(dist, firefox = false) {
             output: { file: path.join(dist, "sandbox.js"), format: "iife" },
         },
         {
+            // minifies package modules for optimized onSite code, in a worker of the offscreen document
+            input: path.join(root, "src/background/minifier.ts"),
+            output: { file: path.join(dist, "minifier.js"), format: "iife" },
+        },
+        {
             // world: "isolated" onPage code, in a chrome.userScripts world (src/background/userScripts.ts)
             input: path.join(root, "src/hook/isolated.ts"),
             output: { file: path.join(dist, "isolated.js"), format: "iife" },

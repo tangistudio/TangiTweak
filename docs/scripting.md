@@ -575,6 +575,12 @@ package that fails to download isn't an error until the package `require`s
 it at runtime, so optional dependencies don't break anything; saving the
 script tries it again.
 
+A package version is held once however many tweaks import it: five tweaks
+importing `dayjs@1.11.13` share one copy of its onSite code. Once a tweak
+stops changing, its package code is minified in the background, about
+half the size; your own code is never minified. See
+[Optimized code](editor.md#optimized-code) for the modes and their pros and cons.
+
 **Packages written for Node.js.** A package that `require`s a Node.js
 built-in (`events`, `buffer`, `node:events`, …) without depending on it
 itself gets the tweak's own dependency of that name. Add npm's browser
@@ -713,8 +719,14 @@ tweak.onRequest({ url: "*://api.example.com/*", strategy: "helper" }, (ctx) => {
   `initial` only adds fields that are missing, so you can add fields
   without losing data.
 - **Values.** JSON only — objects, arrays, strings, numbers, booleans,
-  `null` — at most 1 MB per store. A change that breaks this is undone and
-  logged. Functions and getters on the object stay local and aren't shared.
+  `null` — at most 1 MB per store, or what **Settings → Storage & memory →
+  Store size limit** says (`storeCap` in settings.json, up to 10 MB). A
+  change that breaks this is undone and logged. From a quarter of the limit
+  the Problems view and the Log warn about the store (from three quarters,
+  that it's close to the limit): 256 KB and 768 KB at 1 MB, 1 MB and 3 MB at
+  4 MB. Keep only recent items, or split it into smaller stores. Every tab
+  holds a copy, so a 10 MB store in 20 tabs uses about 200 MB. Functions and getters on the object stay
+  local and aren't shared.
 - **Watching.** `import { subscribe } from "valtio"` runs code when the
   store changes. A `rules` handler that reads a store is re-run (and its
   rules rebuilt) when the store changes.
@@ -759,7 +771,7 @@ tweak.onOverlay("https://example.com/*", (ctx) => {
   throwaway copy of `initial`). Throws in `tweak.onSite` and outside a
   handler at top level.
 - **Names & values.** It takes no name (see [Store names](#store-names));
-  1 MB JSON rule as `tweak.globalStore`.
+  same JSON and size rule as `tweak.globalStore`.
 
 ### `tweak.pageStore`
 
@@ -805,7 +817,7 @@ tweak.onOverlay("https://example.com/*", (ctx) => {
   (service workers, other apps through the helper) get a throwaway copy of
   `initial` for that call.
 - **Names & values.** It takes no name (see [Store names](#store-names));
-  1 MB JSON rule as `tweak.globalStore`.
+  same JSON and size rule as `tweak.globalStore`.
 
 ### Store names
 
@@ -911,7 +923,8 @@ tweak.onOverlay("https://shop.example/*", (ctx) => {
 - **Page data.** The site can read it, change it and fake its values, like
   anything else in its world. Check what you read from it before it
   decides what trusted code does, and never put secrets in it.
-- **Values.** JSON only, at most 1 MB, as the other stores; functions on
+- **Values.** JSON only, at most 1 MB (the Store size limit setting
+  doesn't apply: it lives in the page); functions on
   the object stay local to each copy.
 - **Names.** Named like the others (see [Store names](#store-names)).
 - **Watching.** `subscribe` and `snapshot` from `"valtio"` work in `onSite`

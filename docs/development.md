@@ -156,6 +156,49 @@ copies that release's binaries (checked against its `SHA256SUMS`) instead of
 rebuilding them; run the workflow by hand with **rebuild_helper** to force a
 rebuild.
 
+## Tweak stores
+
+`tweak.globalStore`, `tweak.pageStore` and `tweak.tabStore` have one owner, in
+the background (`src/background/engine/storeOwner.ts`), and a replica in each
+context that uses them (`src/shared/storeReplica.ts`): every tab, overlay and
+the sandbox keeps its own copy. A change in a tab goes to the owner as ops
+(`["set", ["seen", "abc"], true]`), never as the whole store; the owner checks
+the size, applies it and sends the same ops to the other replicas.
+
+Where each piece is kept:
+
+| What | Where | Written |
+|---|---|---|
+| Saved global stores (`"$store:<name>"`) and `tweak.storage` keys | IndexedDB `tangitweak-stores`, one record per `[scriptId, key]` (`storeDb.ts`) | 500 ms after a change, only that record |
+| Live state of every store, so a suspended worker resumes at the same rev | IndexedDB `tangitweak-snapshots` (`snapshots.ts`) | every 1.5 s: the ops since the last save as one batch; a full copy each minute or once the batches reach half the store's size |
+| Saved global stores, when folder sync is on | `.tweak/stores/<id>.json` in the tweak's data folder (`folderSync.ts`) | the whole file, on sync |
+| `tweak.siteStore` | a proxy in the page's JavaScript world, for the life of the document (`siteStoreHost.ts`) | not saved |
+
+Before this, a tweak's saved stores were one `chrome.storage.local` value
+(`resStore.<id>`). `chrome.storage` can't change part of a value, so saving
+one store rewrote all of them: in Chromium, 95 ms for a 1 MB store and 480 ms
+for a tweak with five 1 MB stores, against under 5 ms for one IndexedDB
+record. The first start after the upgrade copies each `resStore.*` value into
+IndexedDB, reads it back and compares, marks the move done, and only then
+removes the old values. A move that stops part way is redone on the next
+start; if IndexedDB can't open, the old values stay in use.
+
+Size: a store holds at most the **Store size limit** (Settings → Storage &
+memory, `storeCap` in settings.json, 1 to 10 MB, default 1). The owner
+enforces it; replicas only refuse above 10 MB and learn the configured limit
+from a `store.reject`. A store over a quarter of the limit gets a warning in
+Settings, Problems and the Log, and turns red at three quarters (default: 256 KB and 768 KB; at 4 MB: 1 MB and 3 MB). Lowering the
+limit deletes nothing: a store above it can shrink but not grow.
+`tweak.siteStore` stays at 1 MB because it lives in the page.
+
+Cost per change in a tab doesn't depend on the store's size (about 0.1 ms;
+it was about 40 ms at 0.9 MB, when each change copied and diffed the whole
+store). Memory does: every tab holds a copy, so a 10 MB store open in 20 tabs
+uses about 200 MB. Chrome's 64 MiB message limit
+([messaging](https://developer.chrome.com/docs/extensions/develop/concepts/messaging))
+is why the limit stops at 10 MB: a new tab receives the whole store in one
+message.
+
 ## UI
 
 The extension's pages (popup, Editor, Network view) are React components
@@ -378,6 +421,66 @@ blocking `webRequest` on Chrome):
   without waking the sandbox, but a cold SW still costs ~50-100ms; inline
   page scripts may run before an onPage handler does. Fetch/XHR
   interception is unaffected.
+
+### onSite units, keys and optimized packages
+
+A tweak's onSite code is registered as **units**, each named by a key
+(`fk`), and the page hook runs units by key
+(`src/background/engine/bundleSnapshot.ts`, `src/shared/siteCode.ts`):
+
+| Unit | Key | Example |
+|---|---|---|
+| The tweak's own onSite code, or a library script it imports | `siteKey(name, src)`: name + content hash | `bonsai/index.tsx\0a91f…` |
+| One package version's modules, grouped | `packageKey` of each module: URL + hash | `https://unpkg.com/dayjs@1.11.13/dayjs.min.js\0c03e…` |
+
+- **Packages are held once.** `packageKey` is cached per module object
+  (a WeakMap that re-checks url and js), and the unit string per package
+  version is cached by its modules' keys, so tweaks that import the same
+  package version share one string, and rebuilds don't re-hash it. A
+  build evicts the units it no longer uses. Before, each tweak built its own
+  copy, and 1,378 package modules overflowed `siteKey`'s 500-entry hash
+  cache on every build. A realm reuses a package module while its key holds
+  (`makeLibRequire`, `src/shared/scriptImports.ts`).
+- **Registrations are compared by keys, not code.** `siteScriptSig()`
+  hashes a script's unit keys, and every registration ends with a
+  comment-only `// tt-sig:<hash>` entry, so `regHash`
+  (`src/background/userScripts.ts`) reads the hash back from Chrome's list
+  instead of hashing ~12 MB of code on every sync. A registration from an
+  older version has no such entry, differs, and is updated once.
+- **Development and optimized code** (`src/background/engine/bundleMode.ts`).
+  Optimized code is the same units with each package module minified by
+  terser (`src/shared/minifyModule.ts`: function names and the CommonJS
+  wrapper's parameters kept). The tweak's own code and library scripts are
+  never minified, so error lines and the debugger match the Editor.
+  - Each build reports each tweak's `devSig` (the identity of its
+    development code) to `observeSite`, which records since when it's been
+    unchanged (`ttBundleStable` in `chrome.storage.local`) and sets the
+    `ttBundleOptimize` alarm for when Auto's 30 minutes are up.
+  - Minifying runs in a worker (`src/background/minifierWorker.ts`; on
+    Chrome inside the offscreen document), one module at a time, resting
+    as long as each module took, so it uses at most half a core. Each
+    result is kept in IndexedDB (`tangitweak-minified`) by its module key:
+    a package version is minified once, for every tweak.
+  - When a tweak's modules are all done, the next build registers the
+    minified units. Each minified module's key gets `\0min` in its group's
+    key, so the hook loads them as new units and a page never mixes the two.
+  - The setting (`ttBundleMode`: a global mode and per-tweak overrides)
+    is read and written by the `getBundleModes`/`setBundleModes` messages;
+    the Editor's badge and **Settings → Optimized code** use them
+    (`src/ui/state/bundleModes.ts`). See
+    [Optimized code](editor.md#optimized-code) for what users see.
+
+  Measured (packages only, terser in the worker):
+
+  | Tweak | Development | Optimized | Time |
+  |---|---|---|---|
+  | tangiray | 2609 KB | 1079 KB | 1.6 s |
+  | jira-cherry | 4271 KB | 1963 KB | 2.2 s |
+  | bonsai | 358 KB | 173 KB | 0.2 s |
+
+  The minifier adds `minifier.js` (884 KB), loaded only by the worker.
+  There's no tree-shaking yet: each module is minified on its own, and
+  packages are converted to CommonJS when downloaded.
 
 Verify the MV3 bundle: `npx tsx test/mv3.e2e.ts` (SW registration, Editor,
 script save/list through the sandbox, settings.json, `page` interception,

@@ -7,7 +7,11 @@
  * Persistence: a store's persisted fields go to the script's storage under
  * `"$store:<name>"` (write-behind); MV3 also snapshots the full state to
  * IndexedDB (snapshots.ts, kept for one browser session) so a service-worker
- * restart resumes at the same rev. `"$store:"` alone (no store has an empty
+ * restart resumes at the same rev. A snapshot is a full copy of the store
+ * plus, when `sessionLogGet` is given, the ops applied since, saved in
+ * batches: a busy large store then writes only what changed, with a full
+ * copy at least once a minute or when the ops reach half the store's size.
+ * `"$store:"` alone (no store has an empty
  * name) lists the `{ sync: false }` stores, which `exportPersisted` (the
  * synced folder) leaves out.
  *
@@ -17,7 +21,7 @@
  * `storeKey(name, page)` and never persisted (MV3: snapshots only).
  */
 import type { Endpoint, Json, StoreOp, StorePersist, StoreSnapshot } from "../../shared/wire";
-import { STORE_MAX_BYTES, applyOps, badPath, badValue, cloneJson, isPlainObject, isTabScope, jsonBytes, jsonEqual, missingOps, persistedPart, splitStoreKey, storeKey, tabScopeId, tabScopeOfPage } from "../../shared/storeOps";
+import { STORE_CAP_MAX_BYTES, STORE_MAX_BYTES, type StoreScope, applyOps, overLimit, opsMaxGrowth, badPath, badValue, cloneJson, isPlainObject, isTabScope, jsonBytes, jsonEqual, missingOps, persistedPart, splitStoreKey, storeKey, tabScopeId, tabScopeOfPage } from "../../shared/storeOps";
 import { STORAGE_KEYS } from "../storageRegistry";
 
 export const STORE_KEY_PREFIX = "$store:";
@@ -46,7 +50,10 @@ export interface StoreOwnerDeps {
     sessionGet?(key: string): Promise<any>;
     sessionGetMany?(keys: string[]): Promise<Record<string, any>>;
     sessionSet?(key: string, value: unknown): Promise<void>;
-    sessionSetMany?(items: Record<string, unknown>): Promise<void>;
+    /** with `clearPrefixes`: first removes every key starting with one of them, in the same transaction */
+    sessionSetMany?(items: Record<string, unknown>, clearPrefixes?: string[]): Promise<void>;
+    /** for each prefix, the values of the keys starting with it, in key order; enables op batches */
+    sessionLogGet?(prefixes: string[]): Promise<unknown[][]>;
     sessionRemove?(keys: string | string[]): Promise<void>;
     log?(scriptId: string, msg: string, level: "info" | "warn" | "error"): void;
     /** a script's changed stores were snapshotted: `syncMs` blocked the thread, `ms` until saved */
@@ -59,30 +66,11 @@ export interface StoreOwnerDeps {
     sessionDelayMs?: number;
 }
 
-/**
- * Conservative upper bound on how many serialized JSON bytes `ops` can add to
- * a store, inspecting only the incoming ops rather than cloning/stringifying
- * the whole store. When `cachedBytes + opsMaxGrowth(ops) <= STORE_MAX_BYTES`,
- * `set()` applies ops in place without deep-cloning the store.
- */
-function opsMaxGrowth(ops: StoreOp[]): number {
-    let growth = 0;
-    for (const o of ops) {
-        if (o[0] !== "set") continue;
-        for (const seg of o[1]) {
-            if (typeof seg === "number") {
-                // sparse array write can pad `null,` (5 bytes) up to index
-                growth += Math.max(1, seg) * 5 + 4;
-            } else {
-                growth += seg.length + 6;
-            }
-        }
-        growth += jsonBytes(o[2]) + 2;
-    }
-    return growth;
-}
-
 const sessionEntryKey = (scriptId: string, key: string): string => `${SESSION_PREFIX}${scriptId}.${key}`;
+/** a store's op batches: `<entry key>\u0001<first rev, zero-padded>`, so key order is rev order */
+const sessionLogPrefix = (scriptId: string, key: string): string => `${sessionEntryKey(scriptId, key)}\u0001`;
+const sessionLogKey = (scriptId: string, key: string, rev: number): string => sessionLogPrefix(scriptId, key) + String(rev).padStart(12, "0");
+const FULL_COPY_MS = 60_000;
 
 interface Entry {
     rev: number;
@@ -94,6 +82,33 @@ interface Entry {
     /** cached serialized size (exact after measure, upper bound between recalibrations) */
     bytes?: number;
     opsSinceMeasure: number;
+    /** ops since the last snapshot write, `[rev, ops]`; undefined: the next write is a full copy */
+    sessionLog?: [number, StoreOp[]][];
+    /** bytes of the op batches saved since the last full copy */
+    sessionLogBytes?: number;
+    sessionFullAt?: number;
+}
+
+/** apply the saved op batches that follow the full copy's rev; stop at a gap (the next write is then a full copy) */
+function replayLog(e: Entry, batches: unknown[]): void {
+    let bytes = 0;
+    e.sessionLog = [];
+    e.sessionFullAt = Date.now();
+    for (const b of batches) {
+        if (!Array.isArray(b)) continue;
+        bytes += jsonBytes(b as Json);
+        for (const step of b) {
+            const [rev, ops] = Array.isArray(step) ? step : [];
+            if (typeof rev !== "number" || rev <= e.rev) continue;
+            if (rev !== e.rev + 1 || !Array.isArray(ops)) {
+                e.sessionLog = undefined;
+                return;
+            }
+            applyOps(e.data, ops);
+            e.rev = rev;
+        }
+    }
+    e.sessionLogBytes = bytes;
 }
 
 interface ScriptState {
@@ -124,8 +139,23 @@ export class StoreOwner {
     private readonly changeFns: ((s: string, name: string, page?: string, bytes?: number) => void)[] = [];
     private persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
     private sessionTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    private cap = STORE_MAX_BYTES;
 
     constructor(private readonly deps: StoreOwnerDeps) {}
+
+    /** the JSON size a store can grow to (Settings `storeCap`) */
+    get maxBytes(): number {
+        return this.cap;
+    }
+
+    /** a store already past a lowered cap keeps its data; it can shrink, not grow */
+    setMaxBytes(bytes: number): void {
+        this.cap = Math.min(STORE_CAP_MAX_BYTES, Math.max(1, bytes));
+    }
+
+    private get logging(): boolean {
+        return !!(this.deps.sessionLogGet && this.deps.sessionSetMany);
+    }
 
     /**
      * Serve store ops on `ep`. `all`: the endpoint hosts every script (a
@@ -145,6 +175,27 @@ export class StoreOwner {
             return this.run(s, () => this.sub(ep, s, a.name, a.rev, page(a.page)));
         });
         ep.handle("store.init", (a) => this.init(a.scripts));
+    }
+
+    /**
+     * The script's stores of `min` bytes or more, each scope's biggest copy
+     * (a tab or page store has one per tab or page). Measures only the
+     * stores whose cached size bound reaches `min`.
+     */
+    largeStores(scriptId: string, min: number): { name: string; scope: StoreScope; bytes: number }[] {
+        const out = new Map<string, { name: string; scope: StoreScope; bytes: number }>();
+        for (const [key, e] of this.scripts.get(scriptId)?.stores ?? []) {
+            if (e.bytes !== undefined && e.bytes < min) continue;
+            e.bytes = jsonBytes(e.data);
+            e.opsSinceMeasure = 0;
+            if (e.bytes < min) continue;
+            const { name, page: pg } = splitStoreKey(key);
+            if (pg && !this.alive(pg)) continue;
+            const scope: StoreScope = !pg ? "global" : isTabScope(pg) ? "tab" : "page";
+            const k = `${scope}\u0000${name}`;
+            if ((out.get(k)?.bytes ?? -1) < e.bytes) out.set(k, { name, scope, bytes: e.bytes });
+        }
+        return [...out.values()];
     }
 
     /** a store changed (any context's write, or a declare's merge); `page`: a page's copy changed or was dropped */
@@ -248,6 +299,7 @@ export class StoreOwner {
             const keys = [SESSION_PREFIX + scriptId, ...[...st.stores.keys()].map((k) => sessionEntryKey(scriptId, k))];
             void this.deps.sessionRemove(keys).catch(() => {});
         }
+        if (st && this.logging) void this.deps.sessionSetMany!({}, [...st.stores.keys()].map((k) => sessionLogPrefix(scriptId, k))).catch(() => {});
     }
 
     /** forget every script not in `scriptIds` (the stored scripts) */
@@ -304,7 +356,7 @@ export class StoreOwner {
             const bad = badValue(nextData);
             if (bad) throw new Error(bad);
             const bytes = jsonBytes(nextData);
-            if (bytes > STORE_MAX_BYTES) throw new Error(`store exceeds ${STORE_MAX_BYTES / 1024 / 1024} MB`);
+            if (bytes > this.cap) throw new Error(`store is ${overLimit(nextData, this.cap)}`);
             if (pg && !this.alive(pg)) throw new Error("that tab's page is no longer open");
             const e = this.entry(scriptId, name, pg);
             const cur: Record<string, any> = isPlainObject(e.data) ? e.data : {};
@@ -383,6 +435,7 @@ export class StoreOwner {
                     applyOps(e.data, ops);
                     e.bytes = undefined;
                     e.opsSinceMeasure = 0;
+                    e.sessionLog = undefined;
                     e.rev++;
                     const patch = { name, rev: e.rev, ops };
                     for (const ep of this.broadcast) ep.push("store.patch", patch, scriptId);
@@ -494,13 +547,20 @@ export class StoreOwner {
                             const entries = await Promise.all(storageKeys.map(async (k) => [k, await this.deps.sessionGet!(k)] as const));
                             for (const [k, v] of entries) fetched[k] = v;
                         }
+                        const loaded: [string, Entry][] = [];
                         for (let i = 0; i < aliveKeys.length; i++) {
                             const key = aliveKeys[i];
                             const v = fetched[storageKeys[i]];
                             const pg = splitStoreKey(key).page;
                             if (v && typeof v.rev === "number" && !st.stores.has(key)) {
-                                st.stores.set(key, { rev: v.rev, data: v.data ?? {}, persist: pg ? undefined : v.persist, ring: [], subs: new Set(), opsSinceMeasure: 0 });
+                                const e: Entry = { rev: v.rev, data: v.data ?? {}, persist: pg ? undefined : v.persist, ring: [], subs: new Set(), opsSinceMeasure: 0 };
+                                st.stores.set(key, e);
+                                loaded.push([key, e]);
                             }
+                        }
+                        if (this.logging && loaded.length) {
+                            const batches = await this.deps.sessionLogGet!(loaded.map(([k]) => sessionLogPrefix(s, k)));
+                            loaded.forEach(([, e], i) => replayLog(e, batches?.[i] ?? []));
                         }
                     }
                     if (deadKeys.length) {
@@ -606,7 +666,7 @@ export class StoreOwner {
         if (page && !this.alive(page)) return;
         const e = this.entry(s, name, page);
         if (typeof op !== "string" || e.ring.includes(op)) return;
-        const reject = (reason: string) => from.push("store.reject", { name, op, reason, ...(page ? { page } : {}) }, s);
+        const reject = (reason: string, max?: number) => from.push("store.reject", { name, op, reason, ...(max ? { max } : {}), ...(page ? { page } : {}) }, s);
         if (!Array.isArray(ops)) return reject("malformed ops");
         for (const o of ops) {
             if (!Array.isArray(o) || (o[0] !== "set" && o[0] !== "del")) return reject("malformed op");
@@ -614,13 +674,14 @@ export class StoreOwner {
             if (bad) return reject(bad);
         }
         const growth = opsMaxGrowth(ops);
-        if (e.bytes === undefined || e.opsSinceMeasure >= 64 || e.bytes + growth > STORE_MAX_BYTES) {
+        const cap = this.cap;
+        if (e.bytes === undefined || e.opsSinceMeasure >= 64 || e.bytes + growth > cap) {
             e.bytes = jsonBytes(e.data);
             e.opsSinceMeasure = 0;
         }
         let applied: StoreOp[];
         let bytes: number;
-        if (e.bytes + growth <= STORE_MAX_BYTES) {
+        if (e.bytes + growth <= cap) {
             applied = applyOps(e.data, ops);
             bytes = e.bytes + growth;
             e.bytes = bytes;
@@ -629,7 +690,8 @@ export class StoreOwner {
             const next = cloneJson(e.data);
             applied = applyOps(next, ops);
             bytes = jsonBytes(next);
-            if (bytes > STORE_MAX_BYTES) return reject(`over ${STORE_MAX_BYTES / 1024 / 1024} MB`);
+            // past the cap only if it grew: a store over a lowered cap can still be trimmed
+            if (bytes > cap && bytes > e.bytes) return reject(overLimit(next, cap), cap);
             e.data = next;
             e.bytes = bytes;
             e.opsSinceMeasure = 0;
@@ -648,6 +710,7 @@ export class StoreOwner {
 
     private commit(s: string, name: string, e: Entry, ops: StoreOp[], op?: string, page?: string, bytes?: number): void {
         e.rev++;
+        if (this.logging) e.sessionLog?.push([e.rev, ops]);
         const patch = { name, rev: e.rev, ops, ...(op ? { op } : {}), ...(page ? { page } : {}) };
         for (const ep of this.broadcast) ep.push("store.patch", patch, s);
         for (const ep of e.subs) if (!ep.closed) ep.push("store.patch", patch, s);
@@ -716,24 +779,49 @@ export class StoreOwner {
         st.sessionManifestDirty = false;
         const t0 = Date.now();
         const items: Record<string, unknown> = {};
+        const clear = this.logging ? removed.map((k) => sessionLogPrefix(s, k)) : [];
         const written: string[] = [];
+        const sent: Entry[] = [];
         let bytes = 0;
         for (const key of dirty) {
             const e = st.stores.get(key);
             if (!e) continue;
-            items[sessionEntryKey(s, key)] = { rev: e.rev, persist: e.persist, data: e.data };
+            const batch = e.sessionLog;
+            e.sessionLog = this.logging ? [] : undefined;
+            sent.push(e);
+            let batchBytes = 0;
+            if (batch && this.logging && t0 - (e.sessionFullAt ?? 0) < FULL_COPY_MS) {
+                if (!batch.length) continue;
+                batchBytes = jsonBytes(batch);
+                if (e.bytes === undefined) {
+                    e.bytes = jsonBytes(e.data);
+                    e.opsSinceMeasure = 0;
+                }
+                if ((e.sessionLogBytes ?? 0) + batchBytes > e.bytes / 2) batchBytes = 0;
+            }
+            if (batchBytes) {
+                items[sessionLogKey(s, key, batch![0][0])] = batch;
+                e.sessionLogBytes = (e.sessionLogBytes ?? 0) + batchBytes;
+            } else {
+                items[sessionEntryKey(s, key)] = { rev: e.rev, persist: e.persist, data: e.data };
+                if (this.logging) clear.push(sessionLogPrefix(s, key));
+                e.sessionLogBytes = 0;
+                e.sessionFullAt = t0;
+            }
             written.push(key);
-            bytes += e.bytes ?? 0;
+            bytes += batchBytes || (e.bytes ?? 0);
         }
         if (manifestDirty) {
             items[SESSION_PREFIX + s] = { v: 2, keys: [...st.stores.keys()], ...(st.local.size ? { local: [...st.local] } : {}) };
         }
         try {
             const writeKeys = Object.keys(items);
-            if (writeKeys.length) {
+            if (writeKeys.length || clear.length) {
                 // the call copies `items` before it returns: that part blocks the thread
                 const saved = this.deps.sessionSetMany
-                    ? this.deps.sessionSetMany(items)
+                    ? clear.length
+                        ? this.deps.sessionSetMany(items, clear)
+                        : this.deps.sessionSetMany(items)
                     : Promise.all(writeKeys.map((k) => this.deps.sessionSet!(k, items[k])));
                 const syncMs = Date.now() - t0;
                 await saved;
@@ -744,6 +832,8 @@ export class StoreOwner {
             }
             st.sessionFailed = false;
         } catch (err: any) {
+            // a lost batch would leave a gap: start over from a full copy
+            for (const e of sent) e.sessionLog = undefined;
             if (!st.sessionFailed) {
                 st.sessionFailed = true;
                 this.deps.log?.(s, `couldn't save store state for a background restart: ${err?.message || err}`, "warn");

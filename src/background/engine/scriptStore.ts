@@ -8,13 +8,14 @@ import { isLayer, type Layer, type ScriptLayers } from "../../shared/route";
 import { compileManyForStorage, SANDBOX_COMPILE_FAILED } from "../compileHost";
 import { ensurePackages, packageUrlsIn, prunePackages } from "./packageImports";
 import { logger } from "../../shared/debugLog";
-import { clearScriptErrors, clearScriptTypeErrors, log } from "./logs";
+import { broadcastToUi, clearScriptErrors, clearScriptTypeErrors, log } from "./logs";
 import { findParamDef, getParamAtPath, isValidParamValue, resolveParamValues, setParamAtPath, type ParamTree } from "../../shared/scriptDef";
 import { DATA_FILES_KEY, FOLDERS_KEY, MAX_DATA_FILE, localGet, setDataFilesSnapshot, type DataFile } from "./dataFiles";
 import { allFolders, ancestorFolders, isInFolder, movedPath, stackingOrder } from "../../shared/folders";
 import { dataFilePathProblem, folderPathProblem, scriptNameProblem, scriptFileKey } from "../../shared/scriptName";
 import { perf } from "../perfMonitor";
 import { STORAGE_KEYS } from "../storageRegistry";
+import * as storeDb from "./storeDb";
 
 export interface Script {
     id: string;
@@ -706,24 +707,38 @@ export function deleteFolder(path: string): Promise<{ scripts: number; dataFiles
 }
 
 // ---- per-script KV storage ----
+// In IndexedDB, one record per key (engine/storeDb); before that's moved over (or
+// where it can't open) the old `resStore.<id>` value in chrome.storage.local.
 const SCRIPT_STORE_PREFIX = STORAGE_KEYS.SCRIPT_STORE_PREFIX;
 
 export async function scriptStorageGet(scriptId: string, key: string): Promise<any> {
+    if ((await storeDb.backend()) === "idb") return storeDb.get(scriptId, key);
     const obj = await storageGet(SCRIPT_STORE_PREFIX + scriptId);
     return (obj[SCRIPT_STORE_PREFIX + scriptId] || {})[key];
 }
 
 /** every key of a script's storage (tweak.storage and the `$store:` persistence) */
 export async function scriptStorageAll(scriptId: string): Promise<Record<string, any>> {
+    if ((await storeDb.backend()) === "idb") return storeDb.getAll(scriptId);
     const obj = await storageGet(SCRIPT_STORE_PREFIX + scriptId);
     return obj[SCRIPT_STORE_PREFIX + scriptId] || {};
 }
 
-// A script's keys share one object, changed by read → edit → write: two writes at once
-// (two stores saving, tweak.storage.set during a save) would each drop the other's key.
+// the Editor shows saved stores as files in the tweaks' data folder
+let changedTimer: ReturnType<typeof setTimeout> | null = null;
+function tweakDataChanged(): void {
+    changedTimer ??= setTimeout(() => {
+        changedTimer = null;
+        broadcastToUi({ type: "tweakDataChanged" });
+    }, 250);
+}
+
+// The old single value is changed by read → edit → write: two writes at once (two
+// stores saving, tweak.storage.set during a save) would each drop the other's key.
+// IndexedDB writes go through here too, so a set and a delete of one key keep their order.
 const storageWrites = new Map<string, Promise<unknown>>();
 function oneStorageWrite(scriptId: string, fn: () => Promise<void>): Promise<void> {
-    const run = (storageWrites.get(scriptId) ?? Promise.resolve()).then(fn);
+    const run = (storageWrites.get(scriptId) ?? Promise.resolve()).then(fn).then(tweakDataChanged);
     const tail = run.catch(() => {});
     storageWrites.set(scriptId, tail);
     void tail.then(() => {
@@ -732,8 +747,19 @@ function oneStorageWrite(scriptId: string, fn: () => Promise<void>): Promise<voi
     return run;
 }
 
-export function scriptStorageSet(scriptId: string, key: string, value: any): Promise<void> {
+/**
+ * Saves one key. The value is kept as JSON (a Date becomes its string, a Map `{}`),
+ * as chrome.storage did; `plainJson` skips that copy for values that already are
+ * (the stores' own saves, up to 1 MB each).
+ */
+export function scriptStorageSet(scriptId: string, key: string, value: any, plainJson = false): Promise<void> {
+    if (!plainJson) {
+        const text = JSON.stringify(value);
+        if (text === undefined) return scriptStorageDelete(scriptId, key);
+        value = JSON.parse(text);
+    }
     return oneStorageWrite(scriptId, async () => {
+        if ((await storeDb.backend()) === "idb") return storeDb.set(scriptId, key, value);
         const storeKey = SCRIPT_STORE_PREFIX + scriptId;
         const obj = await storageGet(storeKey);
         const data = obj[storeKey] || {};
@@ -744,6 +770,7 @@ export function scriptStorageSet(scriptId: string, key: string, value: any): Pro
 
 export function scriptStorageDelete(scriptId: string, key: string): Promise<void> {
     return oneStorageWrite(scriptId, async () => {
+        if ((await storeDb.backend()) === "idb") return storeDb.remove(scriptId, key);
         const storeKey = SCRIPT_STORE_PREFIX + scriptId;
         const obj = await storageGet(storeKey);
         const data = obj[storeKey];
