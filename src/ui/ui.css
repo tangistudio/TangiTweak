@@ -945,7 +945,11 @@ body.dock-dragging iframe, body.dock-dragging #monaco-host { pointer-events: non
 .settings-body select { min-width: 180px; }
 .settings-body input[type="text"] { width: 100%; }
 .settings-body input[type="number"] { width: 90px; }
-.settings-body :is(button, select, input):focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.settings-body textarea {
+    width: 100%; resize: vertical; padding: 4px 8px; border: 1px solid var(--border); border-radius: 2px;
+    background: var(--bg); color: var(--fg); font: 12px/1.5 "SF Mono", Menlo, Consolas, monospace;
+}
+.settings-body :is(button, select, input, textarea):focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .settings-body code { font: 11px "SF Mono", Menlo, Consolas, monospace; }
 .dialog-body .setting-pre { white-space: pre-wrap; margin: 6px 0 0; }
 .dialog-body .setting-pre:empty { display: none; }

@@ -4,6 +4,7 @@ import type { LaunchMode } from "../bundle";
 import type { ThemePref } from "../theme";
 import { DEFAULT_BODY_CAP, DEFAULT_STORE_CAP } from "../../shared/settingsJson";
 import { DEFAULT_DATA_FOLDER } from "../../shared/tweakData";
+import { DEFAULT_TEXT_TYPES } from "../../shared/bodyKind";
 import { helperInstallCommand, helperInstallShell } from "../../shared/helperInstall";
 
 /** What the local helper reports (`processStatus`). */
@@ -29,6 +30,8 @@ export const settings = proxy({
     monacoVerbose: false,
     /** Network body capture, kB */
     bodyCap: DEFAULT_BODY_CAP,
+    /** Content-Type globs onResponseBody gets as text */
+    textTypes: [...DEFAULT_TEXT_TYPES] as string[],
     /** a tweak store's size cap, MB */
     storeCap: DEFAULT_STORE_CAP,
     /** each tweak's data folder name */

@@ -420,6 +420,37 @@ describe("settings dialog", () => {
         await act(async () => void Object.assign(settings.folder, { mode: "off", path: "" }));
     });
 
+    it("Text body types edits settings.json's textTypes: one glob per line, the defaults stored as nothing", async () => {
+        const set = vi.fn();
+        const remove = vi.fn();
+        vi.stubGlobal("chrome", { storage: { local: { set, remove } } });
+        try {
+            const { SettingsDialog } = await import("../src/ui/dialogs/SettingsDialog");
+            const { settings } = await import("../src/ui/state/settings");
+            const { DEFAULT_TEXT_TYPES } = await import("../src/shared/bodyKind");
+            render(<SettingsDialog />);
+            const box = $<HTMLTextAreaElement>("#settings-text-types");
+            expect(box.value).toBe(DEFAULT_TEXT_TYPES.join("\n"));
+            expect($("#settings-text-types-reset")).toBeNull();
+
+            box.value = "text/*\n  *json \n\napplication/sql";
+            fireEvent.change(box);
+            expect(set).toHaveBeenCalledWith({ resTextTypes: ["text/*", "*json", "application/sql"] });
+            await act(async () => void (settings.textTypes = ["text/*", "*json", "application/sql"]));
+
+            fireEvent.click($("#settings-text-types-reset"));
+            expect(remove).toHaveBeenLastCalledWith("resTextTypes");
+            // emptied: back to the defaults, not an empty list (which settings.json would reject)
+            remove.mockClear();
+            box.value = " \n";
+            fireEvent.change(box);
+            expect(remove).toHaveBeenCalledWith("resTextTypes");
+            expect(box.value).toBe(DEFAULT_TEXT_TYPES.join("\n"));
+        } finally {
+            vi.unstubAllGlobals();
+        }
+    });
+
     it("Debugger-friendly overlays starts off and its box writes the setting", async () => {
         const set = vi.fn();
         const remove = vi.fn();

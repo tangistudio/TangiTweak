@@ -10,8 +10,9 @@ import { panel } from "../state/panel";
 import { saveTheme, type ThemePref } from "../theme";
 import { aboutText } from "../about";
 import { cleanFolderPath, copyPathHint, hostOs, type LaunchMode } from "../bundle";
-import { BODY_CAP_KEY, BODY_CAP_MAX, BODY_CAP_MIN, DEBUGGER_OVERLAYS_KEY, DEFAULT_BODY_CAP, DEFAULT_STORE_CAP, STORE_CAP_KEY, STORE_CAP_MAX, STORE_CAP_MIN } from "../../shared/settingsJson";
+import { BODY_CAP_KEY, BODY_CAP_MAX, BODY_CAP_MIN, DEBUGGER_OVERLAYS_KEY, DEFAULT_BODY_CAP, DEFAULT_STORE_CAP, STORE_CAP_KEY, STORE_CAP_MAX, STORE_CAP_MIN, TEXT_TYPES_KEY } from "../../shared/settingsJson";
 import { DEFAULT_DATA_FOLDER } from "../../shared/tweakData";
+import { DEFAULT_TEXT_TYPES } from "../../shared/bodyKind";
 import { storeAlertBytes, storeSizeWarning } from "../../shared/storeOps";
 import { Overlay, useControl, useFlash } from "./controls";
 import { toastsApi, type ToastPrefs, type ToastPrefsPatch } from "../lib/toastsApi";
@@ -578,7 +579,7 @@ function Toasts({ open }: { open: boolean }) {
 }
 
 function Network() {
-    const { bodyCap } = useSnapshot(settings);
+    const { bodyCap, textTypes } = useSnapshot(settings);
     const cap = useControl<HTMLInputElement>(String(bodyCap), (el) => {
         const n = Math.max(BODY_CAP_MIN, Math.min(BODY_CAP_MAX, Math.round(Number(el.value)) || DEFAULT_BODY_CAP));
         el.value = String(n);
@@ -586,6 +587,18 @@ function Network() {
         if (n === DEFAULT_BODY_CAP) chrome.storage.local.remove(BODY_CAP_KEY);
         else chrome.storage.local.set({ [BODY_CAP_KEY]: n });
     });
+    const saveTypes = (list: string[]): void => {
+        const isDefault = !list.length || list.join("\n") === DEFAULT_TEXT_TYPES.join("\n");
+        settings.textTypes = isDefault ? [...DEFAULT_TEXT_TYPES] : list;
+        if (isDefault) chrome.storage.local.remove(TEXT_TYPES_KEY);
+        else chrome.storage.local.set({ [TEXT_TYPES_KEY]: list });
+    };
+    const types = useControl<HTMLTextAreaElement>(textTypes.join("\n"), (el) => {
+        const list = el.value.split(/[\n,]/).map((t) => t.trim()).filter(Boolean);
+        saveTypes(list);
+        el.value = settings.textTypes.join("\n");
+    });
+    const custom = textTypes.join("\n") !== DEFAULT_TEXT_TYPES.join("\n");
     return (
         <section id="settings-sec-network" className="settings-section">
             <h3>Network</h3>
@@ -594,6 +607,20 @@ function Network() {
                 <div className="setting-control">
                     <div className="setting-inline"><input id="settings-body-cap" ref={cap} type="number" min="16" max="16384" step="64" title="Max kB of each body kept in the Network view" />{" "}<span className="muted">kB per body</span></div>
                     <p className="setting-help">How much of each request/response body the Network view keeps (16–16384 kB); longer bodies are cut. Applies to requests captured afterwards. Large values use more memory.</p>
+                </div>
+            </div>
+            <div className="setting">
+                <label className="setting-label" htmlFor="settings-text-types">Text body types</label>
+                <div className="setting-control">
+                    <textarea id="settings-text-types" ref={types} rows={4} spellCheck={false} title="One Content-Type glob per line" />
+                    {custom && (
+                        <div className="setting-inline">
+                            <button id="settings-text-types-reset" onClick={() => saveTypes([])}>Reset to default</button>
+                        </div>
+                    )}
+                    <p className="setting-help">
+                        One Content-Type per line; <code>*</code> matches anything. Bodies of these types reach onResponseBody as text, others as bytes (only to handlers with <code>binary: true</code>). Example: add <code>application/sql</code> to read SQL files as text.
+                    </p>
                 </div>
             </div>
         </section>

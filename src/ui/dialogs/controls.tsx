@@ -18,7 +18,7 @@ export function Overlay(props: { id: string; open: boolean; onClose: () => void;
     );
 }
 
-type Control = HTMLInputElement | HTMLSelectElement;
+type Control = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
 
 /**
  * A form control showing a stored `value`. It stays uncontrolled and listens
