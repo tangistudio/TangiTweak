@@ -2,9 +2,10 @@
  * Client-side controller for MAIN-world `hook.ts` ↔ background bundle
  * and `onSite` unit reconciliation.
  *
- * Keeps sequence ordering (`bundleSeq` / `appliedSeq`), confirmed unit keys
- * (`haveSiteKeys`), per-rev in-flight `siteUnits` dedupe, and the allow-list
- * of MAIN-world script IDs in one self-contained state machine.
+ * Keeps sequence ordering (`bundleSeq` / `appliedSeq`), per-rev in-flight
+ * `siteUnits` dedupe, and the allow-list of MAIN-world script IDs in one
+ * self-contained state machine. A bundle ask never brings onSite code: the
+ * hook asks for the units it lacks (`units?` → `requestMissingUnits`).
  */
 export interface BundleResponse {
     resp: any;
@@ -24,10 +25,9 @@ export interface FrameSyncClientDeps {
 }
 
 export interface FrameSyncClient {
-    askBundle: (pushUnits?: boolean) => Promise<BundleResponse>;
+    askBundle: () => Promise<BundleResponse>;
     primeEarlyBundle: (injectHook: () => void) => void;
     handleStatusRequest: () => void;
-    recordHaveUnits: (keys: unknown[]) => void;
     requestMissingUnits: (keys: unknown[]) => void;
     applyBundleUpdate: (onAfter?: () => void) => void;
     handlePageShow: () => void;
@@ -46,21 +46,13 @@ export function createFrameSyncClient(deps: FrameSyncClientDeps): FrameSyncClien
     let bundleRev: string | undefined;
     let unitAsks = 0;
     let pageScriptIds = new Set<string>();
-    const knownBundleKeys = new Set<string>();
-    const haveSiteKeys = new Set<string>();
     const siteUnitsInFlight = new Set<string>();
     let earlyBundle: Promise<BundleResponse> | null = null;
 
-    function askBundle(pushUnits = false): Promise<BundleResponse> {
+    function askBundle(): Promise<BundleResponse> {
         const seq = ++bundleSeq;
         const url = getHref();
-        const have = haveSiteKeys.size ? [...haveSiteKeys] : undefined;
-        return new Promise((resolve) =>
-            safeSend(
-                { type: "getHookBundle", url, ...(pushUnits ? { pushUnits: true } : {}), ...(have ? { have } : {}) },
-                (resp) => resolve({ resp, url, seq })
-            )
-        );
+        return new Promise((resolve) => safeSend({ type: "getHookBundle", url }, (resp) => resolve({ resp, url, seq })));
     }
 
     function noteBundle(resp: any, hot: boolean): void {
@@ -78,9 +70,6 @@ export function createFrameSyncClient(deps: FrameSyncClientDeps): FrameSyncClien
         unitAsks = Math.min(unitAsks + 4, 8);
         const domHandlers = (resp && resp.domHandlers) || [];
         const libs = (resp && resp.libs) || [];
-        if (knownBundleKeys.size > 5000) knownBundleKeys.clear();
-        for (const h of domHandlers) if (typeof h?.fk === "string") knownBundleKeys.add(h.fk);
-        for (const l of libs) if (typeof l?.fk === "string") knownBundleKeys.add(l.fk);
         postToPage({
             source: mainSource,
             kind: "status",
@@ -108,7 +97,7 @@ export function createFrameSyncClient(deps: FrameSyncClientDeps): FrameSyncClien
         askBundle,
 
         primeEarlyBundle(injectHook: () => void) {
-            const early = (earlyBundle = askBundle(false));
+            const early = (earlyBundle = askBundle());
             injectHook();
             void early.then(({ resp, url, seq }) =>
                 guard(() => {
@@ -135,14 +124,6 @@ export function createFrameSyncClient(deps: FrameSyncClientDeps): FrameSyncClien
                     applyResponse(resp, false, url, seq, true);
                 })
             );
-        },
-
-        recordHaveUnits(keys: unknown[]) {
-            for (const k of keys) {
-                if (typeof k === "string" && knownBundleKeys.has(k) && haveSiteKeys.size < 5000) {
-                    haveSiteKeys.add(k);
-                }
-            }
         },
 
         requestMissingUnits(keys: unknown[]) {
@@ -174,7 +155,7 @@ export function createFrameSyncClient(deps: FrameSyncClientDeps): FrameSyncClien
         },
 
         applyBundleUpdate(onAfter?: () => void) {
-            void askBundle(true).then(({ resp, url, seq }) =>
+            void askBundle().then(({ resp, url, seq }) =>
                 guard(() => {
                     if (!applyResponse(resp, true, url, seq, true)) return;
                     onAfter?.();
@@ -184,7 +165,7 @@ export function createFrameSyncClient(deps: FrameSyncClientDeps): FrameSyncClien
 
         handlePageShow() {
             const had = bundleRev;
-            void askBundle(true).then(({ resp, url, seq }) =>
+            void askBundle().then(({ resp, url, seq }) =>
                 guard(() => {
                     if (!resp || seq < appliedSeq) return;
                     appliedSeq = seq;

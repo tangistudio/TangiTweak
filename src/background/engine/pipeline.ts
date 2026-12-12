@@ -975,21 +975,7 @@ export function createPipeline(
                 const tabId = sender.tab?.id;
                 const { bundle } = await hookBundle(url, sender.frameId === 0 || sender.frameId === undefined, undefined, undefined, tabId);
                 perf.hookBundle(Date.now() - hb0, url);
-                // proactively reconcile missing onSite units only when explicitly asked (hot updates, bfcache restores);
-                // initial loads and non-HTTP(S) frames let the hook check what it actually lacks via `units?`
-                if (msg.pushUnits === true && typeof tabId === "number" && tabId >= 0) {
-                    const have = Array.isArray(msg.have) ? msg.have.filter((k: unknown): k is string => typeof k === "string") : undefined;
-                    await reconcileFrameUnits({
-                        target: { tabId, frameId: sender.frameId ?? 0, documentId: (sender as any).documentId },
-                        bundle,
-                        have,
-                        active: !!sender.tab?.active,
-                        canExecute: canRunPanes(),
-                        runUnits: runSiteUnits,
-                        waitMs: 250,
-                        onError: (e: any) => dlogLevel("userScripts", "debug", `proactive onSite push failed for tab ${tabId}: ${e?.message || e}`),
-                    });
-                }
+                // no onSite code goes with it: only the frame's hook knows which units it holds, and asks for the rest (`siteUnits`)
                 dlogLevel("pipeline", "debug", "getHookBundle responding", { routes: bundle.count, dom: bundle.domHandlers.length, iso: bundle.isoHandlers.length, overlays: bundle.overlays.length, url });
                 sendResponse(bundle);
             })();

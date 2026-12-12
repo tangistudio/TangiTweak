@@ -1493,16 +1493,9 @@ export async function checkSiteHotReload(
     await csp.goto(`${origin}/ov-site-hot?csp`, { waitUntil: "load", timeout: 15000 });
     const c1 = await shows(csp, "v1");
     check(t("a page whose CSP forbids eval runs it, in the site's world"), c1.siteV === "v1" && c1.siteWorld === "site", JSON.stringify(c1));
-    await csp.evaluate(() => {
-        (window as any).__unitsAsks = 0;
-        window.addEventListener("message", (e) => {
-            if (e.data?.source === "res-override-hook" && e.data?.kind === "units?") (window as any).__unitsAsks++;
-        });
-    });
     let v = await save();
     const c2 = await shows(csp, v);
-    const unitsAsks = await csp.evaluate(() => (window as any).__unitsAsks as number);
-    check(t("…and a save reaches it proactively without a units? round-trip"), c2.siteV === v && c2.siteRuns === "2" && unitsAsks === 0, JSON.stringify({ ...c2, unitsAsks }));
+    check(t("…and a save reaches it"), c2.siteV === v && c2.siteRuns === "2", JSON.stringify(c2));
     await csp.close();
 
     const page = await ctx.newPage();

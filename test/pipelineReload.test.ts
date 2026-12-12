@@ -16,6 +16,7 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
     let pushedTo: { tabId: number; frameId: number }[];
     let isoPushes: (string[] | null)[];
     let revalidations: number;
+    let siteRuns: { tabId: number; frameId: number }[];
     let syncGate: Promise<void> | null;
     let queryGate: Promise<void> | null;
     let pipeline: { reload(): Promise<void>; ready: Promise<void>; dispose(): void } | null = null;
@@ -56,6 +57,7 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         pushedTo = [];
         isoPushes = [];
         revalidations = 0;
+        siteRuns = [];
         syncGate = null;
         queryGate = null;
         pipeline = null;
@@ -169,7 +171,7 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         vi.doMock("../src/background/userScripts", () => ({
             canRunPanes: async () => true,
             onUserScriptsStatus: () => () => {},
-            runSiteUnits: async () => {},
+            runSiteUnits: async (target: { tabId: number; frameId: number }) => void siteRuns.push({ tabId: target.tabId, frameId: target.frameId }),
             syncUserScripts: async () => {
                 if (syncGate) await syncGate;
             },
@@ -431,6 +433,25 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         // it's up to date: showing it sends nothing
         onActivated!({ tabId: 2 });
         expect(pushedTo).toHaveLength(2);
+    });
+    it("runs onSite code in a frame only when its hook asks: a bundle ask never pushes what the hook may already hold", async () => {
+        const url = "https://jira.mongodb.org/a";
+        setScripts([makeScript("ray", "ray/index", "exports.x = 1;", [{ kind: "onDocument", index: 0, url: ["*://jira.mongodb.org/*"], exclude: [] }])]);
+        await bootPipeline();
+        const ask = (msg: any) =>
+            new Promise<any>((r) => {
+                for (const l of msgListeners) l(msg, { tab: { id: 1, active: true }, frameId: 0 }, r);
+            });
+
+        // a bridge injected after an extension reload hasn't heard from the revived hook, which holds every unit
+        // (`pushUnits` is how bridges used to ask for the bundle's onSite code to come along)
+        const bundle = await ask({ type: "getHookBundle", url, pushUnits: true });
+        expect(bundle.domHandlers.map((d: any) => d.name)).toEqual(["ray/index"]);
+        expect(siteRuns).toEqual([]);
+
+        // the hook names what it lacks
+        expect(await ask({ type: "siteUnits", url, rev: bundle.rev, keys: [bundle.domHandlers[0].fk] })).toEqual({ status: "ok" });
+        expect(siteRuns).toEqual([{ tabId: 1, frameId: 0 }]);
     });
     it("serves pages the last snapshot while a reload is still analyzing", async () => {
         const route: RouteMeta[] = [{ kind: "onDocument", index: 0, url: ["*://jira.mongodb.org/*"], exclude: [] }];

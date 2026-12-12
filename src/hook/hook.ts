@@ -103,21 +103,7 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
      */
     const UNITS_WAIT_MS = 5000;
     const UNITS_RETRY_MS = 1500;
-    const reportedHave = new Set<string>();
-    function reportHaveUnits(): void {
-        const fresh: string[] = [];
-        for (const d of domHandlers) if (d.fk && units.get(d.fk) && !reportedHave.has(d.fk)) fresh.push(d.fk);
-        for (const l of libSources) if (l.fk && units.get(l.fk) && !reportedHave.has(l.fk)) fresh.push(l.fk);
-        if (!fresh.length) return;
-        for (const k of fresh) reportedHave.add(k);
-        try {
-            window.postMessage({ source: HOOK_SOURCE, kind: "unitsHave", keys: fresh }, "/");
-        } catch {}
-    }
-    const units = siteUnits(() => {
-        reportHaveUnits();
-        gate.unit();
-    });
+    const units = siteUnits(() => gate.unit());
     /** the bundle's units that aren't here: their keys, or the names of what they hold */
     function missingUnits(names = false): string[] {
         if (siteOff !== null) return [];
@@ -360,7 +346,6 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
             if (revived) {
                 dead = false;
                 reportedReload = "";
-                reportedHave.clear();
                 ranHash.clear();
                 for (const r of runtimes.values()) r.dispose();
                 runtimes.clear();
@@ -379,7 +364,6 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
             else if (wasActive) deactivate();
             // nothing here for the hook: the page keeps its own fetch/XHR
             else if (first) unpatch();
-            reportHaveUnits();
             gate.status(hot);
             if (siteNoExecute) gate.giveUp();
         }
@@ -444,7 +428,6 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
             reportSiteReload([]);
             return;
         }
-        reportHaveUnits();
         const compiledDocument: { scriptId: string; name: string; when: DocumentWhen; d: PageDocumentHandler; exposer: Exposer; life: ScriptLife; gen: Generation }[] = [];
         /** each compiled script's handlers, for its NavRoutes */
         const navSets: { scriptId: string; name: string; dom: PageDocumentHandler[]; exposer: Exposer; life: ScriptLife; gen: Generation }[] = [];

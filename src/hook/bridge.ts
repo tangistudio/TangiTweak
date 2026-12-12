@@ -195,10 +195,6 @@ import { createToastPaneHost, viewportSurfaceCss } from "./surfaceHost";
             frameSync.handleStatusRequest();
             return;
         }
-        if (data.kind === "unitsHave" && Array.isArray(data.keys)) {
-            frameSync.recordHaveUnits(data.keys);
-            return;
-        }
         if (data.kind === "alive?") {
             // the hook's watchdog: is this call still waiting on the extension?
             // (if the extension's end dies, sendMessage's callback says so)

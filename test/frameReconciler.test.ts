@@ -10,17 +10,13 @@ function makeBundle(): ReconcilableBundle {
 }
 
 describe("frameReconciler", () => {
-    it("computes required and missing unit keys across push and pull paths", () => {
+    it("keeps only the requested keys of the frame's own bundle, ignoring forged/foreign keys", () => {
         const bundle = makeBundle();
         const req = requiredUnitKeys(bundle);
         expect(req.size).toBe(3);
 
-        const [k1, k2, kLib] = [...req];
-        // Push mode (no requested filter): subtracts `have`
-        expect([...missingUnitKeys(bundle, [k1])]).toEqual([k2, kLib]);
-
-        // Pull mode (with requested filter): intersects with required, ignoring forged/foreign keys
-        expect([...missingUnitKeys(bundle, [k1], [k1, k2, "foreign-key"])]).toEqual([k2]);
+        const [k1, k2] = [...req];
+        expect([...missingUnitKeys(bundle, [k2, "foreign-key", k1])]).toEqual([k1, k2]);
     });
 
     it("returns reload when missing units exist and userScripts.execute is unavailable", async () => {
@@ -29,6 +25,7 @@ describe("frameReconciler", () => {
         const res = await reconcileFrameUnits({
             target: { tabId: 1, frameId: 0 },
             bundle,
+            requested: requiredUnitKeys(bundle),
             canExecute: false,
             runUnits,
         });
@@ -36,7 +33,7 @@ describe("frameReconciler", () => {
         expect(runUnits).not.toHaveBeenCalled();
     });
 
-    it("executes only the missing diff and skips execution when frame already holds all units", async () => {
+    it("executes only the requested units and nothing when the frame asks for none of its bundle's", async () => {
         const bundle = makeBundle();
         const allKeys = [...requiredUnitKeys(bundle)];
         const runUnits = vi.fn().mockResolvedValue(undefined);
@@ -44,7 +41,7 @@ describe("frameReconciler", () => {
         const noop = await reconcileFrameUnits({
             target: { tabId: 7, frameId: 0 },
             bundle,
-            have: allKeys,
+            requested: ["foreign-key"],
             canExecute: true,
             runUnits,
         });
@@ -54,7 +51,7 @@ describe("frameReconciler", () => {
         const partial = await reconcileFrameUnits({
             target: { tabId: 7, frameId: 0, documentId: "doc-1" },
             bundle,
-            have: [allKeys[0], allKeys[1]],
+            requested: [allKeys[2]],
             active: true,
             canExecute: true,
             runUnits,
@@ -64,20 +61,5 @@ describe("frameReconciler", () => {
         expect(runUnits.mock.calls[0][0]).toEqual({ tabId: 7, frameId: 0, documentId: "doc-1" });
         expect(runUnits.mock.calls[0][1]).toHaveLength(1);
         expect(runUnits.mock.calls[0][2]).toBe(true);
-    });
-
-    it("bounds wait time on proactive pushes when waitMs is specified", async () => {
-        const bundle = makeBundle();
-        const runUnits = vi.fn(() => new Promise<void>(() => {})); // never settles
-        const start = Date.now();
-        const res = await reconcileFrameUnits({
-            target: { tabId: 2, frameId: 0 },
-            bundle,
-            canExecute: true,
-            runUnits,
-            waitMs: 15,
-        });
-        expect(res).toEqual({ status: "ok", dispatched: 3 });
-        expect(Date.now() - start).toBeLessThan(250);
     });
 });
