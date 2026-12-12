@@ -13,7 +13,7 @@ import { layerOf } from "../../shared/packageMetadata";
 import { packagesSig } from "./packageImports";
 import { isUrlSpec, packageClosure, type PackageModules } from "../../shared/packageImports";
 import { packageUnits, scriptUnit, siteKey } from "../../shared/siteCode";
-import { dlogLevel } from "../../shared/debugLog";
+import { logger } from "../../shared/debugLog";
 import { syntaxErrorOf, toRunnableJs } from "../../shared/compile";
 import { needsReact } from "../../shared/builtins";
 import { resolveParamValues } from "../../shared/scriptDef";
@@ -343,7 +343,7 @@ export async function buildHookBundle(opts: {
     if (cacheKey) {
         const cached = snap.bundleCache.get(cacheKey);
         if (cached) {
-            dlogLevel("compile", "debug", `timing: page bundle for ${url.slice(0, 80)} — ${Math.round(performance.now() - t0)} ms (cached)`);
+            logger("compile", { url, bundle: cached.bundle.rev }).debug(`timing: page bundle — ${Math.round(performance.now() - t0)} ms (cached)`);
             return cached;
         }
     }
@@ -505,6 +505,6 @@ export async function buildHookBundle(opts: {
         if (snap.bundleCache.size >= BUNDLE_CACHE_MAX) snap.bundleCache.clear();
         snap.bundleCache.set(cacheKey, result);
     }
-    dlogLevel("compile", "debug", `timing: page bundle for ${url.slice(0, 80)} — ${Math.round(performance.now() - t0)} ms`);
+    logger("compile", { url, bundle: rev }).debug(`timing: page bundle — ${Math.round(performance.now() - t0)} ms`);
     return result;
 }

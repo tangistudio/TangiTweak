@@ -17,6 +17,7 @@ describe("debug log context", () => {
     it("writes tags in a fixed order, quoting values with spaces, and data after the message", () => {
         expect(tagText({ url: "https://a/", tweak: "Dark mode", op: "reload#4", tabId: 812, frameId: 0, documentId: "0123456789ABCDEF", bundle: "9f3ac2d1e0" })).toBe('tab=812 frame=0 doc=01234567 tweak="Dark mode" bundle=9f3ac2d1 op=reload#4 url=https://a/');
         expect(tagText({ tweakId: "s1" })).toBe("tweakId=s1");
+        expect(logger("pipeline", { tabId: -1, requestId: "77" }).tags).toEqual({ requestId: "77" });
         expect(tagText(undefined)).toBe("");
         expect(entryText({ msg: "synced", data: { files: 3, note: "two words" } })).toBe('synced  files=3 note="two words"');
     });

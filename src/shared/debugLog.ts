@@ -116,7 +116,8 @@ export function cleanTags(t: unknown): LogTags | undefined {
     const out: Record<string, unknown> = {};
     for (const k of TAG_KEYS) {
         const v = (t as any)[k];
-        if (NUMBER_TAGS.has(k) ? typeof v === "number" && Number.isFinite(v) : typeof v === "string" && v !== "") out[k] = k === "url" ? (v as string).split("#")[0].slice(0, 500) : v;
+        // tab -1 is chrome's "no tab" (a service worker's request)
+        if (NUMBER_TAGS.has(k) ? typeof v === "number" && Number.isFinite(v) && !(k === "tabId" && v < 0) : typeof v === "string" && v !== "") out[k] = k === "url" ? (v as string).split("#")[0].slice(0, 500) : v;
     }
     return Object.keys(out).length ? (out as LogTags) : undefined;
 }
