@@ -88,7 +88,7 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
     let dead = false;
     /** id of the live bridge that sent our current status (a reloaded extension injects a new one and revives us) */
     let activeBridgeId: string | null = null;
-    let domHandlers: { scriptId: string; name: string; src: string; params?: Record<string, any>; v?: string; fk?: string; depFks?: string[]; codeHash?: string; layers?: ScriptLayers; syntaxError?: string }[] = [];
+    let domHandlers: { scriptId: string; name: string; params?: Record<string, any>; v?: string; fk?: string; depFks?: string[]; codeHash?: string; layers?: ScriptLayers; syntaxError?: string }[] = [];
     let libSources: ShippedLib[] = [];
     /** why onSite code doesn't run (user scripts are off), if it doesn't */
     let siteOff: string | null = null;
@@ -143,8 +143,8 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
         waitMs: UNITS_WAIT_MS,
         retryMs: UNITS_RETRY_MS,
     });
-    /** a script's or imported module's function (`fk`: its unit) */
-    function scriptFn(name: string, src: string, fk?: string): ScriptFn {
+    /** a script's or imported module's function (`fk`: its unit; the bundle doesn't carry the code) */
+    function scriptFn(name: string, fk?: string): ScriptFn {
         const fn = fk ? units.get(fk) : undefined;
         if (!fn) throw new Error(`${name}'s onSite code isn't on this page: reload the page to run it`);
         return withTweak(fn as RawScriptFn, name);
@@ -481,13 +481,13 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
                 // shadow `console` inside the script so its console.* calls
                 // land in the extension LOG (not the page console);
                 // require resolves the shipped libs, reusing unchanged modules across hot reloads
-                const fn = scriptFn(d.name, d.src, d.fk);
+                const fn = scriptFn(d.name, d.fk);
                 const moduleObj: { exports: any; hot?: any } = { exports: {} as any };
                 const shim = makeDocumentShim(d.scriptId, d.name, d.params || {}, ex);
                 const requireFrom = makeLibRequire(
                     libSources,
                     (lib, require, m) => {
-                        const libFn = scriptFn(lib.name, lib.src!, lib.fk);
+                        const libFn = scriptFn(lib.name, lib.fk);
                         if (!lib.syntaxError) runtime!.prepareModule(lib.name, m);
                         libFn(runtime!.liveHost, scriptConsole(d.scriptId, lib.name), require, m, m.exports);
                     },

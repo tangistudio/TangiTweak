@@ -198,6 +198,21 @@ export function bundleSiteUnits(bundle: { domHandlers: { name: string; src: stri
     return units;
 }
 
+/**
+ * A page bundle as it goes to its frame: without the onSite code. The hook
+ * runs that code from user-script units by key (`fk`) and asks for the units
+ * it lacks ({@link bundleSiteUnits}); the code would be megabytes per reply
+ * (a big tweak's every module), and on a change every frame of every tab asks.
+ * A package module keeps how it requires the others; its `js` is empty.
+ */
+export function frameBundle(bundle: HookBundleResult["bundle"]) {
+    return {
+        ...bundle,
+        domHandlers: bundle.domHandlers.map(({ src: _src, ...h }) => h),
+        libs: bundle.libs.map(({ src: _src, ...l }): ShippedLib => (l.pkg ? { ...l, pkg: { js: "", requires: l.pkg.requires } } : l)),
+    };
+}
+
 export function makeBundleSnapshot(
     pageScripts: Script[],
     paramValues: { [scriptId: string]: Record<string, any> },

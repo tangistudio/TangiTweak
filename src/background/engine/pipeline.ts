@@ -61,7 +61,7 @@ import { reactChunkSource } from "../reactChunk";
 import { createSchedules } from "./schedules";
 import { sandboxRunner } from "./scheduleRunners";
 import { clearToastHistory, dismissToasts, getToastPrefs, muteToasts, restyleToasts, setToastPrefs, showToast, startToastCenter, toastHistory } from "./toastCenter";
-import { buildHookBundle, buildIsoRuns, bundleSiteUnits, makeBundleSnapshot, scriptLayersOf, siteScripts, withAnalyzedMeta, type BundleSnapshot, type HookBundleResult } from "./bundleSnapshot";
+import { buildHookBundle, buildIsoRuns, bundleSiteUnits, frameBundle, makeBundleSnapshot, scriptLayersOf, siteScripts, withAnalyzedMeta, type BundleSnapshot, type HookBundleResult } from "./bundleSnapshot";
 import { reconcileFrameUnits } from "./frameReconciler";
 import { computeReloadSignatures, planReloadDiff, type ReloadSignatures } from "./reloadPlanner";
 
@@ -979,9 +979,10 @@ export function createPipeline(
                 const tabId = sender.tab?.id;
                 const { bundle } = await hookBundle(url, sender.frameId === 0 || sender.frameId === undefined, undefined, undefined, tabId);
                 perf.hookBundle(Date.now() - hb0, url);
-                // no onSite code goes with it: only the frame's hook knows which units it holds, and asks for the rest (`siteUnits`)
-                dlogLevel("pipeline", "debug", "getHookBundle responding", { routes: bundle.count, dom: bundle.domHandlers.length, iso: bundle.isoHandlers.length, overlays: bundle.overlays.length, url });
-                sendResponse(bundle);
+                // no onSite code goes with it (frameBundle): only the frame's hook knows which units it holds, and asks for the rest (`siteUnits`)
+                const reply = frameBundle(bundle);
+                dlogLevel("pipeline", "debug", "getHookBundle responding", { routes: bundle.count, dom: bundle.domHandlers.length, iso: bundle.isoHandlers.length, overlays: bundle.overlays.length, kb: Math.round(JSON.stringify(reply).length / 1024), url });
+                sendResponse(reply);
             })();
             return true; // async sendResponse above
         }
@@ -999,7 +1000,7 @@ export function createPipeline(
                 try {
                     const { bundle } = await hookBundle(msg.url || "", top, undefined, undefined, tabId);
                     if (typeof msg.rev === "string" && bundle.rev !== msg.rev) {
-                        sendResponse({ status: "refresh", bundle });
+                        sendResponse({ status: "refresh", bundle: frameBundle(bundle) });
                         return;
                     }
                     const res = await reconcileFrameUnits({

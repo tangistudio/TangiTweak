@@ -17,6 +17,8 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
     let isoPushes: (string[] | null)[];
     let revalidations: number;
     let siteRuns: { tabId: number; frameId: number }[];
+    let ranUnits: string[];
+    let pkgsState: { aliases: Record<string, string>; modules: Record<string, { js: string; requires: Record<string, string> }>; failed: Record<string, string> };
     let syncGate: Promise<void> | null;
     let queryGate: Promise<void> | null;
     let pipeline: { reload(): Promise<void>; ready: Promise<void>; dispose(): void } | null = null;
@@ -58,6 +60,8 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         isoPushes = [];
         revalidations = 0;
         siteRuns = [];
+        ranUnits = [];
+        pkgsState = { aliases: {}, modules: {}, failed: {} };
         syncGate = null;
         queryGate = null;
         pipeline = null;
@@ -152,9 +156,9 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
             loadDataFiles: async () => [],
         }));
         vi.doMock("../src/background/engine/packageImports", () => ({
-            loadPackages: async () => ({ aliases: {}, modules: {}, failed: {} }),
+            loadPackages: async () => pkgsState,
             packagesSig: () => "",
-            packagesSnapshot: () => ({ aliases: {}, modules: {}, failed: {} }),
+            packagesSnapshot: () => pkgsState,
             requestPackages: async () => {},
         }));
         vi.doMock("../src/background/engine/stores", () => ({
@@ -171,7 +175,10 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         vi.doMock("../src/background/userScripts", () => ({
             canRunPanes: async () => true,
             onUserScriptsStatus: () => () => {},
-            runSiteUnits: async (target: { tabId: number; frameId: number }) => void siteRuns.push({ tabId: target.tabId, frameId: target.frameId }),
+            runSiteUnits: async (target: { tabId: number; frameId: number }, units: string[]) => {
+                siteRuns.push({ tabId: target.tabId, frameId: target.frameId });
+                ranUnits.push(...units);
+            },
             syncUserScripts: async () => {
                 if (syncGate) await syncGate;
             },
@@ -452,6 +459,39 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         // the hook names what it lacks
         expect(await ask({ type: "siteUnits", url, rev: bundle.rev, keys: [bundle.domHandlers[0].fk] })).toEqual({ status: "ok" });
         expect(siteRuns).toEqual([{ tabId: 1, frameId: 0 }]);
+    });
+    it("a frame's bundle names its onSite code without carrying it: every frame of every tab asks on each change", async () => {
+        const url = "https://jira.mongodb.org/a";
+        const pkgUrl = "https://unpkg.com/tiny@1.0.0/index.js";
+        pkgsState = { aliases: { "https://unpkg.com/tiny@1": pkgUrl }, modules: { [pkgUrl]: { js: "module.exports = 'PKG_CODE';", requires: { fs: "!no fs" } } }, failed: {} };
+        setScripts([
+            makeScript("ray", "ray/index", "exports.x = 'SCRIPT_CODE';", [{ kind: "onDocument", index: 0, url: ["*://jira.mongodb.org/*"], exclude: [] }]),
+            makeScript("lib", "ray/lib", "exports.y = 'LIB_CODE';", []),
+        ]);
+        analyzedState.get("ray")!.deps = ["ray/lib", "https://unpkg.com/tiny@1"];
+        await bootPipeline();
+        const ask = (msg: any) =>
+            new Promise<any>((r) => {
+                for (const l of msgListeners) l(msg, { tab: { id: 1, active: true }, frameId: 0 }, r);
+            });
+        const code = ["SCRIPT_CODE", "LIB_CODE", "PKG_CODE"];
+
+        const bundle = await ask({ type: "getHookBundle", url });
+        for (const c of code) expect(JSON.stringify(bundle)).not.toContain(c);
+        // what the hook does need: each unit's key, and how the package modules require each other
+        const keys = [bundle.domHandlers[0].fk, ...bundle.libs.filter((l: any) => !l.alias).map((l: any) => l.fk)];
+        expect(keys).toHaveLength(3);
+        expect(keys.every((k) => typeof k === "string")).toBe(true);
+        expect(bundle.libs.find((l: any) => l.name === pkgUrl).pkg.requires).toEqual({ fs: "!no fs" });
+
+        // the code goes as units, to a hook that lacks them
+        expect(await ask({ type: "siteUnits", url, rev: bundle.rev, keys })).toEqual({ status: "ok" });
+        for (const c of code) expect(ranUnits.join("\n")).toContain(c);
+
+        // a hook behind a save gets the new bundle the same way
+        const refresh = await ask({ type: "siteUnits", url, rev: "older", keys });
+        expect(refresh.status).toBe("refresh");
+        for (const c of code) expect(JSON.stringify(refresh)).not.toContain(c);
     });
     it("serves pages the last snapshot while a reload is still analyzing", async () => {
         const route: RouteMeta[] = [{ kind: "onDocument", index: 0, url: ["*://jira.mongodb.org/*"], exclude: [] }];
