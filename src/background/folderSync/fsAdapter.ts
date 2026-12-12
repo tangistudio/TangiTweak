@@ -6,7 +6,7 @@
  * scanning, pooling, and echo filtering to be tested and evolved independently.
  */
 import { contentHash, type FileSig } from "../../shared/folderSync";
-import { dlogLevel } from "../../shared/debugLog";
+import { logger } from "../../shared/debugLog";
 import { isBundlePackageJson, MANIFEST_FILE } from "../../shared/packageMetadata";
 import { bytesToImageDataUrl, imageDataUrlToBytes, isDataSpec, isImageDataPath } from "../../shared/scriptImports";
 import { folderPathProblem, isConfigJsonPath, isGitignorePath, isScriptFilePath, scriptFileName, scriptNameFromFile } from "../../shared/scriptName";
@@ -210,9 +210,9 @@ export async function backupFileIn(root: any, fileName: string, content: string,
         const w = await (await d.getFileHandle(baseName(name), { create: true })).createWritable();
         await w.write(isImageDataPath(fileName) ? (imageDataUrlToBytes(content) as BlobPart) : content);
         await w.close();
-        dlogLevel("sync", "warn", `Folder sync: ${why} — the other version was saved to ${BACKUP_DIR}/${name}`);
+        logger("sync", { file: `${BACKUP_DIR}/${name}` }).warn(`Folder sync: ${why} — the other version was saved to ${BACKUP_DIR}/${name}`);
     } catch (e: any) {
-        dlogLevel("sync", "warn", `Folder sync: ${why} — keeping a backup failed: ${e?.message || e}`);
+        logger("sync").warn(`Folder sync: ${why} — keeping a backup failed: ${e?.message || e}`);
     }
 }
 
@@ -264,7 +264,7 @@ export async function ensureFileIn(
         onWrite();
         return true;
     } catch (e: any) {
-        dlogLevel("sync", "warn", `Folder sync: writing "${path}" failed: ${e?.message || e}`);
+        logger("sync", { file: path }).warn(`Folder sync: writing "${path}" failed: ${e?.message || e}`);
         return false;
     }
 }
