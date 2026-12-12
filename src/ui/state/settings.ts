@@ -2,7 +2,7 @@ import { proxy, ref } from "valtio";
 import { aboutRows, checkLatestRelease, describeLatest, RELEASES_URL, type HelperStatus } from "../about";
 import type { LaunchMode } from "../bundle";
 import type { ThemePref } from "../theme";
-import { DEFAULT_BODY_CAP } from "../../shared/settingsJson";
+import { DEFAULT_BODY_CAP, DEFAULT_STORE_CAP } from "../../shared/settingsJson";
 import { DEFAULT_DATA_FOLDER } from "../../shared/tweakData";
 import { helperInstallCommand, helperInstallShell } from "../../shared/helperInstall";
 
@@ -29,6 +29,8 @@ export const settings = proxy({
     monacoVerbose: false,
     /** Network body capture, kB */
     bodyCap: DEFAULT_BODY_CAP,
+    /** a tweak store's size cap, MB */
+    storeCap: DEFAULT_STORE_CAP,
     /** each tweak's data folder name */
     dataFolder: DEFAULT_DATA_FOLDER,
     /** overlays and toast panes in closed shadow roots, not extension iframes */

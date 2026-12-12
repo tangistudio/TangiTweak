@@ -156,6 +156,49 @@ copies that release's binaries (checked against its `SHA256SUMS`) instead of
 rebuilding them; run the workflow by hand with **rebuild_helper** to force a
 rebuild.
 
+## Tweak stores
+
+`tweak.globalStore`, `tweak.pageStore` and `tweak.tabStore` have one owner, in
+the background (`src/background/engine/storeOwner.ts`), and a replica in each
+context that uses them (`src/shared/storeReplica.ts`): every tab, overlay and
+the sandbox keeps its own copy. A change in a tab goes to the owner as ops
+(`["set", ["seen", "abc"], true]`), never as the whole store; the owner checks
+the size, applies it and sends the same ops to the other replicas.
+
+Where each piece is kept:
+
+| What | Where | Written |
+|---|---|---|
+| Saved global stores (`"$store:<name>"`) and `tweak.storage` keys | IndexedDB `tangitweak-stores`, one record per `[scriptId, key]` (`storeDb.ts`) | 500 ms after a change, only that record |
+| Live state of every store, so a suspended worker resumes at the same rev | IndexedDB `tangitweak-snapshots` (`snapshots.ts`) | every 1.5 s: the ops since the last save as one batch; a full copy each minute or once the batches reach half the store's size |
+| Saved global stores, when folder sync is on | `.tweak/stores/<id>.json` in the tweak's data folder (`folderSync.ts`) | the whole file, on sync |
+| `tweak.siteStore` | a proxy in the page's JavaScript world, for the life of the document (`siteStoreHost.ts`) | not saved |
+
+Before this, a tweak's saved stores were one `chrome.storage.local` value
+(`resStore.<id>`). `chrome.storage` can't change part of a value, so saving
+one store rewrote all of them: in Chromium, 95 ms for a 1 MB store and 480 ms
+for a tweak with five 1 MB stores, against under 5 ms for one IndexedDB
+record. The first start after the upgrade copies each `resStore.*` value into
+IndexedDB, reads it back and compares, marks the move done, and only then
+removes the old values. A move that stops part way is redone on the next
+start; if IndexedDB can't open, the old values stay in use.
+
+Size: a store holds at most the **Store size limit** (Settings → Storage &
+memory, `storeCap` in settings.json, 1 to 10 MB, default 1). The owner
+enforces it; replicas only refuse above 10 MB and learn the configured limit
+from a `store.reject`. A store over a quarter of the limit gets a warning in
+Settings, Problems and the Log, and turns red at three quarters (default: 256 KB and 768 KB; at 4 MB: 1 MB and 3 MB). Lowering the
+limit deletes nothing: a store above it can shrink but not grow.
+`tweak.siteStore` stays at 1 MB because it lives in the page.
+
+Cost per change in a tab doesn't depend on the store's size (about 0.1 ms;
+it was about 40 ms at 0.9 MB, when each change copied and diffed the whole
+store). Memory does: every tab holds a copy, so a 10 MB store open in 20 tabs
+uses about 200 MB. Chrome's 64 MiB message limit
+([messaging](https://developer.chrome.com/docs/extensions/develop/concepts/messaging))
+is why the limit stops at 10 MB: a new tab receives the whole store in one
+message.
+
 ## UI
 
 The extension's pages (popup, Editor, Network view) are React components

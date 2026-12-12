@@ -5,8 +5,29 @@
  */
 import type { Json, StoreOp, StorePersist } from "./wire";
 
-/** a store's JSON size cap */
+/** a store's default JSON size cap (Settings `storeCap`), and `tweak.siteStore`'s fixed one */
 export const STORE_MAX_BYTES = 1024 * 1024;
+/** the largest `storeCap`: tabs refuse a change past it themselves, the owner refuses one past the configured cap */
+export const STORE_CAP_MAX_BYTES = 10 * 1024 * 1024;
+/** a store this big gets a warning (Settings, Problems, Log): a quarter of the cap */
+export const storeWarnBytes = (cap = STORE_MAX_BYTES): number => cap / 4;
+/** from here the warning is stronger, it's close to the cap: three quarters of it */
+export const storeAlertBytes = (cap = STORE_MAX_BYTES): number => (cap * 3) / 4;
+/** "1 MB", "2.5 MB" */
+export const capLabel = (cap: number): string => `${Math.round((cap / 1024 / 1024) * 10) / 10} MB`;
+
+export type StoreScope = "global" | "tab" | "page";
+const STORE_API: Record<StoreScope, string> = { global: "tweak.globalStore", tab: "tweak.tabStore", page: "tweak.pageStore" };
+
+/** the warning for a store of `bytes` (a tab or page store: its biggest copy) under a `cap`, or null under storeWarnBytes(cap) */
+export function storeSizeWarning(name: string, scope: StoreScope, bytes: number, cap = STORE_MAX_BYTES): string | null {
+    if (bytes < storeWarnBytes(cap)) return null;
+    const size = `${Math.round(bytes / 1024)} KB${scope === "tab" ? " in one tab" : scope === "page" ? " on one page" : ""}`;
+    const fix = "Keep only recent items, or split it into smaller stores.";
+    return bytes >= storeAlertBytes(cap)
+        ? `${STORE_API[scope]} "${name}" is ${size}, close to its ${capLabel(cap)} limit: changes past it are refused. ${fix}`
+        : `${STORE_API[scope]} "${name}" is ${size}. Every change saves and syncs the whole store, so big stores slow down (limit ${capLabel(cap)}). ${fix}`;
+}
 
 const FORBIDDEN = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -150,6 +171,29 @@ export function persistedPart(data: Json | any, persist: boolean | string[] | un
     return out;
 }
 
+/**
+ * Conservative upper bound on how many serialized JSON bytes `ops` can add to
+ * a store, inspecting only the incoming ops rather than cloning/stringifying
+ * the whole store. When `cachedBytes + opsMaxGrowth(ops) <= STORE_MAX_BYTES`,
+ * a store applies ops in place without deep-cloning or measuring it.
+ */
+export function opsMaxGrowth(ops: StoreOp[]): number {
+    let growth = 0;
+    for (const o of ops) {
+        if (o[0] !== "set") continue;
+        for (const seg of o[1]) {
+            if (typeof seg === "number") {
+                // sparse array write can pad `null,` (5 bytes) up to index
+                growth += Math.max(1, seg) * 5 + 4;
+            } else {
+                growth += seg.length + 6;
+            }
+        }
+        growth += jsonBytes(o[2]) + 2;
+    }
+    return growth;
+}
+
 export const jsonBytes = (v: unknown): number => {
     try {
         return JSON.stringify(v)?.length ?? 0;
@@ -159,11 +203,11 @@ export const jsonBytes = (v: unknown): number => {
 };
 
 /** "over 1 MB (log 640 KB, entities 410 KB)": the limit, and the top-level keys that fill a store most */
-export function overLimit(data: unknown): string {
+export function overLimit(data: unknown, cap = STORE_MAX_BYTES): string {
     const big = isPlainObject(data)
         ? Object.entries(data).map(([k, v]) => [k, jsonBytes(v)] as const).filter(([, n]) => n >= 1024).sort((a, b) => b[1] - a[1]).slice(0, 3)
         : [];
-    return `over ${STORE_MAX_BYTES / 1024 / 1024} MB${big.length ? ` (${big.map(([k, n]) => `${k} ${Math.round(n / 1024)} KB`).join(", ")})` : ""}`;
+    return `over ${capLabel(cap)}${big.length ? ` (${big.map(([k, n]) => `${k} ${Math.round(n / 1024)} KB`).join(", ")})` : ""}`;
 }
 
 /** a store's key among its script's stores: `name`, or `name␀scope` for a `tweak.pageStore` / `tweak.tabStore` copy */

@@ -25,7 +25,7 @@ import { loadPackages, packagesSig, packagesSnapshot, requestPackages } from "./
 import { dlog, dlogLevel } from "../../shared/debugLog";
 import { isThenable, moduleSideEffectProblems, rulesProblems, siteProblems, toastEveryProblems } from "../../shared/compile";
 import "../../shared/transpile";
-import { log, noteRan, getScriptErrors, getScriptTypeErrors, getScriptRuleErrors, getScriptRouteWarnings, setScriptRouteWarnings, bodyObservedSince, bodySkipSince, noteBodySkip } from "./logs";
+import { log, noteRan, getScriptErrors, getScriptTypeErrors, getScriptRuleErrors, getScriptRouteWarnings, getScriptStoreWarnings, setScriptRouteWarnings, bodyObservedSince, bodySkipSince, noteBodySkip } from "./logs";
 import { bypassed } from "./bypass";
 import { prepareStores, storeOwner } from "./stores";
 import { missedLine } from "../../shared/netTypes";
@@ -773,11 +773,12 @@ export function createPipeline(
                 // (with every script: imported param definitions resolve)
                 const missing = scripts.some((s) => s.paramDefs === undefined);
                 const analyzed = missing ? await analyzeScripts(scripts.map((s) => ({ id: s.id, name: s.meta.name, code: s.code, updatedAt: s.updatedAt })), await loadAllParamValues()) : new Map<string, Analyzed>();
-                const [errors, typeErrors, ruleErrors, routeWarnings, dataFiles, installedPkgs] = await Promise.all([
+                const [errors, typeErrors, ruleErrors, routeWarnings, storeWarnings, dataFiles, installedPkgs] = await Promise.all([
                     getScriptErrors(),
                     getScriptTypeErrors(),
                     getScriptRuleErrors(),
                     getScriptRouteWarnings(),
+                    getScriptStoreWarnings(),
                     listDataFiles(),
                     listPackages(),
                 ]);
@@ -795,6 +796,7 @@ export function createPipeline(
                             typeErrors: typeErrors.get(s.id) ?? [],
                             ruleErrors: ruleErrors.get(s.id) ?? [],
                             routeWarnings: routeWarnings.get(s.id) ?? [],
+                            storeWarnings: storeWarnings.get(s.id) ?? [],
                         };
                     })
                 );

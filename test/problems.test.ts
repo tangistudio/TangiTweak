@@ -18,6 +18,12 @@ describe("collectProblems", () => {
         const [g] = collectProblems([script("a", { code, routeWarnings: [w] })], none);
         expect(g.problems.map((p) => [p.severity, p.line, p.column, p.endColumn])).toEqual([["warning", 5, 12, 15]]);
     });
+    it("a store size warning points at that store's name where it's declared", () => {
+        const code = ["import { tweak } from 'tangitweak';", "const seen = tweak.pageStore('seen', {});", 'const all = tweak.globalStore("seen", { ids: [] });'].join("\n");
+        const w = 'tweak.globalStore "seen" is 300 KB. Every change saves and syncs the whole store, so big stores slow down (limit 1 MB). Keep only recent items, or split it into smaller stores.';
+        const [g] = collectProblems([script("a", { code, storeWarnings: [w] })], none);
+        expect(g.problems.map((p) => [p.severity, p.kind, p.line, p.column, p.endColumn])).toEqual([["warning", "store", 3, 32, 36]]);
+    });
     it("an import that can't load points at its URL and isn't listed twice with its live marker", () => {
         const code = `// x\nimport { sleep } from 'https://unpkg.com/asyncbox';\n`;
         const msg = `cannot import "https://unpkg.com/asyncbox": URL imports aren't supported — add the package to "dependencies" in package.json and import it by name`;

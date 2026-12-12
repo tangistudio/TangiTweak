@@ -10,8 +10,9 @@ import { panel } from "../state/panel";
 import { saveTheme, type ThemePref } from "../theme";
 import { aboutText } from "../about";
 import { cleanFolderPath, copyPathHint, hostOs, type LaunchMode } from "../bundle";
-import { BODY_CAP_KEY, BODY_CAP_MAX, BODY_CAP_MIN, DEBUGGER_OVERLAYS_KEY, DEFAULT_BODY_CAP } from "../../shared/settingsJson";
+import { BODY_CAP_KEY, BODY_CAP_MAX, BODY_CAP_MIN, DEBUGGER_OVERLAYS_KEY, DEFAULT_BODY_CAP, DEFAULT_STORE_CAP, STORE_CAP_KEY, STORE_CAP_MAX, STORE_CAP_MIN } from "../../shared/settingsJson";
 import { DEFAULT_DATA_FOLDER } from "../../shared/tweakData";
+import { storeAlertBytes, storeSizeWarning } from "../../shared/storeOps";
 import { Overlay, useControl, useFlash } from "./controls";
 import { toastsApi, type ToastPrefs, type ToastPrefsPatch } from "../lib/toastsApi";
 import { TOAST_POSITIONS } from "../../shared/toast";
@@ -599,6 +600,29 @@ function Network() {
     );
 }
 
+function StoreCap() {
+    const { storeCap } = useSnapshot(settings);
+    const cap = useControl<HTMLInputElement>(String(storeCap), (el) => {
+        const n = Math.max(STORE_CAP_MIN, Math.min(STORE_CAP_MAX, Math.round(Number(el.value)) || DEFAULT_STORE_CAP));
+        el.value = String(n);
+        settings.storeCap = n;
+        if (n === DEFAULT_STORE_CAP) chrome.storage.local.remove(STORE_CAP_KEY);
+        else chrome.storage.local.set({ [STORE_CAP_KEY]: n });
+    });
+    const bytes = storeCap * 1024 * 1024;
+    return (
+        <div className="setting">
+            <label className="setting-label" htmlFor="settings-store-cap">Store size limit</label>
+            <div className="setting-control">
+                <div className="setting-inline"><input id="settings-store-cap" ref={cap} type="number" min={STORE_CAP_MIN} max={STORE_CAP_MAX} step="1" title="Max MB of JSON in one tweak store" />{" "}<span className="muted">MB per store</span></div>
+                <p className="setting-help">
+                    How big one tweak.globalStore, tweak.tabStore or tweak.pageStore can grow ({STORE_CAP_MIN}–{STORE_CAP_MAX} MB); changes past it are refused. A store gets a warning at {formatBytes(bytes / 4)} and a red one at {formatBytes(storeAlertBytes(bytes))}. Every tab running the tweak keeps its own copy, so {storeCap} MB in 20 tabs can use {storeCap * 20} MB. tweak.siteStore stays at 1 MB.
+                </p>
+            </div>
+        </div>
+    );
+}
+
 type TweakSort = "total" | "name" | "code" | "files" | "stores" | "memory";
 
 const STORAGE_OVERVIEW_TIPS = {
@@ -657,8 +681,8 @@ const STORAGE_BUCKET_TIPS: Record<string, string> = {
         "Data files (resDataFiles in local storage)\n\n" +
         "All non-script files stored inside TangiTweak, such as package.json, JSON datasets, markdown notes, CSS or text files attached to your tweaks. Saved permanently on disk.",
     tweakStores:
-        "Tweak stores & KV (resStore.*, resParams, resScriptLayers in local storage)\n\n" +
-        "Persistent data written by your tweaks using global ctx.store keys, plus saved tweak parameter overrides (ctx.params) and overlay/layer settings. Survives restarts; grows when tweaks store large objects or history.",
+        "Tweak stores & KV (IndexedDB: tangitweak-stores; resParams, resScriptLayers in local storage)\n\n" +
+        "Persistent data written by your tweaks: saved global stores and tweak.storage keys, one record per key, plus saved tweak parameter overrides (ctx.params) and overlay/layer settings. Survives restarts; grows when tweaks store large objects or history.",
     packageModules:
         "Package cache (resPackageModules in local storage)\n\n" +
         "Downloaded JavaScript code for npm packages imported by your tweaks (for example from unpkg/esm). Shared across all tweaks so each package version is stored only once.\n\n" +
@@ -674,7 +698,7 @@ const STORAGE_BUCKET_TIPS: Record<string, string> = {
         "Settings, schedules & UI (local storage)\n\n" +
         "Your extension preferences (theme, editor options, network body capture cap, toast placement), scheduled tweak job definitions and run status, site rules and recent script error snapshots.",
     orphans:
-        "Orphaned script storage (leftover resStore.* keys)\n\n" +
+        "Orphaned script storage (deleted scripts' saved stores and keys)\n\n" +
         "Saved store data left behind by scripts that were previously deleted. No existing tweak reads these keys anymore, so they only take up space.\n\n" +
         "Click 'Prune caches' to delete these leftovers safely without affecting active tweaks.",
     logArchive:
@@ -759,8 +783,8 @@ const STORAGE_DETAIL_TIPS = {
         "Data files in this TangiTweak (local storage)\n\n" +
         "Count and total size of non-script files inside this tweak's folder (package.json, JSON, markdown, CSS, text), saved permanently in chrome.storage.local.",
     diskStores:
-        "Disk stores, params & cache (local storage)\n\n" +
-        "Permanent data saved on disk for this tweak: global-scoped ctx.store values (resStore.*), saved parameter overrides (resParams), overlay/layer settings (resScriptLayers) and its cached compile analysis (resAnalyzeCache). Survives browser restarts and extension reloads.",
+        "Disk stores, params & cache (IndexedDB and local storage)\n\n" +
+        "Permanent data saved on disk for this tweak: saved global stores and tweak.storage keys (IndexedDB: tangitweak-stores), saved parameter overrides (resParams), overlay/layer settings (resScriptLayers) and its cached compile analysis (resAnalyzeCache). Survives browser restarts and extension reloads.",
     liveStores:
         "Live stores in RAM\n\n" +
         "Active ctx.store data currently loaded in background worker memory for this tweak, broken down by scope:\n" +
@@ -843,6 +867,7 @@ function StorageMemory({ open }: { open: boolean }) {
     const [busy, setBusy] = useState<string | null>(null);
     const [error, setError] = useState("");
     const [tab, setTab] = useState<"global" | "tweaks" | "activity">("global");
+    const capBytes = useSnapshot(settings).storeCap * 1024 * 1024;
     const [sort, setSort] = useState<TweakSort>("total");
     const [actSort, setActSort] = useState<ActivitySort>("recent");
     const [filter, setFilter] = useState("");
@@ -950,6 +975,7 @@ function StorageMemory({ open }: { open: boolean }) {
                     </button>
                 </div>
             </div>
+            <StoreCap />
             {error && <p className="setting-help error">{error}</p>}
             {!report && !error && <p className="muted">Measuring storage and memory…</p>}
             {report && s && (
@@ -1150,6 +1176,7 @@ function StorageMemory({ open }: { open: boolean }) {
                                                       `Direct footprint is ${formatBytes(t.totalBytes)} (Code + Files + Disk stores + Runtime memory & session cache).` +
                                                       (t.sharedPackageCount ? ` Also references ${t.sharedPackageCount} shared npm ${t.sharedPackageCount === 1 ? "package" : "packages"} (${formatBytes(t.sharedPackageBytes)}, counted once under Global).` : "") +
                                                       "\n\nClick row to expand or collapse details.";
+                                            const bigLevel = !t.bigStores?.length ? "" : t.bigStores[0].bytes >= storeAlertBytes(capBytes) ? " err" : " warn";
                                             return (
                                                 <Fragment key={t.id}>
                                                     <tr className={`storage-tweak-row${openRow ? " open" : ""}${!t.enabled && t.id !== "__unbundled__" ? " off" : ""}`} onClick={() => setExpanded(openRow ? null : t.id)}>
@@ -1158,6 +1185,11 @@ function StorageMemory({ open }: { open: boolean }) {
                                                                 <span className="storage-chev">{openRow ? "▾" : "▸"}</span>
                                                                 <span className="storage-tweak-label" title={rowTip}>{t.name}</span>
                                                                 {!t.enabled && t.id !== "__unbundled__" && <span className="storage-pill">off</span>}
+                                                                {bigLevel && (
+                                                                    <span className={`storage-pill${bigLevel}`} title={t.bigStores!.map((b) => storeSizeWarning(b.name, b.scope, b.bytes, capBytes)).join("\n\n")}>
+                                                                        {bigLevel === " err" ? "store near limit" : t.bigStores!.length === 1 ? "large store" : "large stores"}
+                                                                    </span>
+                                                                )}
                                                             </div>
                                                             <div className="storage-mini-bar" aria-hidden="true">
                                                                 <span style={{ width: `${pct}%` }} />
@@ -1166,7 +1198,7 @@ function StorageMemory({ open }: { open: boolean }) {
                                                         <td className="num mono">{formatBytes(t.codeBytes)}</td>
                                                         <td className="num mono">{formatBytes(t.filesBytes)}</td>
                                                         <td className="num mono">{formatBytes(t.storeDiskBytes)}</td>
-                                                        <td className="num mono">{formatBytes(mem)}</td>
+                                                        <td className={`num mono${bigLevel}`}>{formatBytes(mem)}</td>
                                                         <td className="num mono strong">{formatBytes(t.totalBytes)}</td>
                                                     </tr>
                                                     {openRow && (
@@ -1180,6 +1212,11 @@ function StorageMemory({ open }: { open: boolean }) {
                                                                     <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.session}>Store snapshots</span>: <strong>{formatBytes(t.sessionBytes)}</strong></span>
                                                                     <span><span className="storage-tip-label" title={STORAGE_DETAIL_TIPS.sharedNpm}>Shared npm cache</span>: <strong>{formatBytes(t.sharedPackageBytes)}</strong>{t.sharedPackageCount ? ` (${t.sharedPackageCount} pkg, shared)` : ""}</span>
                                                                 </div>
+                                                                {t.bigStores?.map((b) => (
+                                                                    <p key={`${b.scope}:${b.name}`} className={`storage-store-warning${b.bytes >= storeAlertBytes(capBytes) ? " err" : " warn"}`}>
+                                                                        ⚠ {storeSizeWarning(b.name, b.scope, b.bytes, capBytes)}
+                                                                    </p>
+                                                                ))}
                                                             </td>
                                                         </tr>
                                                     )}

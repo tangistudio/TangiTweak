@@ -1024,12 +1024,17 @@ button.bundle-badge { cursor: pointer; }
 button.bundle-badge:hover { background: var(--bg-hover); }
 .bundle-badge[data-state="optimizing"] { border-color: var(--accent); color: var(--accent); }
 .bundle-badge[data-state="optimized"] { border-color: var(--ok); color: var(--ok); }
+.storage-pill.warn { color: var(--warn); border-color: var(--warn); }
+.storage-pill.err { color: var(--err); border-color: var(--err); }
 .storage-mini-bar { height: 3px; border-radius: 2px; background: var(--bg-sunk); margin-top: 3px; overflow: hidden; }
 .storage-mini-bar > span { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
 .storage-mini-bar > span.warn { background: var(--warn); }
 .storage-mini-bar > span.err { background: var(--err); }
 .storage-tweak-row td.warn { color: var(--warn); }
 .storage-tweak-row td.err { color: var(--err); }
+.storage-store-warning { margin: 6px 0 0; font-size: 12px; }
+.storage-store-warning.warn { color: var(--warn); }
+.storage-store-warning.err { color: var(--err); }
 .storage-detail-row td { padding: 6px 10px 8px 22px; background: var(--bg-sunk); border-bottom: 1px solid var(--border); }
 .storage-detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 16px; font-size: 11px; color: var(--fg-dim); }
 .storage-detail-grid strong { color: var(--fg); font-weight: 600; }
