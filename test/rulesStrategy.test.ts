@@ -99,4 +99,33 @@ describe("RulesStrategy", () => {
         vi.useRealTimers();
         expect(probeRules).toHaveBeenCalledTimes(1);
     });
+
+    it("a store write while probing gets a probe that reads it; one that probe makes itself doesn't loop", async () => {
+        const { probeRules } = await import("../src/background/compileHost");
+        const { storeOwner } = await import("../src/background/engine/stores");
+        // each write is a new rev
+        vi.spyOn(storeOwner, "init").mockImplementation(async (ids) => Object.fromEntries(ids.map((id) => [id, { docks: { rev: ++rev, data: {} } }])));
+        const r = new RulesStrategy();
+        // e.g. Tab A's overlay sets tab.staging while the rules of its new tab are probed
+        const writes = vi.fn(() => r.storeChanged("s1"));
+        vi.mocked(probeRules).mockClear();
+        vi.mocked(probeRules).mockImplementation(async () => (writes(), {}));
+        vi.useFakeTimers();
+        try {
+            await r.reload([script]);
+            expect(probeRules).toHaveBeenCalledTimes(1);
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(probeRules).toHaveBeenCalledTimes(2);
+            await vi.advanceTimersByTimeAsync(5000);
+            expect(probeRules).toHaveBeenCalledTimes(2);
+            // later writes re-probe as before
+            vi.mocked(probeRules).mockImplementation(async () => ({}));
+            r.storeChanged("s1");
+            await vi.advanceTimersByTimeAsync(1000);
+            expect(probeRules).toHaveBeenCalledTimes(3);
+        } finally {
+            vi.useRealTimers();
+            vi.mocked(probeRules).mockReset();
+        }
+    });
 });
