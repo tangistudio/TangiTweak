@@ -999,7 +999,7 @@ export function createPipeline(
                         return;
                     }
                     const res = await reconcileFrameUnits({
-                        target: { tabId, frameId: sender.frameId ?? 0, documentId: (sender as any).documentId },
+                        target: { tabId, frameId: sender.frameId ?? 0, documentId: (sender as any).documentId, url: sender.url },
                         bundle,
                         requested: keys,
                         active: !!sender.tab?.active,

@@ -19,6 +19,8 @@ export interface FrameTarget {
     tabId: number;
     frameId: number;
     documentId?: string;
+    /** the frame's URL, for the log */
+    url?: string;
 }
 
 /** All onSite unit keys required by a frame's bundle (entry scripts + transitive libs). */

@@ -356,7 +356,7 @@ async function withSiteExecSlot<T>(fn: () => Promise<T>, priority = false): Prom
     }
 }
 
-export async function runSiteUnits(target: { tabId: number; frameId: number; documentId?: string }, units: string[], priority = false): Promise<void> {
+export async function runSiteUnits(target: { tabId: number; frameId: number; documentId?: string; url?: string }, units: string[], priority = false): Promise<void> {
     if (!units.length) return;
     const us = api();
     if (typeof us?.execute !== "function") return;
@@ -396,7 +396,12 @@ export async function runSiteUnits(target: { tabId: number; frameId: number; doc
             if (set.size === 0) running.delete(docKey);
         }
         const dt = Date.now() - t0;
-        if (dt >= 300) dlogLevel("userScripts", "debug", `onSite execute tab ${tabId} (${freshUnits.length} unit(s)) — ${dt} ms (wait ${tExec - t0} ms)`);
+        if (dt >= 300)
+            dlogLevel(
+                "userScripts",
+                "debug",
+                `onSite execute tab ${tabId} frame ${frameId}${target.url ? ` ${target.url.split(/[?#]/)[0]}` : ""} (${freshUnits.length} unit(s)) — ${dt} ms (wait ${tExec - t0} ms)`
+            );
     }
 }
 /**
