@@ -169,14 +169,21 @@ export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, 
         if (!s.enabled || !a || a.error || !a.meta.active) continue;
         const routes = a.meta.routes.filter((r) => r.kind === "onDocument" && pageWorld(r) !== "isolated");
         if (!routes.length) continue;
-        const units = [scriptUnit(s.meta.name, toRunnableJs(s.code), a.syntaxError)];
+        const js = toRunnableJs(s.code);
+        const units = [scriptUnit(s.meta.name, js, a.syntaxError)];
+        const keys = [siteKey(s.meta.name, js)];
         const pkgMods: { url: string; js: string }[] = [];
         for (const l of libsOf(new Set(a.deps))) {
-            if (l.src !== undefined) units.push(scriptUnit(l.name, l.src, l.syntaxError));
-            else if (l.pkg) pkgMods.push({ url: l.name, js: l.pkg.js });
+            if (l.src !== undefined) {
+                units.push(scriptUnit(l.name, l.src, l.syntaxError));
+                keys.push(siteKey(l.name, l.src));
+            } else if (l.pkg) pkgMods.push({ url: l.name, js: l.pkg.js });
         }
-        if (pkgMods.length) units.push(packageUnits(pkgMods));
-        out.push({ id: s.id, units, routes });
+        if (pkgMods.length) {
+            units.push(packageUnits(pkgMods));
+            keys.push(pkgMods.map((m) => siteKey(m.url, m.js)).join("\n"));
+        }
+        out.push({ id: s.id, units, keys, routes });
     }
     return out;
 }

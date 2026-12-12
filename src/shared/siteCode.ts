@@ -67,6 +67,23 @@ export function siteKey(name: string, js: string): string {
     return `${name}\0${h}`;
 }
 
+/**
+ * What a script's onSite units are, in a few bytes: the hash of their keys,
+ * so comparing two builds doesn't hash (or hold a copy of) megabytes of code.
+ *
+ * @example
+ * siteScriptSig({ units: [big], keys: ["s1\0ab12:900"] });
+ * // → "5f3c19a2:12" (the same while the keys are)
+ */
+export function siteScriptSig(s: {
+    /** The units' code. */
+    units: string[];
+    /** Their keys, in the same order; without them the code is hashed. */
+    keys?: string[];
+}): string {
+    return contentHash((s.keys ?? s.units.map((u) => contentHash(u))).join("\n"));
+}
+
 const push = (key: string, params: string) => `(globalThis[Symbol.for(${JSON.stringify(SITE_QUEUE)})] ||= []).push([${JSON.stringify(key)}, function (${params}) {`;
 
 /**

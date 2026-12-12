@@ -24,6 +24,16 @@ function makeScript(id: string, name: string, routes: any[], extra: Partial<Scri
 }
 
 describe("reloadPlanner", () => {
+    it("the onSite registrations' signature names their units by key, not by code (held between builds, it was ~18 MB)", () => {
+        const code = "x".repeat(100_000);
+        const sigOf = (keys: string[], units = [code]) =>
+            computeReloadSignatures({ scripts: [], graphSigs: new Map(), isoScripts: [], site: [{ id: "s1", units, keys, routes: [] }], usStatus: US_READY, debuggerOverlays: false, textTypes: [] });
+        const a = sigOf(["s1\0k1"]);
+        expect(a.userScriptsSig.length).toBeLessThan(200);
+        expect(planReloadDiff(a, sigOf(["s1\0k1"], [code + " "])).userScriptsChanged).toBe(false);
+        expect(planReloadDiff(a, sigOf(["s1\0k2"])).userScriptsChanged).toBe(true);
+    });
+
     it("skips page-facing broadcast when only callback code of a page-strategy net script changes", () => {
         const netScript = makeScript("net", "Net", [{ kind: "onRequest", url: "https://api.example.com/*", strategy: "page" }]);
         const docScript = makeScript("doc", "Doc", [{ kind: "onDocument", url: "https://jira.example.com/*", world: "main" }]);

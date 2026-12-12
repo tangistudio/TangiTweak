@@ -40,6 +40,7 @@ import type { UserScriptsStatus } from "../shared/userScriptsStatus";
 import { dlogLevel } from "../shared/debugLog";
 import { beginBusy } from "./engine/busy";
 import { contentHash } from "../shared/folderSync";
+import { siteScriptSig } from "../shared/siteCode";
 
 export const USER_SCRIPT_PORT = "tt-user-script";
 const ID_PREFIX = "tt-iso-";
@@ -61,6 +62,12 @@ export interface IsoScript {
 export interface SiteScript {
     id: string;
     units: string[];
+    /**
+     * A short identity of each unit, in `units`' order (its {@link siteKey}s):
+     * what `siteScriptSig` (shared/siteCode.ts) compares instead of the code. Without it the
+     * units' code is hashed.
+     */
+    keys?: string[];
     /** its onSite routes (the registration injects only on their hosts) */
     routes: RouteMeta[];
 }
@@ -171,9 +178,26 @@ export function onUserScriptsStatus(fn: (s: UserScriptsStatus) => void): void {
 
 const preludeFor = (s: IsoScript): string => `(globalThis.__ttIsoQ ||= []).push(${JSON.stringify({ s: s.id, routes: s.routes })});`;
 
-/** a registration's code and where it injects (Chrome keeps `matches` in a sorted set) */
-const regHash = (r: { js?: { code?: string }[]; matches?: string[] }): string =>
-    contentHash(`${(r.js || []).map((j) => j.code ?? "").join("\0")}\0${[...(r.matches || [])].sort().join(",")}`);
+/** the start of a registration's last, comment-only js entry that names its code's hash */
+const SIG_PREFIX = "// tt-sig:";
+const sigEntry = (sig: string) => ({ code: SIG_PREFIX + sig });
+let runtimeHash: { source: string; hash: string } | null = null;
+/** the hash of the isolated runtime's source, computed once per source */
+const runtimeSig = (source: string): string => (runtimeHash?.source === source ? runtimeHash : (runtimeHash = { source, hash: contentHash(source) })).hash;
+
+/**
+ * A registration's code and where it injects (Chrome keeps `matches` in a
+ * sorted set). Ours end with a {@link sigEntry} naming their code's hash, so
+ * neither a sync nor reading Chrome's list after a restart hashes the code
+ * (12 MB took ~100 ms a sync). One without it (registered by an older version)
+ * hashes its code and so differs, and is updated once.
+ */
+const regHash = (r: { js?: { code?: string }[]; matches?: string[] }): string => {
+    const js = r.js || [];
+    const last = js[js.length - 1]?.code;
+    const code = last?.startsWith(SIG_PREFIX) ? last : contentHash(js.map((j) => j.code ?? "").join("\0"));
+    return `${code}\0${[...(r.matches || [])].sort().join(",")}`;
+};
 
 /** the hosts `routes` can run on, as match patterns: a registration injects (and is parsed) in every frame it matches */
 const matchesFor = (routes: RouteMeta[], any?: string): string[] => matchPatternsFor(routes.flatMap((r) => routePatterns(r.url)), any);
@@ -254,18 +278,28 @@ async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
             have = new Map(registered.filter((r) => r.id.startsWith(ID_PREFIX) || r.id.startsWith(SITE_PREFIX)).map((r) => [r.id, { hash: regHash(r), worldId: r.worldId }]));
         }
         const regs: any[] = [
-            ...next.iso.map((s) => ({
-                id: ID_PREFIX + s.id,
-                // <all_urls> (with file://) for an any-host route; the runtime still checks the frame's URL against the routes
-                matches: matchesFor(s.routes),
+            ...next.iso.map((s) => {
+                const prelude = preludeFor(s);
+                return {
+                    id: ID_PREFIX + s.id,
+                    // <all_urls> (with file://) for an any-host route; the runtime still checks the frame's URL against the routes
+                    matches: matchesFor(s.routes),
+                    allFrames: true,
+                    runAt: "document_start",
+                    world: "USER_SCRIPT",
+                    ...(perWorld ? { worldId: s.id } : {}),
+                    js: [{ code: `${prelude}\n${source}` }, sigEntry(`${contentHash(prelude)}+${runtimeSig(source)}`)],
+                };
+            }),
+            // onSite code: for the documents that load from now on
+            ...next.site.map((s) => ({
+                id: SITE_PREFIX + s.id,
+                matches: matchesFor(s.routes, "*://*/*"),
                 allFrames: true,
                 runAt: "document_start",
-                world: "USER_SCRIPT",
-                ...(perWorld ? { worldId: s.id } : {}),
-                js: [{ code: `${preludeFor(s)}\n${source}` }],
+                world: "MAIN",
+                js: [...s.units.map((code) => ({ code })), sigEntry(siteScriptSig(s))],
             })),
-            // onSite code: for the documents that load from now on
-            ...next.site.map((s) => ({ id: SITE_PREFIX + s.id, matches: matchesFor(s.routes, "*://*/*"), allFrames: true, runAt: "document_start", world: "MAIN", js: s.units.map((code) => ({ code })) })),
         ];
         const add: any[] = [];
         const change: any[] = [];
