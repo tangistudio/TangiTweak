@@ -129,3 +129,6 @@ export function codeOnlyCached(code: string): string {
     if (codeOnlyCache.size > CODE_ONLY_CACHE_MAX) codeOnlyCache.delete(codeOnlyCache.keys().next().value!);
     return out;
 }
+
+/** the cached scans, sized by Settings → Storage & memory */
+export const cachedCodeOnly = (): IterableIterator<string> => codeOnlyCache.values();

@@ -86,6 +86,8 @@ export function parseScriptSource(code: string): ParsedScriptSource | null {
     return out;
 }
 
+/** the cached parses, sized by Settings → Storage & memory */
+export const cachedParses = (): IterableIterator<ParsedScriptSource | null> => parseCache.values();
 
 const AST_SKIP = new Set(["type", "start", "end", "loc", "range"]);
 

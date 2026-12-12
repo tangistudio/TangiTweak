@@ -69,6 +69,8 @@ let status: { value: UserScriptsStatus; at: number } | null = null;
 let checking: Promise<UserScriptsStatus> | null = null;
 const listeners: ((s: UserScriptsStatus) => void)[] = [];
 let wanted: { iso: IsoScript[]; site: SiteScript[] } = { iso: [], site: [] };
+/** the onSite scripts last asked for, whose units stay in memory: sized by Settings → Storage & memory */
+export const wantedSite = (): readonly SiteScript[] => wanted.site;
 let syncing: Promise<void> = Promise.resolve();
 /** the sync waiting its turn: it reads `wanted` when it starts, so calls made meanwhile join it */
 let queuedSync: Promise<void> | null = null;

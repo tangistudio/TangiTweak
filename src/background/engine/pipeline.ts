@@ -110,6 +110,10 @@ async function debuggerFriendlyHere(): Promise<{ overlays: boolean; panes: boole
     return debuggerFriendly(debuggerOverlays, await userScriptsStatus(), canRunPanes());
 }
 
+/** the last applied reload's signatures (a pipeline's `prevReload`), sized by Settings → Storage & memory */
+let appliedSignatures: ReloadSignatures | null = null;
+export const reloadSignatures = (): ReloadSignatures | null => appliedSignatures;
+
 export interface Pipeline {
     reload(): Promise<void>;
     ready: Promise<void>;
@@ -1333,7 +1337,7 @@ export function createPipeline(
         });
         const { isBoot, rulesChanged, siteRulesChanged, userScriptsChanged, changedIsoIds, pageFacingChanged, stopped, broadcastAll, allFrames, affectedPatterns } =
             planReloadDiff(prevReload, nextReload);
-        prevReload = nextReload;
+        prevReload = appliedSignatures = nextReload;
 
         dlog("pipeline", "reload", { total: scripts.length, enabled: scripts.filter((x) => x.enabled).map((x) => x.meta.name) });
         const t2 = performance.now();

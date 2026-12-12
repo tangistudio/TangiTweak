@@ -155,4 +155,24 @@ describe("storageUsage", () => {
         expect(local.store.resAnalyzeCache).toBeUndefined();
         expect(after.tweaks.find((t) => t.name === "alpha-tweak")?.storeDiskBytes).toBeGreaterThan(0);
     });
+
+    it("sizes the engine's in-memory caches: each parsed AST node and each wide-char string", async () => {
+        const { parseScriptSource } = await import("../src/shared/scriptSource");
+        const { codeOnlyCached } = await import("../src/shared/codeScan");
+        const { collectStorageUsage } = await import("../src/background/storageUsage");
+        const row = (r: { global: { id: string; bytes: number; count?: number }[] }, id: string) => r.global.find((b) => b.id === id)!;
+
+        const before = await collectStorageUsage();
+        // 200 × (export, declaration, declarator, id, call, callee, 2 literals) = 1,600 nodes
+        parseScriptSource(Array.from({ length: 200 }, (_, i) => `export const v${i} = f(${i}, "s${i}");`).join("\n"));
+        codeOnlyCached("const π = 1;");
+        const after = await collectStorageUsage();
+
+        expect(row(after, "parseCache").count).toBe(row(before, "parseCache").count! + 1);
+        expect(row(after, "parseCache").bytes - row(before, "parseCache").bytes).toBeGreaterThanOrEqual(1600 * 150);
+        expect(row(after, "codeScanCache").bytes - row(before, "codeScanCache").bytes).toBe(2 * "const π = 1;".length);
+        const caches = after.global.filter((b) => b.kind === "cache");
+        expect(caches.map((b) => b.id)).toEqual(["parseCache", "codeScanCache", "onSiteCode", "reloadSignatures", "packagesInMemory", "supportFiles"]);
+        expect(after.summary.cacheBytes).toBe(caches.reduce((n, b) => n + b.bytes, 0));
+    });
 });

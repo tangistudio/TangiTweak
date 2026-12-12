@@ -86,6 +86,10 @@ function builtinTypingFiles(): Promise<Record<string, string>> {
     return builtinTypings;
 }
 
+/** the SDK and built-in typings files read so far (kept in memory), sized by Settings → Storage & memory */
+export const loadedSupportFiles = (): Promise<Record<string, string>[]> =>
+    Promise.all([sdkBundle, builtinTypings].filter((p): p is Promise<Record<string, string>> => p !== null));
+
 export function createSupportFilesManager(deps: SupportFilesDeps) {
     /** write a TangiTweak-owned file unless it already has exactly this content */
     async function ensureFile(fileName: string, content: string): Promise<void> {

@@ -1,7 +1,8 @@
 /**
  * Storage and runtime memory overview: measures chrome.storage.local,
- * chrome.storage.session, IndexedDB (log archive and store snapshots), and
- * in-memory buffers (stores, network, logs), broken down globally and per TangiTweak.
+ * chrome.storage.session, IndexedDB (log archive and store snapshots),
+ * in-memory buffers (stores, network, logs) and the engine's in-memory caches,
+ * broken down globally and per TangiTweak.
  */
 import { listScripts, type Script } from "./engine/scriptStore";
 import { DATA_FILES_KEY, ensureDataFiles, localGet, type DataFile } from "./engine/dataFiles";
@@ -12,7 +13,12 @@ import { clearDebugBuffer, getDebugBuffer } from "../shared/debugLog";
 import { clearSaved, savedLines } from "./logArchive";
 import { clearNetwork, networkSnapshot } from "./network";
 import { clearAnalyzeCache } from "./compileHost";
-import { packageUrlsIn, prunePackages } from "./engine/packageImports";
+import { loadedPackages, packageUrlsIn, prunePackages } from "./engine/packageImports";
+import { reloadSignatures } from "./engine/pipeline";
+import { wantedSite } from "./userScripts";
+import { loadedSupportFiles } from "./folderSync/supportFiles";
+import { cachedParses } from "../shared/scriptSource";
+import { cachedCodeOnly } from "../shared/codeScan";
 import { PACKAGE_MODULES_KEY, PACKAGE_TYPINGS_KEY, packageClosure, type PackageModules, type StoredTypings } from "../shared/packageImports";
 import { bundleOf, dataReader, scriptRoles } from "../shared/tweakBundle";
 import { jsonBytes } from "../shared/storeOps";
@@ -33,7 +39,7 @@ export interface HeapUsage {
 export interface UsageBucket {
     id: string;
     label: string;
-    kind: "storage" | "session" | "memory";
+    kind: "storage" | "session" | "memory" | "cache";
     bytes: number;
     detail: string;
     count?: number;
@@ -67,6 +73,8 @@ export interface StorageUsageReport {
         sessionQuota: number;
         idbBytes: number;
         memoryBytes: number;
+        /** the engine's in-memory caches (the "cache" buckets): estimated, they can't be cleared */
+        cacheBytes: number;
         originUsage: number | null;
         originQuota: number | null;
         bgHeap: HeapUsage | null;
@@ -141,6 +149,86 @@ function readHeap(): HeapUsage | null {
 
 function plural(n: number, one: string, many = `${one}s`): string {
     return `${n} ${n === 1 ? one : many}`;
+}
+
+/** a cache row over this warns */
+const CACHE_WARN_BYTES = 10 * 1024 * 1024;
+/**
+ * An Acorn node with its `loc` and `range`. Measured in a heap snapshot of the
+ * background worker: 125,043 cached nodes retained 17.9 MB (p10–p90 145–155 B a node).
+ */
+const AST_NODE_BYTES = 150;
+
+/** V8 keeps a string at 2 bytes a char once any char is above U+00FF */
+const strBytes = (s: string): number => (/[^\x00-\xff]/.test(s) ? 2 : 1) * s.length;
+
+/** the bytes of every string `v` holds (keys included; the objects themselves aren't counted) */
+function heldStringBytes(v: unknown): number {
+    let n = 0;
+    const seen = new Set<object>();
+    const stack: unknown[] = [v];
+    while (stack.length) {
+        const x = stack.pop();
+        if (typeof x === "string") n += strBytes(x);
+        if (!x || typeof x !== "object" || seen.has(x)) continue;
+        seen.add(x);
+        if (Array.isArray(x)) for (const y of x) stack.push(y);
+        else if (x instanceof Map) for (const [k, y] of x) stack.push(k, y);
+        else for (const k in x) stack.push(k, (x as any)[k]);
+    }
+    return n;
+}
+
+function astNodeCount(ast: unknown): number {
+    let n = 0;
+    const seen = new Set<object>();
+    const stack: unknown[] = [ast];
+    while (stack.length) {
+        const x: any = stack.pop();
+        if (seen.has(x)) continue;
+        seen.add(x);
+        if (Array.isArray(x)) {
+            for (const y of x) if (y && typeof y === "object") stack.push(y);
+        } else {
+            if (typeof x.type === "string") n++;
+            for (const k in x) if (k !== "loc" && k !== "range" && x[k] && typeof x[k] === "object") stack.push(x[k]);
+        }
+    }
+    return n;
+}
+
+/**
+ * The engine's in-memory caches, estimated from what they hold: the background
+ * worker can't read its own heap (no `performance.memory` there).
+ */
+async function engineCaches(): Promise<UsageBucket[]> {
+    let parses = 0;
+    let nodes = 0;
+    let esmBytes = 0;
+    for (const p of cachedParses()) {
+        parses++;
+        if (p) {
+            nodes += astNodeCount(p.ast);
+            esmBytes += strBytes(p.esmJs);
+        }
+    }
+    const scans = [...cachedCodeOnly()];
+    const site = wantedSite();
+    const units = site.reduce((n, s) => n + s.units.length, 0);
+    const pkgs = loadedPackages();
+    const modCount = Object.keys(pkgs.modules).length;
+    const typCount = Object.keys(pkgs.typings).length;
+    const support = await loadedSupportFiles();
+    const supportCount = support.reduce((n, f) => n + Object.keys(f).length, 0);
+    const rows: Omit<UsageBucket, "kind">[] = [
+        { id: "parseCache", label: "Parsed script ASTs", bytes: nodes * AST_NODE_BYTES + esmBytes, count: parses, detail: `${plural(parses, "source")}, ${nodes.toLocaleString("en-US")} nodes` },
+        { id: "codeScanCache", label: "Code scan cache", bytes: heldStringBytes(scans), count: scans.length, detail: plural(scans.length, "source") },
+        { id: "onSiteCode", label: "onSite code", bytes: heldStringBytes(site), count: site.length, detail: `${plural(site.length, "script")}, ${plural(units, "unit")}` },
+        { id: "reloadSignatures", label: "Reload change signatures", bytes: heldStringBytes(reloadSignatures()), detail: "the last reload's" },
+        { id: "packagesInMemory", label: "Package code & typings", bytes: heldStringBytes(pkgs), count: modCount + typCount, detail: `${plural(modCount, "module")}, ${plural(typCount, "typing")}` },
+        { id: "supportFiles", label: "SDK & built-in typings", bytes: heldStringBytes(support), count: supportCount, detail: support.length ? plural(supportCount, "file") : "not loaded" },
+    ];
+    return rows.map((r) => ({ ...r, kind: "cache", ...(r.bytes >= CACHE_WARN_BYTES ? { warn: true } : {}) }));
 }
 
 export async function collectStorageUsage(): Promise<StorageUsageReport> {
@@ -413,6 +501,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
     const localBytes = localNativeBytes ?? localSumBytes;
     const sessionBytes = sessionNativeBytes ?? sessionSumBytes;
     const memoryBytes = liveStoresBytes + netBytes + logMemBytes;
+    const caches = await engineCaches();
 
     const global: UsageBucket[] = [
         { id: "scripts", label: "Scripts & code", kind: "storage", bytes: scriptsBytes, count: scripts.length, detail: plural(scripts.length, "file") },
@@ -432,6 +521,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
         { id: "liveStores", label: "Live stores (in memory)", kind: "memory", bytes: liveStoresBytes, count: liveStores.length, detail: plural(liveStores.length, "store") },
         { id: "network", label: "Network capture buffer", kind: "memory", bytes: netBytes, count: netEntries.length, detail: plural(netEntries.length, "request") },
         { id: "logs", label: "Log & debug buffers", kind: "memory", bytes: logMemBytes, count: memLogs.length + debugLogs.length, detail: `${memLogs.length} log, ${debugLogs.length} debug` },
+        ...caches,
     ];
 
     return {
@@ -442,6 +532,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
             sessionQuota,
             idbBytes,
             memoryBytes,
+            cacheBytes: caches.reduce((n, c) => n + c.bytes, 0),
             originUsage: typeof originEst?.usage === "number" ? originEst.usage : null,
             originQuota: typeof originEst?.quota === "number" ? originEst.quota : null,
             bgHeap: readHeap(),

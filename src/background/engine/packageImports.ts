@@ -83,6 +83,8 @@ let state: { aliases: Record<string, string>; modules: Record<string, PackageMod
 let stale = new Set<string>();
 const storedState = () => ({ ...state, v: stale.size ? 0 : RESOLVER_FORMAT });
 let typings: StoredTypings = { files: {}, tops: {} };
+/** the package code and typings loaded into memory, sized by Settings → Storage & memory */
+export const loadedPackages = () => ({ modules: state.modules, typings: typings.files });
 let loaded: Promise<void> | null = null;
 /** package URLs whose download failed (not stored: retried) */
 const failed = new Map<string, { reason: string; at: number }>();
