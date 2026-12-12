@@ -22,7 +22,7 @@ import { cachedParses } from "../shared/scriptSource";
 import { cachedCodeOnly } from "../shared/codeScan";
 import { PACKAGE_MODULES_KEY, PACKAGE_TYPINGS_KEY, packageClosure, type PackageModules, type StoredTypings } from "../shared/packageImports";
 import { bundleOf, dataReader, scriptRoles } from "../shared/tweakBundle";
-import { jsonBytes } from "../shared/storeOps";
+import { STORE_WARN_BYTES, jsonBytes } from "../shared/storeOps";
 import {
     STORAGE_KEYS,
     classifyLocalKey,
@@ -64,6 +64,8 @@ export interface TweakUsage {
     /** Direct footprint: code + files + disk stores + live stores + session snapshots/cache. */
     totalBytes: number;
     stores: { global: number; tab: number; page: number };
+    /** stores of STORE_WARN_BYTES or more, biggest first (a tab or page store: its biggest copy) */
+    bigStores?: { name: string; scope: "global" | "tab" | "page"; bytes: number }[];
 }
 
 export interface StorageUsageReport {
@@ -359,6 +361,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
         storeMemBytes: number;
         sessionBytes: number;
         stores: { global: number; tab: number; page: number };
+        bigStores: Map<string, { name: string; scope: "global" | "tab" | "page"; bytes: number }>;
     }
 
     const groups = new Map<string, GroupAcc>();
@@ -381,6 +384,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
                 storeMemBytes: 0,
                 sessionBytes: 0,
                 stores: { global: 0, tab: 0, page: 0 },
+                bigStores: new Map(),
             };
             groups.set(id, g);
             if (root !== null) groupByRoot.set(root.toLowerCase(), g);
@@ -447,6 +451,10 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
         if (!g) continue;
         g.storeMemBytes += st.bytes;
         g.stores[st.scope]++;
+        if (st.bytes >= STORE_WARN_BYTES) {
+            const k = `${st.scriptId}\u0000${st.scope}\u0000${st.name}`;
+            if ((g.bigStores.get(k)?.bytes ?? -1) < st.bytes) g.bigStores.set(k, { name: st.name, scope: st.scope, bytes: st.bytes });
+        }
     }
 
     // Compute shared package cache footprint referenced by each tweak (memoized per module/typing file)
@@ -494,6 +502,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
             sharedPackageCount: urls.size,
             totalBytes,
             stores: g.stores,
+            ...(g.bigStores.size ? { bigStores: [...g.bigStores.values()].sort((a, b) => b.bytes - a.bytes) } : {}),
         };
     });
 

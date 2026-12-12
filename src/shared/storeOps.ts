@@ -7,6 +7,22 @@ import type { Json, StoreOp, StorePersist } from "./wire";
 
 /** a store's JSON size cap */
 export const STORE_MAX_BYTES = 1024 * 1024;
+/** a store this big gets a warning (Settings, Problems, Log); from STORE_ALERT_BYTES, a stronger one: it's close to the cap */
+export const STORE_WARN_BYTES = 256 * 1024;
+export const STORE_ALERT_BYTES = 768 * 1024;
+
+export type StoreScope = "global" | "tab" | "page";
+const STORE_API: Record<StoreScope, string> = { global: "tweak.globalStore", tab: "tweak.tabStore", page: "tweak.pageStore" };
+
+/** the warning for a store of `bytes` (a tab or page store: its biggest copy), or null under STORE_WARN_BYTES */
+export function storeSizeWarning(name: string, scope: StoreScope, bytes: number): string | null {
+    if (bytes < STORE_WARN_BYTES) return null;
+    const size = `${Math.round(bytes / 1024)} KB${scope === "tab" ? " in one tab" : scope === "page" ? " on one page" : ""}`;
+    const fix = "Keep only recent items, or split it into smaller stores.";
+    return bytes >= STORE_ALERT_BYTES
+        ? `${STORE_API[scope]} "${name}" is ${size}, close to its 1 MB limit: changes past it are refused. ${fix}`
+        : `${STORE_API[scope]} "${name}" is ${size}. Every change saves and syncs the whole store, so big stores slow down (limit 1 MB). ${fix}`;
+}
 
 const FORBIDDEN = new Set(["__proto__", "constructor", "prototype"]);
 

@@ -145,6 +145,16 @@ describe("storageUsage", () => {
         expect(report.tweaks[0].id).toBe(alpha!.id);
     });
 
+    it("lists each tweak's stores over 256 KB, biggest first", async () => {
+        local.store["resStore.s1"]["$store:seen"] = { ids: "x".repeat(300 * 1024) };
+        const { collectStorageUsage } = await import("../src/background/storageUsage");
+        const report = await collectStorageUsage();
+        const alpha = report.tweaks.find((t) => t.name === "alpha-tweak")!;
+        expect(alpha.bigStores).toEqual([{ name: "seen", scope: "global", bytes: expect.any(Number) }]);
+        expect(alpha.bigStores![0].bytes).toBeGreaterThan(300 * 1024);
+        expect(report.tweaks.find((t) => t.name === "beta")!.bigStores).toBeUndefined();
+    });
+
     it("cleanupStorage('caches') clears analyze cache and orphaned script storage without touching active tweaks", async () => {
         const { cleanupStorage } = await import("../src/background/storageUsage");
         const after = await cleanupStorage("caches");

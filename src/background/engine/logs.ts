@@ -246,6 +246,7 @@ const ERR_KEY = "ttScriptErrors";
 const TYPE_KEY = "ttScriptTypeErrors";
 const RULE_KEY = "ttScriptRuleErrors";
 const ROUTE_KEY = "ttScriptRouteWarnings";
+const STORE_KEY = "ttScriptStoreWarnings";
 const runtimeErrors = new Map<string, ScriptRuntimeError>();
 /** TypeScript diagnostics of the SAVED code, reported by the manager's editor */
 const typeErrors = new Map<string, string[]>();
@@ -253,6 +254,8 @@ const typeErrors = new Map<string, string[]>();
 const ruleErrors = new Map<string, string[]>();
 /** handlers that can't run where they are: "<route labels>: <why>" (Problems view warnings) */
 const routeWarnings = new Map<string, string[]>();
+/** stores past STORE_WARN_BYTES (storeOps.storeSizeWarning) */
+const storeWarnings = new Map<string, string[]>();
 let errorsLoaded: Promise<void> | null = null;
 let errorsTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -273,7 +276,7 @@ function loadErrors(): Promise<void> {
     if (!errorsLoaded) {
         const area = sessionArea();
         errorsLoaded = area
-            ? area.get([ERR_KEY, TYPE_KEY, RULE_KEY, ROUTE_KEY]).then(
+            ? area.get([ERR_KEY, TYPE_KEY, RULE_KEY, ROUTE_KEY, STORE_KEY]).then(
                   (d) => {
                       for (const [k, v] of Object.entries((d?.[ERR_KEY] || {}) as Record<string, ScriptRuntimeError>)) {
                           if (!runtimeErrors.has(k)) runtimeErrors.set(k, v);
@@ -286,6 +289,9 @@ function loadErrors(): Promise<void> {
                       }
                       for (const [k, v] of Object.entries((d?.[ROUTE_KEY] || {}) as Record<string, string[]>)) {
                           if (!routeWarnings.has(k)) routeWarnings.set(k, v);
+                      }
+                      for (const [k, v] of Object.entries((d?.[STORE_KEY] || {}) as Record<string, string[]>)) {
+                          if (!storeWarnings.has(k)) storeWarnings.set(k, v);
                       }
                   },
                   () => {}
@@ -302,12 +308,13 @@ export function onScriptProblemsChanged(cb: () => void): () => void {
     return () => problemListeners.delete(cb);
 }
 
-/** Each script's worst problem: errors (runtime, type, rules) or route warnings. */
+/** Each script's worst problem: errors (runtime, type, rules) or warnings (route, store size). */
 export async function getScriptProblems(): Promise<Map<string, "error" | "warning">> {
     await loadErrors();
     const out = new Map<string, "error" | "warning">();
     // (hints, like two tweaks' overlapping handlers, are not problems)
     for (const [id, w] of routeWarnings) if (w.some((x) => !x.startsWith(HINT_PREFIX))) out.set(id, "warning");
+    for (const id of storeWarnings.keys()) out.set(id, "warning");
     for (const id of runtimeErrors.keys()) out.set(id, "error");
     for (const [id, e] of typeErrors) if (e.length) out.set(id, "error");
     for (const [id, e] of ruleErrors) if (e.length) out.set(id, "error");
@@ -319,13 +326,14 @@ function errorsChanged(): void {
     errorsTimer = setTimeout(() => {
         errorsTimer = null;
         for (const cb of problemListeners) cb();
-        void sessionArea()?.set({ [ERR_KEY]: Object.fromEntries(runtimeErrors), [TYPE_KEY]: Object.fromEntries(typeErrors), [RULE_KEY]: Object.fromEntries(ruleErrors), [ROUTE_KEY]: Object.fromEntries(routeWarnings) }).catch(() => {});
+        void sessionArea()?.set({ [ERR_KEY]: Object.fromEntries(runtimeErrors), [TYPE_KEY]: Object.fromEntries(typeErrors), [RULE_KEY]: Object.fromEntries(ruleErrors), [ROUTE_KEY]: Object.fromEntries(routeWarnings), [STORE_KEY]: Object.fromEntries(storeWarnings) }).catch(() => {});
         broadcastToUi({
             type: "scriptErrors",
             errors: Object.fromEntries(runtimeErrors),
             typeErrors: Object.fromEntries(typeErrors),
             ruleErrors: Object.fromEntries(ruleErrors),
             routeWarnings: Object.fromEntries(routeWarnings),
+            storeWarnings: Object.fromEntries(storeWarnings),
         });
     }, 150);
 }
@@ -421,5 +429,28 @@ export async function setScriptRouteWarnings(next: Map<string, string[]>): Promi
     if (cur === JSON.stringify(want)) return;
     routeWarnings.clear();
     for (const [id, w] of want) routeWarnings.set(id, w);
+    errorsChanged();
+}
+
+export async function getScriptStoreWarnings(): Promise<Map<string, string[]>> {
+    await loadErrors();
+    return storeWarnings;
+}
+
+/** drop the store size warnings of scripts not in `scriptIds` (deleted) */
+export async function retainScriptStoreWarnings(scriptIds: Iterable<string>): Promise<void> {
+    await loadErrors();
+    const keep = new Set(scriptIds);
+    let changed = false;
+    for (const id of [...storeWarnings.keys()]) if (!keep.has(id)) changed = storeWarnings.delete(id) || changed;
+    if (changed) errorsChanged();
+}
+
+/** One script's store size warnings (empty = none). They're problems (Problems view); storeWarnings.ts logs them too. */
+export async function setScriptStoreWarnings(scriptId: string, warnings: string[]): Promise<void> {
+    await loadErrors();
+    if (JSON.stringify(storeWarnings.get(scriptId) ?? []) === JSON.stringify(warnings)) return;
+    if (warnings.length) storeWarnings.set(scriptId, warnings);
+    else storeWarnings.delete(scriptId);
     errorsChanged();
 }

@@ -55,7 +55,7 @@ import { collectDiagnostics, diagnosticsFileName, downloadText, installedExtensi
 import { DIAG_SECTIONS } from "../shared/diagnosticsSections";
 
 // ---- state ----
-let scripts: (Script & { runtimeError?: ScriptHealthInput["runtimeError"]; typeErrors?: string[]; ruleErrors?: string[]; routeWarnings?: string[] } & Partial<Pick<ScriptRole, "role" | "entry">>)[] = [];
+let scripts: (Script & { runtimeError?: ScriptHealthInput["runtimeError"]; typeErrors?: string[]; ruleErrors?: string[]; routeWarnings?: string[]; storeWarnings?: string[] } & Partial<Pick<ScriptRole, "role" | "entry">>)[] = [];
 /** data files (JSON), by path; folders: every folder (explicit + implied), sorted */
 let dataFiles: DataFile[] = [];
 let folders: string[] = [];
@@ -1153,6 +1153,7 @@ function connectLogs(): void {
                 s.typeErrors = msg.typeErrors?.[s.id] ?? [];
                 s.ruleErrors = msg.ruleErrors?.[s.id] ?? [];
                 s.routeWarnings = msg.routeWarnings?.[s.id] ?? [];
+                s.storeWarnings = msg.storeWarnings?.[s.id] ?? [];
             }
             renderList();
             // scripts or their routes changed: is isolated code waiting for user scripts?
@@ -1326,6 +1327,7 @@ function updateProblems(): void {
             runtimeError: s.runtimeError,
             typeErrors: s.typeErrors,
             routeWarnings: s.routeWarnings,
+            storeWarnings: s.storeWarnings,
             routes: s.meta.routes,
             code: s.code,
         })),

@@ -9,7 +9,8 @@ import { sandboxLink, serveSandbox } from "../sandboxLink";
 import { isTabScope, jsonBytes, tabScopeId } from "../../shared/storeOps";
 import { StoreOwner } from "./storeOwner";
 import * as snapshots from "./snapshots";
-import { log } from "./logs";
+import { getScriptStoreWarnings, log, retainScriptStoreWarnings, setScriptStoreWarnings } from "./logs";
+import { watchStoreSizes } from "./storeWarnings";
 import { scriptStorageAll, scriptStorageSet, scriptStorageDelete, getScript, listScripts } from "./scriptStore";
 import { backgroundFetch } from "./ttFetch";
 import { ensureDataFiles } from "./dataFiles";
@@ -43,6 +44,13 @@ export const storeOwner = new StoreOwner({
 // a page ended: its tweak.pageStore copies go; a tab closed: its tweak.tabStore copies go
 pages.onEnd((key) => storeOwner.dropPage(key));
 pages.onTabEnd((tabKey) => storeOwner.dropPage(tabKey));
+watchStoreSizes({
+    largeStores: (s, min) => storeOwner.largeStores(s, min),
+    onChange: (fn) => storeOwner.onChange(fn),
+    current: async () => (await getScriptStoreWarnings()).keys(),
+    set: (s, w) => void setScriptStoreWarnings(s, w),
+    log: (s, msg) => ownerLog(s, msg, "warn"),
+});
 
 export interface InspectedStoreEntry {
     /** unique row key: `${scriptId}\0${name}` or `${scriptId}\0${name}\0${page}` */
@@ -167,6 +175,7 @@ export async function pageFetchFor(scriptId: string, request: WireRequest, bypas
 /** Before scripts compile (reload): drop the stores of deleted scripts. The sandbox primes its own hub (store.init). */
 export async function prepareStores(scriptIds: string[]): Promise<void> {
     storeOwner.retain(scriptIds);
+    void retainScriptStoreWarnings(scriptIds);
 }
 
 // ---- the L1 link to the sandbox ----

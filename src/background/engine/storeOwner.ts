@@ -21,7 +21,7 @@
  * `storeKey(name, page)` and never persisted (MV3: snapshots only).
  */
 import type { Endpoint, Json, StoreOp, StorePersist, StoreSnapshot } from "../../shared/wire";
-import { STORE_MAX_BYTES, applyOps, badPath, badValue, cloneJson, isPlainObject, isTabScope, jsonBytes, jsonEqual, missingOps, persistedPart, splitStoreKey, storeKey, tabScopeId, tabScopeOfPage } from "../../shared/storeOps";
+import { STORE_MAX_BYTES, type StoreScope, applyOps, badPath, badValue, cloneJson, isPlainObject, isTabScope, jsonBytes, jsonEqual, missingOps, persistedPart, splitStoreKey, storeKey, tabScopeId, tabScopeOfPage } from "../../shared/storeOps";
 import { STORAGE_KEYS } from "../storageRegistry";
 
 export const STORE_KEY_PREFIX = "$store:";
@@ -187,6 +187,27 @@ export class StoreOwner {
             return this.run(s, () => this.sub(ep, s, a.name, a.rev, page(a.page)));
         });
         ep.handle("store.init", (a) => this.init(a.scripts));
+    }
+
+    /**
+     * The script's stores of `min` bytes or more, each scope's biggest copy
+     * (a tab or page store has one per tab or page). Measures only the
+     * stores whose cached size bound reaches `min`.
+     */
+    largeStores(scriptId: string, min: number): { name: string; scope: StoreScope; bytes: number }[] {
+        const out = new Map<string, { name: string; scope: StoreScope; bytes: number }>();
+        for (const [key, e] of this.scripts.get(scriptId)?.stores ?? []) {
+            if (e.bytes !== undefined && e.bytes < min) continue;
+            e.bytes = jsonBytes(e.data);
+            e.opsSinceMeasure = 0;
+            if (e.bytes < min) continue;
+            const { name, page: pg } = splitStoreKey(key);
+            if (pg && !this.alive(pg)) continue;
+            const scope: StoreScope = !pg ? "global" : isTabScope(pg) ? "tab" : "page";
+            const k = `${scope}\u0000${name}`;
+            if ((out.get(k)?.bytes ?? -1) < e.bytes) out.set(k, { name, scope, bytes: e.bytes });
+        }
+        return [...out.values()];
     }
 
     /** a store changed (any context's write, or a declare's merge); `page`: a page's copy changed or was dropped */

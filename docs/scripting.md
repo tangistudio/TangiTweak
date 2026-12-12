@@ -714,7 +714,10 @@ tweak.onRequest({ url: "*://api.example.com/*", strategy: "helper" }, (ctx) => {
   without losing data.
 - **Values.** JSON only — objects, arrays, strings, numbers, booleans,
   `null` — at most 1 MB per store. A change that breaks this is undone and
-  logged. Functions and getters on the object stay local and aren't shared.
+  logged. From 256 KB the Problems view and the Log warn about the store
+  (from 768 KB, that it's close to the limit): keep only recent items, or
+  split it into smaller stores. Functions and getters on the object stay
+  local and aren't shared.
 - **Watching.** `import { subscribe } from "valtio"` runs code when the
   store changes. A `rules` handler that reads a store is re-run (and its
   rules rebuilt) when the store changes.
