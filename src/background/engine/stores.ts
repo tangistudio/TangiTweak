@@ -24,7 +24,7 @@ const ownerLog = (s: string, msg: string, level: "info" | "warn" | "error") => l
 export const storeOwner = new StoreOwner({
     // lambdas: scriptStore is part of an import cycle
     storageAll: (s) => scriptStorageAll(s),
-    storageSet: (s, k, v) => scriptStorageSet(s, k, v),
+    storageSet: (s, k, v) => scriptStorageSet(s, k, v, true),
     storageDelete: (s, k) => scriptStorageDelete(s, k),
     ...(typeof indexedDB !== "undefined" && (globalThis as any).chrome?.storage?.session
         ? {

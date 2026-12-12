@@ -17,7 +17,10 @@ export const STORAGE_KEYS = {
     FOLDERS: "resFolders",
     SCRIPT_ORDER: "resScriptOrder",
     META_VERSION: "resMetaVersion",
+    /** the old home of tweak data, before IndexedDB "tangitweak-stores" (engine/storeDb.ts); moved on first start */
     SCRIPT_STORE_PREFIX: "resStore.",
+    /** 1 once `resStore.*` moved to IndexedDB */
+    STORES_IN_IDB: "resStoresInIdb",
     PARAMS: "resParams",
     SCRIPT_LAYERS: "resScriptLayers",
     ANALYZE_CACHE: "resAnalyzeCache",
@@ -78,6 +81,7 @@ export const STORAGE_REGISTRY: readonly StorageKeySpec[] = [
     { area: "local", match: "exact", key: STORAGE_KEYS.DATA_FILES, bucket: "dataFiles", retention: "persistent", owner: "engine/dataFiles" },
     // Local: per-script stores, params, layers
     { area: "local", match: "prefix", key: STORAGE_KEYS.SCRIPT_STORE_PREFIX, bucket: "tweakStores", retention: "persistent", owner: "engine/scriptStore" },
+    { area: "local", match: "exact", key: STORAGE_KEYS.STORES_IN_IDB, bucket: "tweakStores", retention: "persistent", owner: "engine/storeDb" },
     { area: "local", match: "exact", key: STORAGE_KEYS.PARAMS, bucket: "tweakStores", retention: "persistent", owner: "engine/scriptStore" },
     { area: "local", match: "exact", key: STORAGE_KEYS.SCRIPT_LAYERS, bucket: "tweakStores", retention: "persistent", owner: "engine/scriptStore" },
     // Local: caches (safe to prune/clear)
