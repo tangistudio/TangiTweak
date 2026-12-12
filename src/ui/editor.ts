@@ -1171,6 +1171,8 @@ function connectLogs(): void {
                 if (data && dirty && m && baselines.get(m.uri.toString()) !== data.text) status("data file changed on disk — the Code view has unsaved edits", "dirty");
             })();
         }
+        // a tweak's saved stores changed (they're in IndexedDB: no storage.onChanged)
+        if (msg.type === "tweakDataChanged") void loadTweakData();
         if (msg.type === "progress") showProgress(msg);
         if (msg.type === "sync") {
             renderFolderSync(msg.status);
@@ -1529,8 +1531,7 @@ function setupSettings(): void {
         if (c[DATA_FOLDER_KEY]) settings.dataFolder = dataFolderName(c[DATA_FOLDER_KEY].newValue);
         if (c.resLogLevel?.newValue) logState.level = c.resLogLevel.newValue;
         if (c.resLogCap?.newValue) logState.cap = c.resLogCap.newValue;
-        const storeChanged = Object.keys(c).some((k) => k.startsWith("resStore."));
-        if (storeChanged || c.resParams || c[DATA_FOLDER_KEY]) void loadTweakData();
+        if (c.resParams || c[DATA_FOLDER_KEY]) void loadTweakData();
         if (c.resScripts || c.resParams || c.resLogLevel || c.resLogCap || c[BODY_CAP_KEY] || c[DEBUGGER_OVERLAYS_KEY] || c.resDataFiles || c.resFolders) {
             void (async () => {
                 if (selectedId === SETTINGS_ID || settingsModel) await loadSettingsModel();

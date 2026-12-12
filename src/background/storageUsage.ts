@@ -1,6 +1,6 @@
 /**
  * Storage and runtime memory overview: measures chrome.storage.local,
- * chrome.storage.session, IndexedDB (log archive and store snapshots),
+ * chrome.storage.session, IndexedDB (tweak data, log archive and store snapshots),
  * in-memory buffers (stores, network, logs) and the engine's in-memory caches,
  * broken down globally and per TangiTweak.
  */
@@ -8,6 +8,7 @@ import { listScripts, type Script } from "./engine/scriptStore";
 import { DATA_FILES_KEY, ensureDataFiles, localGet, type DataFile } from "./engine/dataFiles";
 import { listAllStores } from "./engine/stores";
 import { all as snapshotsAll } from "./engine/snapshots";
+import * as storeDb from "./engine/storeDb";
 import { allLogs, clearLogHistory } from "./engine/logs";
 import { clearDebugBuffer, getDebugBuffer } from "../shared/debugLog";
 import { clearSaved, savedLines } from "./logArchive";
@@ -231,7 +232,18 @@ async function engineCaches(): Promise<UsageBucket[]> {
     return rows.map((r) => ({ ...r, kind: "cache", ...(r.bytes >= CACHE_WARN_BYTES ? { warn: true } : {}) }));
 }
 
+/** every tweak's saved keys in IndexedDB, by script id ({} while they're still in chrome.storage.local) */
+async function tweakDataAll(): Promise<Record<string, Record<string, any>>> {
+    try {
+        return (await storeDb.backend()) === "idb" ? await storeDb.all() : {};
+    } catch {
+        return {};
+    }
+}
+
 export async function collectStorageUsage(): Promise<StorageUsageReport> {
+    // first: on the first run it moves resStore.* out of chrome.storage.local
+    const tweakData = await tweakDataAll();
     const [localAll, sessionAll, snapshots, localNativeBytes, sessionNativeBytes, scripts, saved, originEst] = await Promise.all([
         localGet(null),
         sessionGetAll(),
@@ -293,6 +305,17 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
             syncBytes += b;
         } else {
             otherLocalBytes += b;
+        }
+    }
+
+    for (const [sid, v] of Object.entries(tweakData)) {
+        const b = approxBytes(v);
+        if (scriptsById[sid]) {
+            liveScriptStoreBytes += b;
+            liveScriptStoreKeys += Object.keys(v).length;
+        } else {
+            orphanStores++;
+            orphanBytes += b;
         }
     }
 
@@ -392,7 +415,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
     for (const s of scripts) {
         const g = scriptToGroup.get(s.id)!;
         g.codeBytes += approxBytes(scriptsById[s.id] ?? s);
-        const storeVal = localAll[STORAGE_KEYS.SCRIPT_STORE_PREFIX + s.id];
+        const storeVal = tweakData[s.id] ?? localAll[STORAGE_KEYS.SCRIPT_STORE_PREFIX + s.id];
         if (storeVal !== undefined) g.storeDiskBytes += approxBytes(storeVal);
         if (paramsMap[s.id] !== undefined) g.storeDiskBytes += approxBytes(paramsMap[s.id]);
         if (layersMap[s.id] !== undefined) g.storeDiskBytes += approxBytes(layersMap[s.id]);
@@ -560,13 +583,15 @@ export async function cleanupStorage(action: CleanupAction): Promise<StorageUsag
         await clearAnalyzeCache();
         const scripts = await listScripts();
         await prunePackages(scripts.map((s) => ({ name: s.meta.name, code: s.code })));
-        // Drop orphaned resStore.<deletedScriptId> keys whose script no longer exists
+        // Drop the saved data of scripts that no longer exist
         const localAll = await localGet(null);
         const liveIds = new Set(Object.keys(localAll[STORAGE_KEYS.SCRIPTS] || {}));
         const orphans = findOrphanScriptStoreKeys(localAll, liveIds);
         if (orphans.length && (globalThis as any).chrome?.storage?.local?.remove) {
             await new Promise<void>((resolve) => chrome.storage.local.remove(orphans, () => (void chrome.runtime?.lastError, resolve())));
         }
+        const goneData = Object.keys(await tweakDataAll()).filter((id) => !liveIds.has(id));
+        if (goneData.length) await storeDb.removeScripts(goneData);
     }
     return collectStorageUsage();
 }

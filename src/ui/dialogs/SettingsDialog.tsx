@@ -548,8 +548,8 @@ const STORAGE_BUCKET_TIPS: Record<string, string> = {
         "Data files (resDataFiles in local storage)\n\n" +
         "All non-script files stored inside TangiTweak, such as package.json, JSON datasets, markdown notes, CSS or text files attached to your tweaks. Saved permanently on disk.",
     tweakStores:
-        "Tweak stores & KV (resStore.*, resParams, resScriptLayers in local storage)\n\n" +
-        "Persistent data written by your tweaks using global ctx.store keys, plus saved tweak parameter overrides (ctx.params) and overlay/layer settings. Survives restarts; grows when tweaks store large objects or history.",
+        "Tweak stores & KV (IndexedDB: tangitweak-stores; resParams, resScriptLayers in local storage)\n\n" +
+        "Persistent data written by your tweaks: saved global stores and tweak.storage keys, one record per key, plus saved tweak parameter overrides (ctx.params) and overlay/layer settings. Survives restarts; grows when tweaks store large objects or history.",
     packageModules:
         "Package cache (resPackageModules in local storage)\n\n" +
         "Downloaded JavaScript code for npm packages imported by your tweaks (for example from unpkg/esm). Shared across all tweaks so each package version is stored only once.\n\n" +
@@ -565,7 +565,7 @@ const STORAGE_BUCKET_TIPS: Record<string, string> = {
         "Settings, schedules & UI (local storage)\n\n" +
         "Your extension preferences (theme, editor options, network body capture cap, toast placement), scheduled tweak job definitions and run status, site rules and recent script error snapshots.",
     orphans:
-        "Orphaned script storage (leftover resStore.* keys)\n\n" +
+        "Orphaned script storage (deleted scripts' saved stores and keys)\n\n" +
         "Saved store data left behind by scripts that were previously deleted. No existing tweak reads these keys anymore, so they only take up space.\n\n" +
         "Click 'Prune caches' to delete these leftovers safely without affecting active tweaks.",
     logArchive:
@@ -646,8 +646,8 @@ const STORAGE_DETAIL_TIPS = {
         "Data files in this TangiTweak (local storage)\n\n" +
         "Count and total size of non-script files inside this tweak's folder (package.json, JSON, markdown, CSS, text), saved permanently in chrome.storage.local.",
     diskStores:
-        "Disk stores, params & cache (local storage)\n\n" +
-        "Permanent data saved on disk for this tweak: global-scoped ctx.store values (resStore.*), saved parameter overrides (resParams), overlay/layer settings (resScriptLayers) and its cached compile analysis (resAnalyzeCache). Survives browser restarts and extension reloads.",
+        "Disk stores, params & cache (IndexedDB and local storage)\n\n" +
+        "Permanent data saved on disk for this tweak: saved global stores and tweak.storage keys (IndexedDB: tangitweak-stores), saved parameter overrides (resParams), overlay/layer settings (resScriptLayers) and its cached compile analysis (resAnalyzeCache). Survives browser restarts and extension reloads.",
     liveStores:
         "Live stores in RAM\n\n" +
         "Active ctx.store data currently loaded in background worker memory for this tweak, broken down by scope:\n" +
