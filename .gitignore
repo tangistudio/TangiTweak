@@ -5,3 +5,4 @@ dist-sdk/
 helper/target/
 dist-helper/
 .DS_Store
+coverage/

@@ -158,7 +158,8 @@ function firefoxManifest(m) {
 async function buildOnce(dist, firefox = false) {
     for (const entry of entriesFor(dist, firefox)) {
         const bundle = await rolldown(entry);
-        await bundle.write({ file: entry.output.file, format: entry.output.format });
+        // TT_SOURCEMAP=1: a .map beside each bundle (e2e coverage maps Chrome's function ranges back to src/)
+        await bundle.write({ file: entry.output.file, format: entry.output.format, ...(process.env.TT_SOURCEMAP ? { sourcemap: true } : {}) });
         await bundle.close();
         console.log("built", path.relative(root, entry.output.file));
     }

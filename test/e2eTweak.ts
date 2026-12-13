@@ -26,3 +26,12 @@ export async function saveTweak(send: Send, id: string, folder: string, code: st
 
 /** removes a tweak: its folder, with its package.json, entry and modules */
 export const deleteTweak = (send: Send, folder: string): Promise<any> => send({ type: "deleteFolder", path: folder });
+
+/**
+ * Waits until the extension has settled: a save's compile, the pipeline
+ * reload it starts and the user-script sync are done (background
+ * `whenIdle`). What a suite waits on after a save instead of a fixed time;
+ * a page still gets its update a moment later, so check the page with a
+ * waitFor where it matters.
+ */
+export const settle = (send: Send, quietMs?: number): Promise<any> => send({ type: "whenIdle", ...(quietMs === undefined ? {} : { quietMs }) });

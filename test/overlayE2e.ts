@@ -18,7 +18,7 @@
  * `overlayServerRoute` serves the pages; call it in the suite's test server.
  */
 import type http from "node:http";
-import { deleteTweak, saveTweak } from "./e2eTweak";
+import { deleteTweak, saveTweak, settle } from "./e2eTweak";
 
 type Check = (name: string, ok: boolean, extra?: string) => void;
 
@@ -279,7 +279,7 @@ export async function checkOverlays(ctx: any, mgr: any, origin: string, check: C
     const sw = await save("s_ov_switch", switchCode(origin, "Mock /api/me"), "overlay switch");
     const rpc = await save("s_ov_rpc", rpcCode(origin), "overlay rpc");
     check(t("tsx overlay + RPC scripts save without errors"), !sw?.error && !rpc?.error, JSON.stringify({ sw: sw?.error?.split("\n")[0], rpc: rpc?.error?.split("\n")[0] }));
-    await mgr.waitForTimeout(800);
+    await settle(send);
 
     const page = await ctx.newPage();
     page.on("console", (m: any) => console.log("  [ov-app]", m.text().slice(0, 160)));
@@ -556,7 +556,7 @@ export async function checkOverlayShortcuts(ctx: any, mgr: any, origin: string, 
     await mgr.waitForTimeout(300);
     const b = await saveTweak(send, "s_ov_keys2", "keys second", keysCode(origin, "kbox2"));
     check(t("scripts save without errors"), !a?.error && !b?.error, JSON.stringify({ a: a?.error, b: b?.error }));
-    await mgr.waitForTimeout(800);
+    await settle(send);
 
     const page = await ctx.newPage();
     await page.goto(`${origin}/ov-keys`, { waitUntil: "load", timeout: 15000 });
@@ -653,7 +653,7 @@ export async function checkPageShortcuts(ctx: any, mgr: any, origin: string, che
     await mgr.waitForTimeout(300);
     const b = opts.separateWorlds ? null : await saveTweak(send, "s_pk2", "page keys second", pageKeysCode(origin, "pk2"));
     check(t("scripts save without errors"), !a?.error && !b?.error, JSON.stringify({ a: a?.error, b: b?.error }));
-    await mgr.waitForTimeout(800);
+    await settle(send);
 
     const page = await ctx.newPage();
     await page.goto(`${origin}/ov-keys`, { waitUntil: "load", timeout: 15000 });
@@ -712,7 +712,7 @@ export async function checkCrossOriginShortcuts(ctx: any, mgr: any, origin: stri
 `;
     const saved = await saveTweak(send, "s_xok", "xo keys", code);
     check(t("the script saves"), !saved?.error, saved?.error);
-    await mgr.waitForTimeout(800);
+    await settle(send);
     const page = await ctx.newPage();
     await page.goto(`${origin}/ov-keys-xo`, { waitUntil: "load", timeout: 15000 });
     const n = () => page.evaluate(() => document.getElementById("xk")?.dataset.n ?? (document.getElementById("xk") ? "0" : null));
@@ -821,7 +821,7 @@ export async function checkPageStores(ctx: any, mgr: any, origin: string, check:
     const send = (msg: any): Promise<any> => mgr.evaluate((m: any) => new Promise((r) => chrome.runtime.sendMessage(m, (x: any) => r(x ?? null))), msg);
     const saved = await saveTweak(send, "s_two", "two tabs", twoTabCode(origin));
     check(t("the script saves"), !saved?.error, saved?.error);
-    await mgr.waitForTimeout(800);
+    await settle(send);
     const open = async (q: string) => {
         const p = await ctx.newPage();
         await p.goto(`${origin}/ov-two?t=${q}`, { waitUntil: "load", timeout: 15000 });
@@ -894,7 +894,7 @@ export async function checkPlaces(ctx: any, mgr: any, origin: string, check: Che
     const send = (msg: any): Promise<any> => mgr.evaluate((m: any) => new Promise((r) => chrome.runtime.sendMessage(m, (x: any) => r(x ?? null))), msg);
     const saved = await saveTweak(send, "s_layer", "places", placeCode(origin));
     check(t("the script saves"), !saved?.error, saved?.error);
-    await mgr.waitForTimeout(800);
+    await settle(send);
     const page = await ctx.newPage();
     page.on("console", (m: any) => console.log("  [ov-layer]", m.text().slice(0, 160)));
     await page.goto(`${origin}/ov-layer`, { waitUntil: "load", timeout: 15000 });
@@ -923,7 +923,7 @@ export async function checkPlaces(ctx: any, mgr: any, origin: string, check: Che
 }`, { file: "places-lib" });
     const user = await saveTweak(send, "s_layer_user", "places-user", `import { tweak } from "tangitweak"; import { install } from "./places-lib";\ntweak.onPage("${u}", () => { document.body.dataset.rootPage = "1"; });\ninstall();`);
     check(t("a library and its importer save"), !lib?.error && !user?.error, lib?.error || user?.error);
-    await mgr.waitForTimeout(800);
+    await settle(send);
     const p2 = await ctx.newPage();
     p2.on("console", (m: any) => console.log("  [ov-layer-lib]", m.text().slice(0, 160)));
     await p2.goto(`${origin}/ov-layer`, { waitUntil: "load", timeout: 15000 });
@@ -949,7 +949,7 @@ tweak.onOverlay("${u}", (ctx) => {
     o.onclick = () => { cfg.on = !cfg.on; cfg.hits.push("ov"); };
 });`);
     check(t("params: a script that changes them saves"), !ps?.error, ps?.error);
-    await mgr.waitForTimeout(800);
+    await settle(send);
     const p3 = await ctx.newPage();
     p3.on("console", (m: any) => console.log("  [param-set]", m.text().slice(0, 160)));
     await p3.goto(`${origin}/ov-layer`, { waitUntil: "load", timeout: 15000 });
@@ -1047,7 +1047,7 @@ export async function checkIsoStores(ctx: any, mgr: any, origin: string, check: 
     check(t("the script saves"), !saved?.error, saved?.error);
     const warns = await waitFor<string[]>(async () => ((await send({ type: "listScripts" })) || []).find((s: any) => s.id === "s_isost")?.routeWarnings ?? [], (w) => w.length > 0, 5000);
     check(t("Problems flags the store use in onSite code"), warns.some((w) => w.includes("uses `ps`") && w.includes("aren't available in onSite code")), JSON.stringify(warns));
-    await mgr.waitForTimeout(800);
+    await settle(send);
     const open = async (q: string) => {
         const p = await ctx.newPage();
         await p.goto(`${origin}/ov-isost?t=${q}`, { waitUntil: "load", timeout: 15000 });
@@ -1147,7 +1147,7 @@ export async function checkSiteHandles(ctx: any, mgr: any, origin: string, check
     check(t("the script saves"), !saved?.error, saved?.error);
     const warns = await waitFor<string[]>(async () => ((await send({ type: "listScripts" })) || []).find((s: any) => s.id === "s_uns")?.routeWarnings ?? [], (w) => w.length > 0, 5000);
     check(t("Problems flags the handle call in onSite code"), warns.some((w) => w.includes("uses `overlay`") && w.includes("onSite code can't call handles")), JSON.stringify(warns));
-    await mgr.waitForTimeout(800);
+    await settle(send);
     const a = await ctx.newPage();
     await a.goto(`${origin}/ov-unsafe?t=A`, { waitUntil: "load", timeout: 15000 });
     const siteCall = await waitFor<string>(() => a.evaluate(() => document.documentElement.dataset.siteCall || ""), (v) => !!v, 8000);
@@ -1219,7 +1219,7 @@ export async function checkSiteStores(ctx: any, mgr: any, origin: string, check:
     const send = (msg: any): Promise<any> => mgr.evaluate((m: any) => new Promise((r) => chrome.runtime.sendMessage(m, (x: any) => r(x ?? null))), msg);
     const saved = await saveTweak(send, "s_site", "site stores", siteStoreCode(origin, 0));
     check(t("the script saves"), !saved?.error, saved?.error);
-    await mgr.waitForTimeout(800);
+    await settle(send);
     const warns = ((await send({ type: "listScripts" })) || []).find((s: any) => s.id === "s_site")?.routeWarnings ?? [];
     check(t("no Problems"), !warns.length, JSON.stringify(warns));
     const a = await ctx.newPage();
@@ -1263,7 +1263,7 @@ export async function checkSiteStores(ctx: any, mgr: any, origin: string, check:
         postMessage({ source: "res-override-hook", kind: "site.snapshot", sub: "forged.1", value: { n: 999, on: false } }, location.origin);
         postMessage({ source: "res-override-hook", kind: "site.ops", sub: "forged.1", ops: [["set", ["n"], 999]], acks: [] }, location.origin);
     });
-    await mgr.waitForTimeout(800);
+    await settle(send);
     const still = { overlay: await shown(), page: await onPage() };
     check(t("a forged message for an unknown subscription changes no mirror"), still.overlay === "3" && still.page === "3", JSON.stringify(still));
     await a.close();
@@ -1340,7 +1340,7 @@ export async function checkHotReload(ctx: any, mgr: any, origin: string, check: 
     const save = (v: string, red: number, boom = false) => saveTweak(send, "s_life", "life", lifeCode(origin, v, red, boom));
     const saved = await save("v1", 10);
     check(t("the script saves"), !saved?.error, saved?.error);
-    await mgr.waitForTimeout(800);
+    await settle(send);
     const page = await ctx.newPage();
     page.on("console", (m: any) => console.log("  [ov-life]", m.text().slice(0, 160)));
     await page.goto(`${origin}/ov-life`, { waitUntil: "load", timeout: 15000 });
@@ -1420,7 +1420,7 @@ export async function checkEarlyRequests(ctx: any, mgr: any, origin: string, che
     const code = `import { tweak } from "tangitweak"; tweak.onRequest({ url: "${origin}/early-data*", strategy: "page" }, (ctx) => ({ replaceResponse: { body: "MOD:" + new URL(ctx.url).searchParams.get("via") } }));\n`;
     const saved = await saveTweak(send, "s_early", "early", code);
     check(t("the script saves"), !saved?.error, saved?.error);
-    await mgr.waitForTimeout(800);
+    await settle(send);
     const p = await ctx.newPage();
     const seen = async () => {
         const atLoad = await p.evaluate(() => fetch("/early-data?via=load").then((r) => r.text())).catch((e: any) => String(e));
@@ -1481,7 +1481,7 @@ export async function checkSiteHotReload(
         return `v${n}`;
     };
     await saveTweak(send, "s_sitehot", "sitehot", siteHotCode(origin, "v1"));
-    await mgr.waitForTimeout(800);
+    await settle(send);
     const shows = (p: any, v: string, ms = 8000, page = false) =>
         waitFor(
             (): Promise<Record<string, string>> => p.evaluate(() => ({ ...document.documentElement.dataset }) as Record<string, string>).catch(() => ({})),
@@ -1559,7 +1559,7 @@ export async function checkSiteHotReload(
     await saveTweak(send, "s_mf_leaf", "mfhot", mfLeaf("v1"), { file: "leaf" });
     await saveTweak(send, "s_mf_mid", "mfhot", mfMid, { file: "mid" });
     await saveTweak(send, "s_mf_entry", "mfhot", mfEntry);
-    await mgr.waitForTimeout(800);
+    await settle(send);
     const mfShows = (p: any, val: string, ms = 8000, key: "mfV" | "mfTop" = "mfV") =>
         waitFor(
             (): Promise<string> => p.evaluate((k: string) => document.documentElement.dataset[k] || "", key).catch(() => ""),
@@ -1671,7 +1671,7 @@ tweak.onSite({ url: "${origin}/ov-site-hot", when: "document_end" }, (ctx) => {
         await saveTweak(send, "s_keep_dep", "keepa", depCode("d1"), { file: "dep" });
         await saveTweak(send, "s_keep_a", "keepa", codeA);
         await saveTweak(send, "s_keep_b", "keepb", codeB("b1"));
-        await mgr.waitForTimeout(800);
+        await settle(send);
         const keepPage = await ctx.newPage();
         await keepPage.goto(`${origin}/ov-site-hot`, { waitUntil: "load", timeout: 15000 });
         const keepDs = (): Promise<Record<string, string>> => keepPage.evaluate(() => ({ ...document.documentElement.dataset }) as Record<string, string>).catch(() => ({} as Record<string, string>));
@@ -1737,7 +1737,7 @@ mount(${JSON.stringify(`${origin}/ov-site-hot`)}, () => ${JSON.stringify(val)} +
         await saveTweak(send, "s_mc_leaf", "modcache", leafCode("L1"), { file: "leaf" });
         await saveTweak(send, "s_mc_mid", "modcache", midCode, { file: "mid" });
         await saveTweak(send, "s_mc_index", "modcache", entryCode("e1"));
-        await mgr.waitForTimeout(800);
+        await settle(send);
         const mcPage = await ctx.newPage();
         await mcPage.goto(`${origin}/ov-site-hot`, { waitUntil: "load", timeout: 15000 });
         const readMc = (): Promise<string> => mcPage.evaluate(() => document.documentElement.dataset.mc || "").catch(() => "");
@@ -1782,7 +1782,7 @@ tweak.onPage({ url: "*", when: "document_end" }, (ctx) => {
     ctx.shortcut("Alt+Shift+F", () => void (document.documentElement.dataset.frameKey = String(Number(document.documentElement.dataset.frameKey || 0) + 1)));
 });`;
         await saveTweak(send, "s_framesite", "framesite", frameCode("f1"));
-        await mgr.waitForTimeout(800);
+        await settle(send);
         const hostPage = await ctx.newPage();
         await hostPage.goto(`${origin}/ov-site-hot`, { waitUntil: "load", timeout: 15000 });
         await hostPage.evaluate(() => {

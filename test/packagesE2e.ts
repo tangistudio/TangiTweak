@@ -120,6 +120,8 @@ export async function checkPackages(ctx: any, mgr: any, origin: string, check: C
     await mgr.waitForSelector("#install-dialog >> text=Open in the Editor", { timeout: 15000 }).catch(() => {});
     await mgr.keyboard.press("Escape");
     const updated = (await send({ type: "listPackages" }))?.[pkg.id];
+    // hot updates reach the tabs on screen; a hidden one catches up when it's shown (pipeline.ts pushHotUpdate)
+    await page.bringToFront();
     const other = await waitFor(() => page.evaluate(() => fetch("/pkg-other").then((r) => r.text())).catch(() => ""), (v) => v === "OTHER", 10000);
     check(t("applying the update installs it"), updated?.revision === held?.pending?.revision && !updated.pending && other === "OTHER", JSON.stringify({ revision: updated?.revision, other }));
 

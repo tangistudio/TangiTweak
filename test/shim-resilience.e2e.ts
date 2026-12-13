@@ -16,9 +16,10 @@ import http from "node:http";
 import { chromium } from "playwright-core";
 import { resolveBrowser, unpackedExtensionId } from "./browserSetup";
 import { saveTweak } from "./e2eTweak";
+import { chromeReady, freePort } from "./e2eChrome";
 
 const EXT_ROOT = path.join(new URL("..", import.meta.url).pathname, "dist-chrome");
-const PORT = 8913;
+const PORT = await freePort();
 const ORIGIN = `http://127.0.0.1:${PORT}`;
 let posts = 0;
 const server = http.createServer((req: http.IncomingMessage, res: http.ServerResponse) => {
@@ -46,7 +47,7 @@ const proc = spawn(await resolveBrowser(), [
     "--headless=new", `--user-data-dir=${profile}`, `--load-extension=${EXT_ROOT}`,
     "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "about:blank",
 ], { stdio: "ignore" });
-await new Promise((r) => setTimeout(r, 5000));
+await chromeReady(profile);
 
 let failed = 0;
 const check = (name: string, ok: boolean, extra = ""): void => {

@@ -22,6 +22,7 @@ import crypto from "node:crypto";
 import { chromium } from "playwright-core";
 import { resolveBrowser } from "./browserSetup";
 import { deleteTweak, saveTweak } from "./e2eTweak";
+import { chromeReady, freePort } from "./e2eChrome";
 
 const ROOT = path.join(new URL("..", import.meta.url).pathname);
 // The store build asks for nativeMessaging from Settings → Local helper → Allow
@@ -47,7 +48,7 @@ const LAN = Object.values(networkInterfaces())
     .find((i) => i && i.family === "IPv4" && !i.internal)?.address;
 
 // ---- origin server ----
-const PORT = 8931;
+const PORT = await freePort();
 const ORIGIN = `http://${LAN}:${PORT}`;
 const seen: string[] = [];
 const server = http.createServer((req, res) => {
@@ -124,7 +125,7 @@ const check = (name: string, ok: boolean, extra = ""): void => {
 check("helper install succeeded", inst.status === 0);
 
 const proc = spawn(await resolveBrowser(), ["--headless=new", `--user-data-dir=${profile}`, `--load-extension=${EXT_ROOT}`, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "about:blank"], { stdio: "ignore", env });
-await new Promise((r) => setTimeout(r, 5000));
+await chromeReady(profile);
 const watchdog = setTimeout(() => {
     console.log("FAIL  global watchdog timeout");
     process.exit(1);

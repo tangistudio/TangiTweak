@@ -16,6 +16,7 @@ import { resolveBrowser } from "./browserSetup";
 import { SAMPLES } from "../src/ui/samples";
 import { jsxElementAt } from "../src/shared/builtinSpecs";
 import { deleteTweak, saveTweak } from "./e2eTweak";
+import { chromeReady } from "./e2eChrome";
 
 const EXT_ROOT = path.join(new URL("..", import.meta.url).pathname, "dist-chrome");
 const EXT_ID = crypto.createHash("sha256").update(EXT_ROOT, "utf8").digest("hex").split("").map((c) => String.fromCharCode(parseInt(c, 16) + 97)).join("").slice(0, 32);
@@ -158,7 +159,7 @@ const check = (name: string, ok: boolean, extra = ""): void => {
 
 const profile = mkdtempSync(path.join(tmpdir(), "reso-samples-"));
 const proc = spawn(await resolveBrowser(), ["--headless=new", `--user-data-dir=${profile}`, `--load-extension=${EXT_ROOT}`, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "about:blank"], { stdio: "ignore" });
-await new Promise((r) => setTimeout(r, 5000));
+await chromeReady(profile);
 const watchdog = setTimeout(() => {
     console.log("FAIL  global watchdog timeout");
     process.exit(1);

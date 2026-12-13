@@ -51,3 +51,24 @@ export function onBusyChange(fn: (busy: boolean) => void): () => void {
     if (inFlight > 0) fn(true);
     return () => void listeners.delete(fn);
 }
+
+/**
+ * Resolves once no work has been in flight for `quietMs`: work starting in
+ * the meantime (a save's reload is triggered right after the save) restarts
+ * the wait. For tests, which wait on this instead of a fixed time.
+ */
+export function whenIdle(quietMs = 100): Promise<void> {
+    return new Promise((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const fn = (busy: boolean): void => {
+            clearTimeout(timer);
+            if (!busy) timer = setTimeout(done, quietMs);
+        };
+        const done = (): void => {
+            listeners.delete(fn);
+            resolve();
+        };
+        listeners.add(fn);
+        fn(inFlight > 0);
+    });
+}

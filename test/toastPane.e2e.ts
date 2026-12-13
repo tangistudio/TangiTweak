@@ -16,11 +16,12 @@ import crypto from "node:crypto";
 import { chromium } from "playwright-core";
 import { resolveBrowser } from "./browserSetup";
 import { saveTweak, deleteTweak } from "./e2eTweak";
+import { chromeReady, freePort } from "./e2eChrome";
 
 const EXT_ROOT = path.join(new URL("..", import.meta.url).pathname, "dist-chrome");
 const EXT_ID = crypto.createHash("sha256").update(EXT_ROOT, "utf8").digest("hex").split("").map((c) => String.fromCharCode(parseInt(c, 16) + 97)).join("").slice(0, 32);
 
-const PORT = 8921;
+const PORT = await freePort();
 const ORIGIN = `http://127.0.0.1:${PORT}`;
 const server = http.createServer((_req, res) => {
     res.writeHead(200, { "content-type": "text/html" });
@@ -36,7 +37,7 @@ const proc = spawn(
     ["--headless=new", `--user-data-dir=${profile}`, `--load-extension=${EXT_ROOT}`, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "about:blank"],
     { stdio: "ignore" }
 );
-await new Promise((r) => setTimeout(r, 5000));
+await chromeReady(profile);
 
 let failed = 0;
 const check = (name: string, ok: boolean, extra = "") => {

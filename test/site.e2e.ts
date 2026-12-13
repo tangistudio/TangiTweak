@@ -16,6 +16,7 @@ import crypto from "node:crypto";
 import { chromium } from "playwright-core";
 import { resolveBrowser } from "./browserSetup";
 import { saveTweak, deleteTweak } from "./e2eTweak";
+import { chromeReady, freePort } from "./e2eChrome";
 
 const EXT_ROOT = path.join(new URL("..", import.meta.url).pathname, "dist-chrome");
 const EXT_ID = crypto.createHash("sha256").update(EXT_ROOT, "utf8").digest("hex").split("").map((c) => String.fromCharCode(parseInt(c, 16) + 97)).join("").slice(0, 32);
@@ -53,7 +54,7 @@ writeFileSync(
 );
 writeFileSync(path.join(dbgExtDir, "ctl.html"), `<!doctype html><meta charset="utf-8"><title>dbg</title>`);
 
-const PORT = 8919;
+const PORT = await freePort();
 const ORIGIN = `http://127.0.0.1:${PORT}`;
 const server = http.createServer((req, res) => {
     const u = req.url || "/";
@@ -91,7 +92,7 @@ const proc = spawn(
     ],
     { stdio: "ignore" }
 );
-await new Promise((r) => setTimeout(r, 5000));
+await chromeReady(profile);
 
 let failed = 0;
 const check = (name: string, ok: boolean, extra = "") => {

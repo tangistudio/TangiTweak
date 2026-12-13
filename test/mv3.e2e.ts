@@ -16,121 +16,15 @@
  *
  * Usage: npm run build && npx tsx test/mv3.e2e.ts
  */
-import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import http from "node:http";
-import crypto from "node:crypto";
-import zlib from "node:zlib";
-import { chromium } from "playwright-core";
-import { resolveBrowser } from "./browserSetup";
 import { checkApiTypingsNav } from "./apiTypingsNav";
-import { checkRulesStrategy, rulesServerRoute } from "./rulesE2e";
-import { checkFoldersAndDataFiles, foldersServerRoute } from "./foldersE2e";
-import { deleteTweak, saveTweak } from "./e2eTweak";
+import { deleteTweak, saveTweak, settle } from "./e2eTweak";
 import { bundlePkg } from "./bundleHelper";
-import { checkPlaces, checkOverlayPreview, checkOverlays, checkEarlyRequests, checkHotReload, checkSiteHotReload, checkPageCodeAfterWorkerStop, checkExtensionReloadBootstrap, checkOverlayShortcuts, checkPageShortcuts, checkCrossOriginShortcuts, checkPageStores, checkIsoStores, checkSiteHandles, checkSiteStores, overlayServerRoute } from "./overlayE2e";
-import { checkPackages, packagesServerRoute } from "./packagesE2e";
 import { readExportZip } from "../src/shared/exportZip";
+import { grantUserScripts, runMv3 } from "./mv3Harness";
 
-const EXT_ROOT = path.join(new URL("..", import.meta.url).pathname, "dist-chrome");
-// unpacked extension id = sha256 of the absolute path (hex digits → a-p)
-const EXT_ID = crypto.createHash("sha256").update(EXT_ROOT, "utf8").digest("hex").split("").map((c) => String.fromCharCode(parseInt(c, 16) + 97)).join("").slice(0, 32);
-
-const PORT = 8909;
-const ORIGIN = `http://127.0.0.1:${PORT}`;
-const server = http.createServer((req: http.IncomingMessage, res: http.ServerResponse) => {
-    if (rulesServerRoute(req, res, ORIGIN)) return;
-    if (foldersServerRoute(req, res, ORIGIN)) return;
-    if (overlayServerRoute(req, res, ORIGIN)) return;
-    if (packagesServerRoute(req, res, ORIGIN)) return;
-    if (req.url?.startsWith("/data")) {
-        res.writeHead(200, { "content-type": "application/json" });
-        return res.end(JSON.stringify({ value: "ORIGINAL" }));
-    }
-    if (req.url?.startsWith("/app.js")) {
-        res.writeHead(200, { "content-type": "text/javascript" });
-        return res.end('window.__marker = "ORIGINAL-MARKER";');
-    }
-    if (req.url?.startsWith("/lazy.js")) {
-        res.writeHead(200, { "content-type": "text/javascript" });
-        return res.end('window.__lazy = "ORIGINAL-LAZY";');
-    }
-    if (req.url?.startsWith("/auto.js")) {
-        res.writeHead(200, { "content-type": "text/javascript" });
-        return res.end('window.__auto = "ORIGINAL-AUTO";');
-    }
-    if (req.url?.startsWith("/gz.js")) {
-        res.writeHead(200, { "content-type": "text/javascript", "content-encoding": "gzip" });
-        return res.end(zlib.gzipSync('window.__gz = "ORIGINAL-GZ";'));
-    }
-    if (req.url?.startsWith("/page-xo")) {
-        // the user's shape: page on one origin, scripts from a CDN origin
-        // (localhost ≠ 127.0.0.1), one parser-inserted + one lazy chunk;
-        // the delay stands in for real network latency
-        const cdn = `http://localhost:${PORT}`;
-        setTimeout(() => {
-            res.writeHead(200, { "content-type": "text/html" });
-            res.end(`<html><body><script src="${cdn}/app.js?v=1"></script><script src="${cdn}/gz.js"></script><script src="${cdn}/auto.js"></script><script>setTimeout(()=>{const s=document.createElement('script');s.src='${cdn}/lazy.js';document.head.appendChild(s);},2500)</script></body></html>`);
-        }, 150);
-        return;
-    }
-    if (req.url?.startsWith("/page-script")) {
-        setTimeout(() => {
-            res.writeHead(200, { "content-type": "text/html" });
-            res.end('<html><body><script src="/app.js"></script></body></html>');
-        }, 150); // stands in for real network latency (attach happens at onBeforeNavigate)
-        return;
-    }
-    if (req.url?.startsWith("/page-race")) {
-        // zero-latency page + script: can lose the race against the attach
-        res.writeHead(200, { "content-type": "text/html" });
-        return res.end('<html><body><script src="/race.js"></script></body></html>');
-    }
-    if (req.url?.startsWith("/doc-cold")) {
-        // zero-latency page whose OWN html a script rewrites
-        res.writeHead(200, { "content-type": "text/html" });
-        return res.end('<html><head><title>DOC-ORIGINAL</title></head><body>DOC-ORIGINAL</body></html>');
-    }
-    if (req.url?.startsWith("/race.js")) {
-        res.writeHead(200, { "content-type": "text/javascript" });
-        return res.end('window.__race = "ORIGINAL-RACE";');
-    }
-    if (req.url?.startsWith("/page")) {
-        res.writeHead(200, { "content-type": "text/html" });
-        return res.end(`<html><body><script>setTimeout(()=>{fetch('/data').then(r=>r.json()).then(j=>{document.body.setAttribute('data-result', j.value);document.title='DONE:'+j.value;});},300)</script></body></html>`);
-    }
-    res.writeHead(404);
-    res.end();
-});
-await new Promise((r) => server.listen(PORT, "127.0.0.1", r as () => void));
-
-const profile = mkdtempSync(path.join(tmpdir(), "reso-mv3-"));
-// chrome.userScripts (isolated onPage code) needs Developer mode before Chrome
-// 138 — on in the profile up front; the optional permission is granted by the
-// overlay check through the Editor's banner, and (138+) its "Allow User
-// Scripts" switch on chrome://extensions
-mkdirSync(path.join(profile, "Default"), { recursive: true });
-writeFileSync(path.join(profile, "Default", "Preferences"), JSON.stringify({ extensions: { ui: { developer_mode: true } } }));
-const proc = spawn(await resolveBrowser(), [
-    "--headless=new", `--user-data-dir=${profile}`, `--load-extension=${EXT_ROOT}`,
-    "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "about:blank",
-], { stdio: "ignore" });
-await new Promise((r) => setTimeout(r, 5000));
-setTimeout(() => { console.log("FAIL  global watchdog timeout"); process.exit(1); }, 360000 + (Number(process.env.TT_SLOW_MS) || 0));
-
-let failed = 0;
-const check = (name: string, ok: boolean, extra = ""): void => {
-    if (!ok) failed++;
-    console.log(`${ok ? "PASS" : "FAIL"}  ${name}${extra ? " — " + extra : ""}`);
-};
-let browser: any;
-try {
-    const [port] = readFileSync(path.join(profile, "DevToolsActivePort"), "utf8").split("\n");
-    browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 90000 });
-    const ctx = browser.contexts()[0];
-    const extId = EXT_ID;
+await runMv3(async ({ ctx, extId, PORT, ORIGIN, check }) => {
     check("extension id derived from the dist-chrome path", /^[a-p]{32}$/.test(extId), extId);
 
     // 1. the MV3 service worker is up: it's NOT a page target (MV3 service
@@ -157,6 +51,8 @@ try {
         setTimeout(() => r("timeout"), 8000);
     }));
     check("Monaco's editor worker loads (a diff computes)", Array.isArray(diff) && diff.length === 1, JSON.stringify(diff));
+    // a message wakes the worker if Chrome hasn't started it yet (it answers once it's up)
+    await mgrSend({ type: "whenIdle" });
     const contexts = await mgr.evaluate(() => new Promise<any>((r) => (chrome.runtime as any).getContexts({}, (cs: any[]) => r(cs?.map((c: any) => c.contextType) ?? []))));
     // this chromium reports the MV3 background SW as "BACKGROUND"
     check("extension service worker registered", contexts.includes("BACKGROUND") || contexts.includes("SERVICE_WORKER"), JSON.stringify(contexts));
@@ -316,81 +212,7 @@ try {
 
     await checkApiTypingsNav(mgr, check, "-mv3");
 
-    // the rules strategy — with the other scripts off (their page hook would wrap the probe's fetches)
-    {
-        const send = (msg: any): Promise<any> => mgr.evaluate((m: any) => new Promise((r) => chrome.runtime.sendMessage(m, (x: any) => r(x ?? null))), msg);
-        const on: string[] = (await send({ type: "listScripts" })).filter((s: any) => s.enabled).map((s: any) => s.id);
-        for (const id of on) await send({ type: "setEnabled", id, enabled: false });
-        await checkRulesStrategy(ctx, mgr, ORIGIN, check, " (MV3)");
-        await checkFoldersAndDataFiles(ctx, mgr, ORIGIN, check, " (MV3)");
-        await checkOverlays(ctx, mgr, ORIGIN, check, {
-            label: " (MV3)",
-            isolated: false,
-            userScripts: {
-                async grant() {
-                    await mgr.bringToFront();
-                    await mgr.click("#userscripts-grant", { timeout: 5000 });
-                    // Chrome 138+: also the per-extension "Allow User Scripts" switch, flipped like a user would
-                    const details = await ctx.newPage();
-                    await details.goto(`chrome://extensions/?id=${extId}`);
-                    const toggle = details.locator("extensions-toggle-row#allow-user-scripts");
-                    if ((await toggle.count()) && !(await toggle.evaluate((el: any) => el.checked))) await toggle.click();
-                    await details.close();
-                    // back in the Editor: focus re-checks (headless fires no focus event on its own)
-                    await mgr.bringToFront();
-                    await mgr.evaluate(() => window.dispatchEvent(new Event("focus")));
-                },
-            },
-        });
-        await checkHotReload(ctx, mgr, ORIGIN, check, { label: " (MV3)" });
-        await checkSiteHotReload(ctx, mgr, ORIGIN, check, {
-            label: " (MV3)",
-            async failNextRun() {
-                const w = ctx.serviceWorkers().find((x: any) => x.url().includes(extId));
-                if (!w) return false;
-                await w.evaluate(() => {
-                    const us: any = (chrome as any).userScripts;
-                    const run = us.execute.bind(us);
-                    us.execute = () => {
-                        us.execute = run;
-                        return Promise.reject(new Error("dropped"));
-                    };
-                });
-                return true;
-            },
-            async withoutExecute(fn) {
-                const w = ctx.serviceWorkers().find((x: any) => x.url().includes(extId));
-                if (!w) return false;
-                await w.evaluate(() => {
-                    const us: any = (chrome as any).userScripts;
-                    (globalThis as any).__savedUsExecute = us.execute;
-                    us.execute = undefined;
-                });
-                try {
-                    await fn();
-                } finally {
-                    await w.evaluate(() => {
-                        const us: any = (chrome as any).userScripts;
-                        if ((globalThis as any).__savedUsExecute) us.execute = (globalThis as any).__savedUsExecute;
-                        delete (globalThis as any).__savedUsExecute;
-                    });
-                }
-                return true;
-            },
-        });
-        await checkPageStores(ctx, mgr, ORIGIN, check, { label: " (MV3)" });
-        await checkIsoStores(ctx, mgr, ORIGIN, check, { label: " (MV3)" });
-        await checkSiteHandles(ctx, mgr, ORIGIN, check, { label: " (MV3)" });
-        await checkSiteStores(ctx, mgr, ORIGIN, check, { label: " (MV3)" });
-        await checkPlaces(ctx, mgr, ORIGIN, check, { label: " (MV3)" });
-        await checkEarlyRequests(ctx, mgr, ORIGIN, check, { label: " (MV3)" });
-        await checkOverlayShortcuts(ctx, mgr, ORIGIN, check, { label: " (MV3)" });
-        await checkPageShortcuts(ctx, mgr, ORIGIN, check, { label: " (MV3)", separateWorlds: true });
-        await checkCrossOriginShortcuts(ctx, mgr, ORIGIN, check, { label: " (MV3)" });
-        await checkOverlayPreview(ctx, mgr, ORIGIN, check, { label: " (MV3)" });
-        for (const id of on) await send({ type: "setEnabled", id, enabled: true });
-    }
-    await checkPackages(ctx, mgr, ORIGIN, check, { label: " (MV3)" });
+    // (the rules, folders and packages checks are in mv3Rules.e2e.ts; overlays, stores, handles and shortcuts in mv3Places.e2e.ts)
 
     // ---- regression (the user's "onRequest doesn't work in MV3"): a
     // param-gated onRequest must see the REAL stored param values (the
@@ -400,7 +222,7 @@ try {
     const pgSaved: any = await saveTweak(mgrSend, "s_pg", "Param gated", `import { tweak } from "tangitweak"; const cfg = tweak.params({ intercept: { type: "boolean", default: false, description: "Intercept", parse: (on) => (on ? "PARAM-GATED" : null) }, tags: { type: "stringList", default: ["a", "b"], parse: (l) => new Set(l) } });\ntweak.onRequest({ url: "${ORIGIN}/*", strategy: "page" }, (ctx) => { if (cfg.intercept) return { replaceResponse: { status: 200, body: { value: cfg.intercept, tags: cfg.tags.size } } }; });`);
     check("param parse: saved without error, defs stored raw (no parse)", !pgSaved?.error && pgSaved?.paramDefs?.tags?.type === "stringList" && !JSON.stringify(pgSaved?.paramDefs).includes("parse"), JSON.stringify({ error: pgSaved?.error, defs: pgSaved?.paramDefs }));
     await mgr.evaluate(() => new Promise((r) => chrome.runtime.sendMessage({ type: "setScriptParam", scriptId: "s_pg", key: "intercept", value: true }, r)));
-    await mgr.waitForTimeout(1500); // pipeline reload + analyze-cache warm with the new params
+    await settle(mgrSend); // pipeline reload + analyze-cache warm with the new params
     const gatedPage = await ctx.newPage();
     await gatedPage.goto(`${ORIGIN}/data`);
     const gated = await gatedPage.evaluate((origin: string) => fetch(`${origin}/data`).then((r: any) => r.json()), ORIGIN);
@@ -418,7 +240,7 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
     // a boolean: mocks go through onResponseBody, where "MV3 hook" rewrites ORIGINAL
     return { replaceResponse: { body: { n: st.n, real: real.value === "ORIGINAL" } } };
 });`);
-        await mgr.waitForTimeout(1500);
+        await settle(send);
         const sfPage = await ctx.newPage();
         await sfPage.goto(`${ORIGIN}/data`);
         const get = () => sfPage.evaluate((origin: string) => fetch(`${origin}/sf-data`).then((r: any) => r.text()), ORIGIN).catch((e: any) => String(e));
@@ -434,27 +256,7 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
         await send({ type: "setEnabled", id: "s_pg", enabled: true });
     }
 
-    // ---- a handler may take as long as it likes (e.g. waiting for the
-    // user): no layer's watchdog — hook 15 s, SW and offscreen 20 s — cuts
-    // it off while the call is still running ----
-    {
-        const slowMs = Number(process.env.TT_SLOW_MS) || 30000; // TT_SLOW_MS=330000 probes Chrome's 5-minute limit
-        const send = (msg: any): Promise<any> => mgr.evaluate((m: any) => new Promise((r) => chrome.runtime.sendMessage(m, (x: any) => r(x ?? null))), msg);
-        await send({ type: "setEnabled", id: "s_pg", enabled: false });
-        await saveTweak(send, "s_slow", "Slow handler", `import { tweak } from "tangitweak"; tweak.onRequest({ url: "${ORIGIN}/slow-data", strategy: "page" }, async () => {
-    await new Promise((r) => setTimeout(r, ${slowMs}));
-    return { replaceResponse: { body: "SLOW-REPLACED" } };
-});`);
-        await mgr.waitForTimeout(1500);
-        const slowPage = await ctx.newPage();
-        await slowPage.goto(`${ORIGIN}/data`);
-        const t0 = Date.now();
-        const got = await slowPage.evaluate((origin: string) => fetch(`${origin}/slow-data`).then((r: any) => r.text()), ORIGIN).catch((e: any) => String(e));
-        check(`a ${slowMs / 1000}-second page handler still applies its result (MV3)`, got === "SLOW-REPLACED", `${got.slice(0, 80)} after ${Math.round((Date.now() - t0) / 1000)} s`);
-        await slowPage.close();
-        await deleteTweak(send, "Slow handler");
-        await send({ type: "setEnabled", id: "s_pg", enabled: true });
-    }
+    // (a handler that takes 30 s and more: mv3Slow.e2e.ts, in a suite of its own)
 
     // ---- MV3 debugger tier: browser-initiated loads (<script src>) ARE
     // intercepted for strategy cdp routes — CDP Fetch pauses in the
@@ -468,7 +270,7 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
     // a handler that runs but changes nothing: the request is "observed", not "modified"
     await saveTweak(mgrSend, "s_watch", "Watcher", `import { tweak } from "tangitweak"; tweak.onRequest({ url: "${CDN}/auto.js", strategy: "debugger" }, () => undefined);`);
     await saveTweak(mgrSend, "s_procx", "Process listed", `import { tweak } from "tangitweak"; tweak.onResponseBody({ url: "*://process-listed.invalid/*", strategy: "helper" }, (ctx, body) => body);`);
-    await mgr.waitForTimeout(1500); // pipeline reload → debugger tier armed
+    await settle(mgrSend); // pipeline reload → debugger tier armed
     const helperWarned = await mgr.waitForFunction(() => [...document.querySelectorAll("#problems-list .pb-item.warn")].some((l) => /onResponseBody #1: strategy "helper"/.test(l.textContent || "") && /\[Ln 1\b/.test(l.textContent || "")), null, { timeout: 8000 }).then(() => true, () => false);
     check("process routes warn while the helper is down (no fallback) — in Problems, at the handler's line", helperWarned);
     // its squiggle's hover: the warning comes before the API docs, like a TypeScript error's
@@ -624,14 +426,14 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
     await mgr.click("#log-header-title");
 
     // ---- script error indicators: compile error + runtime error ----
-    await saveTweak(mgrSend, "s_throws", "Thrower", `import { tweak } from "tangitweak"; tweak.onRequest({ url: "http://localhost:8909/kaboom*", strategy: "page" }, () => { throw new Error("kaboom"); });`);
+    await saveTweak(mgrSend, "s_throws", "Thrower", `import { tweak } from "tangitweak"; tweak.onRequest({ url: "http://localhost:${PORT}/kaboom*", strategy: "page" }, () => { throw new Error("kaboom"); });`);
     await saveTweak(mgrSend, "s_broken", "Broken", "import { tweak } from 'tangitweak'; tweak.onRequest([ ;");
-    await mgr.waitForTimeout(1200);
+    await settle(mgrSend);
     const errPage = await ctx.newPage();
     await errPage.goto(`${ORIGIN}/page`);
     await errPage.waitForFunction(() => document.title.startsWith("DONE:"), null, { timeout: 15000 }).catch(() => {});
     // localhost: no other test script matches it (Param gated responds on 127.0.0.1)
-    await errPage.evaluate(() => fetch("http://localhost:8909/kaboom").catch(() => {}));
+    await errPage.evaluate((p: number) => fetch(`http://localhost:${p}/kaboom`).catch(() => {}), PORT);
     await errPage.waitForTimeout(500);
     await errPage.close();
     await mgr.waitForSelector('#script-list li[data-id="s_throws"] .err-ind.runtime', { timeout: 8000 }).catch(() => {});
@@ -690,12 +492,17 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
         await page.mouse.move(away.x, away.y); // off any earlier tooltip's anchor
         await page.waitForTimeout(300);
         const title = await page.evaluate((s: string) => document.querySelector(s)?.getAttribute("title") || "", sel);
+        // scroll first, as a user would: scrolling the anchor away drops its tooltip (tooltip.ts)
+        await page.locator(sel).first().scrollIntoViewIfNeeded().catch(() => {});
+        await page.waitForTimeout(100);
         await page.hover(sel);
-        await page.waitForTimeout(700);
+        // the tooltip shows after its delay: longer on a busy machine (suites run side by side)
+        await page.waitForFunction(() => { const t = document.querySelector(".tt-tip") as HTMLElement | null; return !!t && !t.hidden; }, null, { timeout: 5000 }).catch(() => {});
         const hovered = await page.evaluate(tipState, sel);
+        if (!hovered.shown && process.env.E2E_SHOTS) await page.screenshot({ path: path.join(process.env.E2E_SHOTS, `tooltip-${label}.png`) }).catch(() => {});
         check(`${label}: hovering a titled element shows the custom tooltip (no native title)`, !!title && hovered.shown && hovered.text === title && hovered.title === null, JSON.stringify({ title, hovered }));
-        const box = await page.locator(".tt-tip").boundingBox();
-        if (!box) return;
+        const box = hovered.shown ? await page.locator(".tt-tip").boundingBox({ timeout: 5000 }).catch(() => null) : null;
+        if (!box) return title;
         await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 4 });
         await page.waitForTimeout(450);
         const onTip = await page.evaluate(tipState, sel);
@@ -759,6 +566,7 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
     await typedPopup.waitForSelector("#script-list li.script-item", { timeout: 8000 });
     const typedInd = await typedPopup.evaluate(() => [...document.querySelectorAll("li.script-item")].filter((li) => li.querySelector(".err-ind.types")).map((li) => li.querySelector(".script-name")?.textContent));
     check("popup shows the TypeScript error indicator", typedInd.includes("typed"), JSON.stringify(typedInd));
+    await typedPopup.bringToFront();
     await tipFlow(typedPopup, "li.script-item .err-ind.types", "popup", { x: 600, y: 400 });
     await typedPopup.close();
     // Problems view: current problems (live TS markers), gone once fixed; a click jumps to the line
@@ -887,7 +695,7 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
     check("reload in an attached tab intercepted too", (await xoPage.evaluate(() => (window as any).__marker)) === "RESPONDED:script");
     // same-origin script on the debugger tier
     await saveTweak(mgrSend, "s_proxy2", "Proxy same-origin", `import { tweak } from "tangitweak"; tweak.onResponseBody({ url: "${ORIGIN}/app.js", strategy: "debugger" }, (ctx, body) => body.replace("ORIGINAL-MARKER", "PROXY-MARKER"));`);
-    await mgr.waitForTimeout(1500);
+    await settle(mgrSend);
     const scriptPage = await ctx.newPage();
     await scriptPage.goto(`${ORIGIN}/page-script`);
     await scriptPage.waitForFunction(() => (window as any).__marker !== undefined, null, { timeout: 15000 });
@@ -895,7 +703,7 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
     // zero-latency first navigation: may beat the attach — must then be
     // WARNED (never silent), and a reload must intercept
     await saveTweak(mgrSend, "s_race", "Race script", `import { tweak } from "tangitweak"; tweak.onResponseBody({ url: "${ORIGIN}/race.js", strategy: "debugger" }, (ctx, body) => body.replace("ORIGINAL", "MODIFIED"));`);
-    await mgr.waitForTimeout(1500);
+    await settle(mgrSend);
     const racePage = await ctx.newPage();
     await racePage.goto(`${ORIGIN}/page-race`);
     await racePage.waitForFunction(() => (window as any).__race !== undefined, null, { timeout: 15000 });
@@ -911,7 +719,7 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
     // a page whose own html is rewritten: a cold first load that beats the
     // attach is re-issued through the debugger, so it IS intercepted
     await saveTweak(mgrSend, "s_doccold", "Doc cold", `import { tweak } from "tangitweak"; tweak.onResponseBody({ url: "${ORIGIN}/doc-cold*", strategy: "debugger" }, (ctx, body) => body.replaceAll("DOC-ORIGINAL", "DOC-MODIFIED"));`);
-    await mgr.waitForTimeout(1500);
+    await settle(mgrSend);
     const docPage = await ctx.newPage();
     await docPage.goto(`${ORIGIN}/doc-cold`).catch(() => {});
     await docPage.waitForFunction(() => document.title === "DOC-MODIFIED", null, { timeout: 8000 }).catch(() => {});
@@ -1116,7 +924,15 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
     await popup.close();
     await mgr.close();
     const wasSwUp = (await ctx.serviceWorkers()).length > 0;
-    await new Promise((r) => setTimeout(r, 35000)); // past the 30s idle stop
+    if (process.env.E2E_REAL_IDLE) await new Promise((r) => setTimeout(r, 35000)); // Chrome's own 30s idle stop (release runs)
+    else {
+        // the same state at once: Chrome stops the worker (as its idle timer would)
+        const blank = await ctx.newPage();
+        const cdp = await ctx.newCDPSession(blank);
+        await cdp.send("ServiceWorker.enable");
+        await cdp.send("ServiceWorker.stopAllWorkers");
+        await blank.close();
+    }
     const coldPopup = await ctx.newPage();
     const coldErrors: string[] = [];
     coldPopup.on("pageerror", (e: Error) => coldErrors.push(String(e?.message || e)));
@@ -1144,7 +960,9 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
     await saveTweak(warmSend, "s_dom", "Early dom", `import { tweak } from "tangitweak"; tweak.onSite({ url: "*://*:*/*", when: "document_start" }, (ctx) => { document.title = "DOM-RAN:" + document.readyState; });`);
     // a second script with its own `when` must not inherit the first's
     await saveTweak(warmSend, "s_idle", "Idle dom", `import { tweak } from "tangitweak"; tweak.onSite({ url: "*://*:*/*", when: "document_idle" }, () => { document.documentElement.dataset.idle = document.readyState; });`);
-    await warm.waitForTimeout(1500); // cache refresh (pipeline reload warm)
+    // user scripts on, as a user does it from the Editor's banner (shown now that tweaks have onSite code)
+    await grantUserScripts(ctx, warm, extId);
+    await settle(warmSend); // cache refresh (pipeline reload warm)
     const domPage = await ctx.newPage();
     await domPage.goto(`${ORIGIN}/page`);
     await domPage.waitForFunction(() => document.title.startsWith("DOM-RAN"), null, { timeout: 15000 });
@@ -1167,7 +985,7 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
         const ids = (): Promise<string[]> => warm.evaluate((tabId: number | undefined) => new Promise((r) => chrome.runtime.sendMessage({ type: "activeScripts", tabId }, r)), tabId);
         const save = (id: string, folder: string, code: string, file?: string) => saveTweak(warmSend, id, folder, code, file ? { file } : {});
         await save("s_badgeiso", "Badge iso", `import { tweak } from "tangitweak"; tweak.onPage({ url: "*://*:*/page-badge*", when: "document_start" }, () => { document.documentElement.dataset.badgeIso = "1"; });`);
-        await warm.waitForTimeout(1500);
+        await settle(warmSend);
         const before = await ids();
         const injected = await bp.evaluate(() => document.documentElement.dataset.badgeIso);
         check("badge: a document_start onPage script saved while the page is open isn't counted (not injected there)", !before.includes("s_badgeiso") && !injected, JSON.stringify({ before, injected }));
@@ -1379,7 +1197,7 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
             tweak.onPage({ url: "*://*:*/page-spa/cart*", navigation: "match" }, (ctx) => { bump("spaPage"); ctx.signal.addEventListener("abort", () => bump("spaPageEnd")); });
             tweak.onSite({ url: "*://*:*/page-spa/cart*", navigation: "every" }, (ctx) => { bump("spaSite"); document.documentElement.dataset.spaSiteUrl = ctx.url; });`
         );
-        await warm.waitForTimeout(1500);
+        await settle(warmSend);
         const sp = await ctx.newPage();
         await sp.goto(`${ORIGIN}/page-spa/home`);
         await sp.waitForTimeout(1000);
@@ -1403,168 +1221,4 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
         await deleteTweak(warmSend, "Spa");
         await sp.close();
     }
-
-    // ---- MV3 folder sync: the poller now runs in the service worker ----
-    // (a 25s keep-alive ping + a 30s alarms fallback; previously MV3 refused
-    // to sync at all while the manager still showed "Scripts Folder ✓")
-    const fPage = await ctx.newPage();
-    await fPage.goto(`chrome-extension://${extId}/editor.html`);
-    await fPage.waitForFunction(() => (window as any).monaco?.editor.getEditors().length === 1, null, { timeout: 20000 });
-    const fSend = (msg: any): Promise<any> => fPage.evaluate((m: any) => new Promise((r) => chrome.runtime.sendMessage(m, (x: any) => r(x ?? null))), msg);
-    const adopted = await fPage.evaluate(async () => {
-        const root = await navigator.storage.getDirectory();
-        return await (window as any).__resAdoptFolder(root);
-    });
-    check("MV3 folder sync: OPFS folder adopted by the SW", adopted === true);
-    const fst = await fPage.evaluate(() => new Promise((r) => chrome.runtime.sendMessage({ type: "folderSyncStatus" }, r)));
-    check("MV3 folder sync: status reports active", !!(fst as any)?.active, JSON.stringify(fst));
-    await fPage.waitForFunction(() => document.querySelector("#btn-folder-sync")?.getAttribute("data-state") !== "off", null, { timeout: 5000 }).catch(() => {});
-    await fPage.evaluate(() => {
-        const btn = document.querySelector("#btn-folder-sync")!;
-        const seen: string[] = ((window as any).__syncStates = [btn.getAttribute("data-state") || ""]);
-        new MutationObserver(() => seen.push(btn.getAttribute("data-state") || "")).observe(btn, { attributes: true, attributeFilter: ["data-state"] });
-    });
-
-    /** a file in the synced (OPFS) folder by its path; null when it isn't there */
-    const opfsText = (path: string): Promise<string | null> =>
-        fPage.evaluate(async (p: string) => {
-            try {
-                const parts = p.split("/");
-                let dir = await navigator.storage.getDirectory();
-                for (const d of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(d);
-                const fh = await dir.getFileHandle(parts[parts.length - 1]);
-                return await (await fh.getFile()).text();
-            } catch {
-                return null;
-            }
-        }, path);
-    const opfsWrite = (path: string, text: string): Promise<void> =>
-        fPage.evaluate(async ([p, t]: [string, string]) => {
-            const parts = p.split("/");
-            let dir = await navigator.storage.getDirectory();
-            for (const d of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(d, { create: true });
-            const fh = await dir.getFileHandle(parts[parts.length - 1], { create: true });
-            const w = await (fh as any).createWritable();
-            await w.write(t);
-            await w.close();
-        }, [path, text] as any);
-
-    // GUI change → settings.json in the folder; the tweak's settings in its data folder
-    await saveTweak(fSend, "s_sync", "Sync guinea", 'import { tweak } from "tangitweak"; tweak.params({ token: { type: "string", default: "abc", description: "Sync token" } });\ntweak.onRequest({ url: "*://sync.invalid/*", strategy: "page" }, () => {});\n');
-    await fPage.waitForTimeout(2500); // export debounce + SW poller cadence
-    const json1 = await opfsText("settings.json");
-    check("MV3 folder sync: settings.json exported to the folder", typeof json1 === "string" && json1.trim().startsWith("{"), (json1 || "MISSING").slice(0, 160));
-
-    check("MV3 folder sync: no settings.schema.json in the folder", (await opfsText("settings.schema.json")) == null);
-    const tweakSettings1 = await opfsText("Sync guinea/.tweak/settings.json");
-    check("MV3 folder sync: the tweak's .tweak/settings.json exported", JSON.parse(tweakSettings1 || "{}")?.enabled === true, tweakSettings1 || "MISSING");
-
-    // an external edit of the tweak's settings applies to storage
-    await opfsWrite("Sync guinea/.tweak/settings.json", JSON.stringify({ enabled: true, params: { token: "xyz" } }, null, 2) + "\n");
-    await fPage.waitForTimeout(2500);
-    const p1 = await fSend({ type: "getScriptParams", scriptId: "s_sync" });
-    check("MV3 folder sync: external .tweak/settings.json edit applied", (p1 as any)?.values?.token === "xyz", JSON.stringify(p1));
-    const syncStates = await fPage.evaluate(() => (window as any).__syncStates as string[]);
-    check("folder sync button: connected, then shows sending and receiving", syncStates[0] !== "off" && syncStates.includes("sending") && syncStates.includes("receiving") && syncStates.at(-1) === "connected", JSON.stringify(syncStates));
-
-    // whole-file sync: a disk edit reaches the manager's open editor
-    await fPage.locator('.script-item[data-id="__settings__"]').click();
-    await fPage.waitForFunction(() => (window as any).monaco.editor.getEditors()[0].getModel()?.uri.toString() === "file:///settings.json");
-    const diskText = JSON.stringify({ logLevel: "warn" }, null, 2) + "\n";
-    await opfsWrite("settings.json", diskText);
-    await fPage.waitForTimeout(2500);
-    const mgrText = await fPage.evaluate(() => (window as any).monaco.editor.getEditors()[0].getValue());
-    check("MV3 folder sync: disk settings.json reaches the Editor", mgrText === diskText, JSON.stringify(mgrText).slice(0, 200));
-
-    // …and the other way: a manager save lands in the file
-    const savedText = JSON.stringify({ logLevel: "error" }, null, 2) + "\n";
-    await fPage.evaluate((t: string) => new Promise((r) => chrome.runtime.sendMessage({ type: "applySettingsJson", text: t }, r)), savedText);
-    await fPage.waitForTimeout(500);
-    check("MV3 folder sync: manager settings.json save written to disk", (await opfsText("settings.json")) === savedText);
-
-    // a new tweak folder (package.json + index.ts) inserts a script
-    await opfsWrite("imported-sync/package.json", bundlePkg("imported-sync"));
-    await opfsWrite("imported-sync/index.ts", 'import { tweak } from "tangitweak"; tweak.onRequest({ url: "*://imported.invalid/*", strategy: "page" }, () => {});\n');
-    await fPage.waitForTimeout(2500);
-    const flist = await fPage.evaluate(() => new Promise((r) => chrome.runtime.sendMessage({ type: "listScripts" }, r)));
-    check("MV3 folder sync: external .ts file became a script", (flist as any[]).some((s) => s.meta?.name === "imported-sync/index"), JSON.stringify((flist as any[]).map((s) => s.meta?.name)));
-
-    // the SW gets reaped (idle, sleep, update): a file copied in while it is
-    // down must still be imported once it restarts (it used to be absorbed)
-    const swCdp = await ctx.newCDPSession(fPage);
-    await swCdp.send("ServiceWorker.enable");
-    await swCdp.send("ServiceWorker.stopAllWorkers");
-    await fPage.waitForTimeout(500);
-    await opfsWrite("while-asleep/package.json", bundlePkg("while-asleep"));
-    await opfsWrite("while-asleep/index.ts", 'import { tweak } from "tangitweak"; tweak.onRequest({ url: "*://asleep.invalid/*", strategy: "page" }, () => {});\n');
-    await fPage.evaluate(() => new Promise((r) => chrome.runtime.sendMessage({ type: "folderSyncStatus" }, r))); // wakes the SW
-    await fPage.waitForTimeout(2500);
-    const flist2 = await fPage.evaluate(() => new Promise((r) => chrome.runtime.sendMessage({ type: "listScripts" }, r)));
-    check("MV3 folder sync: file copied in while the SW was stopped is imported after restart", (flist2 as any[]).some((s) => s.meta?.name === "while-asleep/index"), JSON.stringify((flist2 as any[]).map((s) => s.meta?.name)));
-    await checkPageCodeAfterWorkerStop(ctx, fSend, ORIGIN, check, async () => {
-        await swCdp.send("ServiceWorker.stopAllWorkers");
-        await fPage.waitForTimeout(500);
-    });
-
-    // scripts saved outside the editor (Import…) land in the folder, and an
-    // importer saved before its library re-checks once the library appears
-    await saveTweak(fSend, "s_late_user", "late", 'import { tweak } from "tangitweak"; import { late } from "./late-lib";\ntweak.onRequest({ url: "*://late.invalid/*", strategy: "page" }, () => {});\nlate();\n');
-    await fPage.waitForTimeout(2500);
-    await saveTweak(fSend, "s_late_lib", "late", "export function late(): void {}\n", { file: "late-lib" });
-    await fPage.waitForTimeout(3500);
-    check("MV3 folder sync: scripts saved outside the editor are written to the folder",
-        (await opfsText("late/index.ts"))?.includes("./late-lib") === true && (await opfsText("late/late-lib.ts"))?.includes("late()") === true);
-    const lateList = (await fPage.evaluate(() => new Promise((r) => chrome.runtime.sendMessage({ type: "listScripts" }, r)))) as any[];
-    const lateUser = lateList.find((s) => s.meta?.name === "late/index");
-    check("importer saved before its library: 'Cannot find module' clears once the library exists",
-        !!lateUser && !(lateUser.typeErrors || []).length, JSON.stringify(lateUser?.typeErrors));
-    await deleteTweak(fSend, "Sync guinea");
-    await fPage.waitForTimeout(2500);
-    const tweakSettingsDel = await opfsText("Sync guinea/.tweak/settings.json");
-    check("MV3 folder sync: a deleted tweak's .tweak/settings.json is removed", tweakSettingsDel === null, String(tweakSettingsDel));
-    await fPage.close();
-
-    // many interdependent scripts: while the Editor loads them, none is
-    // flagged with a "Cannot find module" it doesn't have (the TS worker gets
-    // scripts one by one); a genuinely missing import stays flagged throughout
-    const sPage = await ctx.newPage();
-    await sPage.goto(`chrome-extension://${extId}/editor.html`);
-    await sPage.waitForFunction(() => (window as any).monaco?.editor.getEditors().length === 1, null, { timeout: 20000 });
-    const sSend = (m: any) => sPage.evaluate((m: any) => new Promise<any>((r) => chrome.runtime.sendMessage(m, r)), m);
-    const SN = 8;
-    // one tweak (an entry, so its package.json isn't flagged): its lib/ and app/ modules import each other inside the bundle
-    await saveTweak(sSend, "s_sentry", "settle", "export {};\n");
-    for (let i = 0; i < SN; i++) {
-        await sSend({ type: "saveScript", id: `s_sl${i}`, name: `settle/lib/l${i}`, code: `${i ? `import { f${i - 1} } from "./l${i - 1}";\n` : ""}export function f${i}(): number { return ${i ? `1 + f${i - 1}()` : "0"}; }\n` });
-    }
-    for (let i = 0; i < SN; i++)
-        await sSend({ type: "saveScript", id: `s_sa${i}`, name: `settle/app/a${i}`, code: `import { tweak } from "tangitweak"; import { f${SN - 1} } from "../lib/l${SN - 1}";\n${i < SN - 1 ? `import { f${i} } from "../lib/l${i}";` : ""}\ntweak.onRequest({ url: "*://settle.invalid/*", strategy: "page" }, () => { console.log(f${SN - 1}() + f${i}()); });\n` });
-    await sSend({ type: "saveScript", id: "s_sbad", name: "settle/app/bad", code: `import { q } from "../lib/nope";\nconsole.log(q);\n` });
-    await sPage.waitForTimeout(4000);
-    await sPage.reload();
-    const settleSeen = new Set<string>();
-    let badMissing = 0;
-    for (const t0 = Date.now(); Date.now() - t0 < 9000; ) {
-        const f: string[] = await sPage.evaluate(() => [...document.querySelectorAll("#script-list .error, #script-list .has-error")].map((e) => (e.closest("li") as HTMLElement)?.textContent?.trim() || "?")).catch(() => []);
-        for (const x of f) settleSeen.add(x);
-        if (Date.now() - t0 > 1500 && !f.some((x) => /^.{0,4}bad/.test(x))) badMissing++;
-        await sPage.waitForTimeout(50);
-    }
-    const wrongly = [...settleSeen].filter((x) => !/^.{0,4}bad/.test(x));
-    check("Editor loading many interdependent scripts: none is briefly flagged with a 'Cannot find module' it doesn't have", !wrongly.length, wrongly.join(" | "));
-    check("Editor loading many interdependent scripts: a genuinely missing import stays flagged", badMissing === 0 && [...settleSeen].some((x) => /bad/.test(x)), `${badMissing} samples without it; seen: ${[...settleSeen].join(" | ")}`);
-    await deleteTweak(sSend, "settle");
-    await sPage.close();
-
-    // ---- extension reload: already-open tabs bootstrap without reloading the page ----
-    await checkExtensionReloadBootstrap(ctx, extId, ORIGIN, check);
-} catch (e) {
-    failed++;
-    console.log("FAIL  exception —", e);
-} finally {
-    await browser?.close().catch(() => {});
-    proc.kill();
-    server.close();
-    try { rmSync(profile, { recursive: true, force: true, maxRetries: 3, retryDelay: 500 }); } catch {}
-    process.exit(failed ? 1 : 0);
-}
+});

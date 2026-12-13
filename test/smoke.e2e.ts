@@ -12,8 +12,9 @@
 import http from "node:http";
 import { browsersToRun, launchExtension, type ExtBrowser } from "./e2eBrowsers";
 import { deleteTweak, saveTweak } from "./e2eTweak";
+import { freePort } from "./e2eChrome";
 
-const PORT = 8911;
+const PORT = await freePort();
 const ORIGIN = `http://127.0.0.1:${PORT}`;
 const server = http.createServer((req, res) => {
     if (req.url?.startsWith("/data")) {

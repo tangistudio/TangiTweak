@@ -1,11 +1,35 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { createBusyIndicator } from "../src/background/busyIcon";
-import { beginBusy, onBusyChange, whileBusy } from "../src/background/engine/busy";
+import { beginBusy, onBusyChange, whenIdle, whileBusy } from "../src/background/engine/busy";
 import { clearDebugBuffer, getDebugBuffer } from "../src/shared/debugLog";
 
 afterEach(() => vi.useRealTimers());
 
 describe("busy state", () => {
+    it("whenIdle settles once nothing has been in flight for the quiet time; work starting meanwhile restarts it", async () => {
+        vi.useFakeTimers();
+        let settled = false;
+        const end = beginBusy("save");
+        void whenIdle(100).then(() => (settled = true));
+        await vi.advanceTimersByTimeAsync(500);
+        expect(settled).toBe(false); // still busy
+        end();
+        await vi.advanceTimersByTimeAsync(60);
+        const reload = beginBusy("reload"); // the save's reload starts right after it
+        await vi.advanceTimersByTimeAsync(200);
+        expect(settled).toBe(false);
+        reload();
+        await vi.advanceTimersByTimeAsync(99);
+        expect(settled).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(settled).toBe(true);
+        // idle already: just the quiet time
+        let again = false;
+        void whenIdle(50).then(() => (again = true));
+        await vi.advanceTimersByTimeAsync(50);
+        expect(again).toBe(true);
+    });
+
     it("reports busy while any work is in flight, once per change", async () => {
         const seen: boolean[] = [];
         const off = onBusyChange((b) => seen.push(b));

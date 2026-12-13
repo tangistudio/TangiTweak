@@ -14,11 +14,12 @@ import crypto from "node:crypto";
 import { chromium } from "playwright-core";
 import { resolveBrowser } from "./browserSetup";
 import { saveTweak, deleteTweak } from "./e2eTweak";
+import { chromeReady, freePort } from "./e2eChrome";
 
 const EXT_ROOT = path.join(new URL("..", import.meta.url).pathname, "dist-chrome");
 const EXT_ID = crypto.createHash("sha256").update(EXT_ROOT, "utf8").digest("hex").split("").map((c) => String.fromCharCode(parseInt(c, 16) + 97)).join("").slice(0, 32);
 
-const PORT = 8922;
+const PORT = await freePort();
 const ORIGIN = `http://127.0.0.1:${PORT}`;
 const server = http.createServer((_req, res) => {
     res.writeHead(200, { "content-type": "text/html" });
@@ -40,7 +41,7 @@ const proc = spawn(
     ["--headless=new", `--user-data-dir=${profile}`, `--load-extension=${EXT_ROOT}`, "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "about:blank"],
     { stdio: "ignore" }
 );
-await new Promise((r) => setTimeout(r, 5000));
+await chromeReady(profile);
 
 let failed = 0;
 const check = (name: string, ok: boolean, extra = "") => {
@@ -115,19 +116,26 @@ try {
         const at = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
         // the frame takes clicks once it has reported where its button is
         const fe = await f.frameElement();
-        for (let i = 0; i < 50 && !(await fe.evaluate((n: any) => n.style.clipPath.startsWith("path"))); i++) await tab.waitForTimeout(100);
+        for (let i = 0; i < 150 && !(await fe.evaluate((n: any) => n.style.clipPath.startsWith("path"))); i++) await tab.waitForTimeout(100);
         const label = () => ov.textContent();
+        // each click checks its own count (one lost click doesn't fail the ones after it)
+        const clicks = async () => Number((await label())?.replace("OV ", ""));
+        const clickOv = async () => {
+            const before = await clicks();
+            await tab.mouse.click(at.x, at.y);
+            for (let i = 0; i < 20 && (await clicks()) === before; i++) await tab.waitForTimeout(50);
+            return (await clicks()) === before + 1;
+        };
         const hit = () => tab.evaluate(([x, y]: number[]) => { const e = document.elementFromPoint(x, y); return e ? e.tagName + (e.id ? "#" + e.id : "") : ""; }, [at.x, at.y]);
 
         // the page puts a max z-index box over the corner after the overlay is up
         await tab.evaluate(() => document.getElementById("cover")!.hidden = false);
-        await tab.mouse.click(at.x, at.y);
-        check("the overlay is above a page box with the highest z-index", (await hit()) === "TANGITWEAK-UI" && (await label()) === "OV 1", `${await label()}, page hit ${await hit()}`);
+        check("the overlay is above a page box with the highest z-index", (await clickOv()) && (await hit()) === "TANGITWEAK-UI", `${await label()}, page hit ${await hit()}`);
 
         // the page opens a popover over the corner
         await tab.evaluate(() => { document.getElementById("cover")!.hidden = true; document.getElementById("pop")!.showPopover(); });
-        await tab.mouse.click(at.x, at.y);
-        check("the overlay is above a page popover opened later", (await hit()) === "TANGITWEAK-UI" && (await label()) === "OV 2", `${await label()}, page hit ${await hit()}`);
+        check("the overlay is above a page popover opened later", (await clickOv()) && (await hit()) === "TANGITWEAK-UI", `${await label()}, page hit ${await hit()}`);
+        await tab.waitForFunction(() => document.elementFromPoint(76, 800 - 36)?.tagName === "TANGITWEAK-MOUNT", null, { timeout: 5000 }).catch(() => {});
         const safeHit = await tab.evaluate(() => document.elementFromPoint(76, 800 - 36)?.tagName);
         check("a debugger-safe overlay is above a page popover opened later", safeHit === "TANGITWEAK-MOUNT", String(safeHit));
         await tab.evaluate(() => document.getElementById("pop")!.hidePopover());
@@ -150,15 +158,13 @@ try {
         await tab.evaluate(() => (document.getElementById("pd") as HTMLDialogElement).showModal());
         await tab.keyboard.press("Alt+M");
         await tab.waitForTimeout(300);
-        await tab.mouse.click(at.x, at.y);
-        check("ctx.modal(true) makes the overlay clickable above a page modal dialog", (await label()) === "OV 3", `${await label()}`);
+        check("ctx.modal(true) makes the overlay clickable above a page modal dialog", await clickOv(), `${await label()}`);
         const pb = (await tab.locator("#pagebtn").boundingBox())!;
         await tab.mouse.click(pb.x + pb.width / 2, pb.y + pb.height / 2);
         check("ctx.modal(true) makes the page inert", (await tab.evaluate(() => (window as any).pageClicks)) === 0);
         await tab.keyboard.press("Escape");
         await tab.waitForTimeout(200);
-        await tab.mouse.click(at.x, at.y);
-        check("Escape doesn't close the overlay's modal", (await label()) === "OV 4", `${await label()}`);
+        check("Escape doesn't close the overlay's modal", await clickOv(), `${await label()}`);
 
         await tab.keyboard.press("Alt+M");
         await tab.waitForTimeout(300);

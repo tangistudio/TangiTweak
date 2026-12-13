@@ -29,7 +29,7 @@ import { tabStatus, isErrorFrame, TAB_NOTICE, type TabStatus } from "../shared/t
 import { onUserScriptsStatus, runIsoScriptsInTab, userScriptsStatus } from "./userScripts";
 import { USER_SCRIPTS_NOTICE } from "../shared/userScriptsStatus";
 import { actionIconView, createBusyIndicator } from "./busyIcon";
-import { onBusyChange } from "./engine/busy";
+import { onBusyChange, whenIdle } from "./engine/busy";
 import { addBridgePort } from "./engine/bridgePorts";
 import { addPanePort, addPreviewPort, addUserScriptPort } from "./engine/overlayLinks";
 import { contextTag, SCRIPT_CONTEXTS } from "../shared/scriptLog";
@@ -422,6 +422,12 @@ onScriptProblemsChanged(() => void updateAllTabs(false));
 
 // toolbar icon while a script change is compiled and hot-reloaded
 onBusyChange(createBusyIndicator(actionIconView()));
+// tests: answers once saves, reloads and syncs have settled, so they wait on that instead of a fixed time
+chrome.runtime.onMessage.addListener((msg: any, _s, sendResponse) => {
+    if (msg?.type !== "whenIdle") return false;
+    void whenIdle(typeof msg.quietMs === "number" ? msg.quietMs : undefined).then(() => sendResponse(true));
+    return true;
+});
 
 // the popup asks which scripts make up the badge number on its tab
 chrome.runtime.onMessage.addListener((msg: any, _s, sendResponse) => {

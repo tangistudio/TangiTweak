@@ -12,6 +12,7 @@ import path from "node:path";
 import { chromium } from "playwright-core";
 import { resolveBrowser, unpackedExtensionId } from "./browserSetup";
 import { saveTweak } from "./e2eTweak";
+import { chromeReady } from "./e2eChrome";
 
 const EXT_ROOT = path.join(new URL("..", import.meta.url).pathname, "dist-chrome");
 const profile = mkdtempSync(path.join(tmpdir(), "reso-defnav-"));
@@ -24,7 +25,7 @@ const proc = spawn(await resolveBrowser(), [
     "--no-default-browser-check",
     "about:blank",
 ], { stdio: "ignore" });
-await new Promise((r) => setTimeout(r, 5000));
+await chromeReady(profile);
 
 let failed = 0;
 const check = (name: string, ok: boolean, extra = ""): void => {

@@ -16,7 +16,9 @@
     "typecheck": "tsc --noEmit",
     "build:helper": "cargo build --release --manifest-path helper/Cargo.toml",
     "test:helper": "cargo test --manifest-path helper/Cargo.toml",
-    "test:e2e": "tsx test/mv3.e2e.ts",
+    "test:e2e": "node scripts/e2e.mjs",
+    "test:e2e:mv3": "tsx test/mv3.e2e.ts",
+    "test:e2e:release": "node scripts/e2e.mjs --all --release",
     "test:smoke": "tsx test/smoke.e2e.ts",
     "test:e2e:samples": "tsx test/samples.e2e.ts",
     "screenshots": "tsx scripts/screenshots.ts"
@@ -28,6 +30,7 @@
     "@types/node": "^26.6.5",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
+    "@vitest/coverage-v8": "^2.1.9",
     "fake-indexeddb": "^6.2.8",
     "happy-dom": "^21.0.3",
     "playwright-core": "^1.64.0",
