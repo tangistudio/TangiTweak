@@ -155,10 +155,7 @@ export async function checkFolderSync(ctx: any, page: any, origin: string, check
         const lateUser = await poll(async () => ((await send({ type: "listScripts" })) as any[]).find((s) => s.meta?.name === "late/index"), (s) => !!s && !(s.typeErrors || []).length);
         check("importer saved before its library: 'Cannot find module' clears once the library exists", !!lateUser && !(lateUser.typeErrors || []).length, JSON.stringify(lateUser?.typeErrors));
     }
-    // Deleting a tweak right after other syncing can leave its data files on disk: the data poll may
-    // drop their tracking before the export removes them (a known race). Delete once things are quiet.
-    await settle(send);
-    await page.waitForTimeout(3000);
+    // right after the saves above: a poll can come before the deletion reaches the disk
     await deleteTweak(send, "Sync guinea");
     const tweakSettingsDel = await poll(() => opfsText("Sync guinea/.tweak/settings.json"), (v) => v === null);
     check("MV3 folder sync: a deleted tweak's .tweak/settings.json is removed", tweakSettingsDel === null, String(tweakSettingsDel));

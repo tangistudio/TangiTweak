@@ -122,6 +122,18 @@ describe("folder sync: received changes are not echoed back", () => {
         await sync.stop();
     });
 
+    it("a tweak deleted here takes its data folder along, also when a poll comes first", async () => {
+        const sync = await setup();
+        expect(files.has("w/.tweak/settings.json")).toBe(true);
+        await (await ss()).deleteFolder("w");
+        // the watcher or the poller reads the folder before the deletion reaches the disk
+        await sync.pollFirst();
+        await settled(sync);
+        expect(await names()).toEqual(["p/index"]);
+        expect([...files.keys()].filter((f) => f.startsWith("w/"))).toEqual([]);
+        await sync.stop();
+    });
+
     it("an external edit is only received", async () => {
         const sync = await setup();
         put("p/index.ts", "// plain edited");

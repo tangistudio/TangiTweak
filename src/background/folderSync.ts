@@ -1141,6 +1141,19 @@ async function applyDiskData(path: string, text: string | null): Promise<boolean
 }
 
 /**
+ * A data file whose tweak is gone from the extension while its scripts are
+ * still synced on disk: deleted here, not on disk (an external delete takes
+ * the script files; package.json and the data folder may stay)
+ */
+function deletedHereStillOnDisk(path: string): boolean {
+    const at = path.indexOf(`${dataFolder}/`);
+    if (at <= 0) return false;
+    const root = path.slice(0, at);
+    for (const k of known.keys()) if (k.startsWith(root) && /\.(m?[jt]sx?|cjs)$/.test(k) && !k.startsWith(`${root}${dataFolder}/`)) return true;
+    return false;
+}
+
+/**
  * data folder files on disk → storage: new and edited files apply, a deleted one resets what it held.
  * `paths`: only the data folders holding these are read (what the watcher reported), else every tweak's
  */
@@ -1188,6 +1201,9 @@ async function pollTweakData(paths?: readonly string[]): Promise<boolean> {
             if (seen.has(path)) continue;
             // a folder not read this time
             if (paths && !targetFor(path)) continue;
+            // A tweak deleted in the extension whose files are still on disk: the export removes its data
+            // files once the reconcile runs. Forgotten here (as an external delete's are), they'd stay.
+            if (!targetFor(path) && deletedHereStillOnDisk(path)) continue;
             dataSigs.delete(path);
             dataHashes.delete(path);
             dataBroken.delete(path);
@@ -1542,6 +1558,9 @@ function pollOnce(): Promise<void> {
         await pollNow();
     });
 }
+
+/** Test seam: one poll now, ahead of pending storage → disk work (as the watcher or poller may come first). */
+export const pollFirst = (): Promise<void> => pollOnce();
 
 /** scan script/data files and apply external diffs; returns `seen` when nothing changed on disk */
 async function pollFiles(): Promise<Map<string, FileSig> | undefined> {
