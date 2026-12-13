@@ -55,6 +55,18 @@ export async function checkRulesStrategy(ctx: any, mgr: any, origin: string, che
         return;
     }
 
+    // the Editor's checks (the ⚠, Problems, Monaco) run where `mgr` is the Editor (not the fake browser's stand-in)
+    const editor: boolean = await mgr.evaluate(() => !!document.querySelector("#script-list"));
+    if (editor) await rulesInEditor(mgr, send, check, t, O);
+    // the rules are applied after the save, then the errors listed
+    let listed: any;
+    for (const end = Date.now() + 8000; Date.now() < end && !listed?.ruleErrors?.length; await new Promise((r) => setTimeout(r, 100))) listed = (await send({ type: "listScripts" })).find((s: any) => s.id === "s_rules");
+    check(t("listScripts carries the per-handler rule error"), listed?.ruleErrors?.length === 1 && /^onRequest #2:/.test(listed.ruleErrors[0]), JSON.stringify(listed?.ruleErrors));
+    await rulesOnTheNetwork(ctx, mgr, send, origin, check, t, O, code, editor);
+}
+
+/** what the Editor shows about rule errors: the ⚠, the Problems view, Monaco's squiggle and F8 */
+async function rulesInEditor(mgr: any, send: (m: any) => Promise<any>, check: Check, t: (s: string) => string, O: string): Promise<void> {
     // the red ⚠ names the handler and the reason
     const indSel = '#script-list li[data-id="s_rules"] .err-ind.rules';
     await mgr.waitForSelector(indSel, { timeout: 10000 }).catch(() => {});
@@ -66,8 +78,6 @@ export async function checkRulesStrategy(ctx: any, mgr: any, origin: string, che
     const problem = await mgr.waitForFunction(() => [...document.querySelectorAll("#problems-list .pb-item.error")].some((l) => /onRequest #2: .*ctx\.method/.test(l.textContent || "") && /\[Ln 2\b/.test(l.textContent || "")), null, { timeout: 8000 }).then(() => true, () => false);
     const logged = (await logLines(mgr)).some((l) => /rules error/.test(l));
     check(t("a rules error in the Problems view at its handler's line, not in the Log"), problem && !logged, JSON.stringify({ problem, logged }));
-    const listed = (await send({ type: "listScripts" })).find((s: any) => s.id === "s_rules");
-    check(t("listScripts carries the per-handler rule error"), listed?.ruleErrors?.length === 1 && /^onRequest #2:/.test(listed.ruleErrors[0]), JSON.stringify(listed?.ruleErrors));
 
     // a URL pattern too complex for a rule: the problem points at the pattern
     // itself (line 3, where the string starts), and the editor squiggles it
@@ -96,7 +106,10 @@ export async function checkRulesStrategy(ctx: any, mgr: any, origin: string, che
     });
     check(t("Go to Next Problem (F8) lands on it"), nextProblem.line === 3 && nextProblem.column === 11 && nextProblem.shown, JSON.stringify(nextProblem));
     await deleteTweak(send, "rules complex");
+}
 
+/** the rules on the network: block, redirect, headers, captures, the Network view, disabling, size limits, tabStore */
+async function rulesOnTheNetwork(ctx: any, mgr: any, send: (m: any) => Promise<any>, origin: string, check: Check, t: (s: string) => string, O: string, code: string, editor: boolean): Promise<void> {
     const page = await ctx.newPage();
     await page.goto(`${origin}/rules-page`, { waitUntil: "domcontentloaded" });
     // rules are applied asynchronously after the save — poll until the block is live
@@ -139,8 +152,10 @@ export async function checkRulesStrategy(ctx: any, mgr: any, origin: string, che
 
     // saving a fixed script clears the error
     await saveTweak(send, "s_rules", "rules probe", code.replace(`(ctx) => (ctx.method === "POST" ? { block: true } : undefined)`, `() => ({ block: true })`));
-    const cleared = await mgr.waitForFunction(() => !document.querySelector('#script-list li[data-id="s_rules"] .err-ind'), null, { timeout: 8000 }).then(() => true, () => false);
-    check(t("saving the fixed script clears the ⚠"), cleared);
+    if (editor) {
+        const cleared = await mgr.waitForFunction(() => !document.querySelector('#script-list li[data-id="s_rules"] .err-ind'), null, { timeout: 8000 }).then(() => true, () => false);
+        check(t("saving the fixed script clears the ⚠"), cleared);
+    }
 
     // disabling the script removes its rules
     await send({ type: "setEnabled", id: "s_rules", enabled: false });
@@ -174,7 +189,8 @@ export async function checkRulesStrategy(ctx: any, mgr: any, origin: string, che
     }
     await page3.close();
     check(t("a 4-capture route with an optional group fits the regex memory limit"), q.id === "5" && q.post === "6" && q.c === "7" && q.ver === "1", JSON.stringify(q));
-    const deepErrors = (await send({ type: "listScripts" })).find((s: any) => s.id === "s_rules_deep")?.ruleErrors;
+    let deepErrors: string[] | undefined;
+    for (const end = Date.now() + 8000; Date.now() < end && (deepErrors?.length ?? 0) < 2; await new Promise((r) => setTimeout(r, 100))) deepErrors = (await send({ type: "listScripts" })).find((s: any) => s.id === "s_rules_deep")?.ruleErrors;
     check(t("an over-limit route → its handler's error says it's too complex, with the regex and its size"), deepErrors?.length === 2 && /^onRequest #2: .*too complex.*Regex: \^http.*\(\d+ chars, \d+ character classes, \d+ groups\) — use fewer groups/.test(deepErrors[0]), JSON.stringify(deepErrors));
     check(t("a route that only overflows with the redirect's captures → the error says so"), /^onRequest #3: .*9 captured for the redirect\) — it fits without captures/.test(deepErrors?.[1] ?? ""), JSON.stringify(deepErrors));
     await deleteTweak(send, "rules deep");

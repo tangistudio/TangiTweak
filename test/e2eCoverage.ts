@@ -21,6 +21,12 @@ interface ScriptCoverage {
     functions: FnCoverage[];
 }
 
+/** runs `fn`, giving up after `ms` (errors and hangs are ignored: coverage is best effort) */
+const within = (ms: number, fn: () => Promise<void>): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([fn().catch(() => {}), new Promise<void>((r) => (timer = setTimeout(r, ms)))]).finally(() => clearTimeout(timer));
+};
+
 /** `dist file → function start offset → name` of the functions that ran */
 type Ran = Map<string, Map<number, string>>;
 
@@ -40,11 +46,11 @@ export function startCoverage(opts: { ctx: any; extId: string; devtoolsPort: str
         }
     };
     const snapPage = async (page: any): Promise<void> => {
-        try {
+        await within(3000, async () => {
             const cdp = await opts.ctx.newCDPSession(page);
             add((await cdp.send("Profiler.getBestEffortCoverage")).result);
-            await cdp.detach();
-        } catch {}
+            await cdp.detach().catch(() => {});
+        });
     };
     // read each page just before it closes (its coverage goes with it)
     const watch = (page: any): void => {
@@ -67,11 +73,12 @@ export function startCoverage(opts: { ctx: any; extId: string; devtoolsPort: str
             if (!t.url().startsWith(prefix)) continue;
             // extension pages (the Editor) are read when they close; at the end, everything
             if (!all && t.type() === "page") continue;
-            try {
+            // a target that's going away (a stopped worker, an extension reload) may never answer
+            await within(3000, async () => {
                 const cdp = await t.createCDPSession();
                 add((await cdp.send("Profiler.getBestEffortCoverage")).result as ScriptCoverage[]);
-                await cdp.detach();
-            } catch {}
+                await cdp.detach().catch(() => {});
+            });
         }
     };
     let polling = Promise.resolve();
@@ -83,7 +90,7 @@ export function startCoverage(opts: { ctx: any; extId: string; devtoolsPort: str
             clearInterval(poll);
             await polling;
             await snapTargets(true);
-            await (await browser)?.disconnect();
+            await within(3000, async () => void (await (await browser)?.disconnect()));
             mkdirSync(dir, { recursive: true });
             const out = Object.fromEntries([...ran].map(([file, fns]) => [file, [...fns].map(([start, name]) => [start, name])]));
             writeFileSync(path.join(dir, `${opts.suite}-${process.pid}.json`), JSON.stringify(out));

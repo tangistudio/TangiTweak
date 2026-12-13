@@ -347,6 +347,8 @@ export class FakePage extends FakeFrame {
     }
 
     async goto(url: string, _opts?: unknown): Promise<{ status(): number; ok(): boolean; url(): string }> {
+        // the browser's own pages (chrome://extensions) aren't in the fake: a blank page stands in
+        if (/^chrome:/.test(url)) url = "about:blank";
         this.b.trace(`page ${this.tab.id} goto ${url}`);
         await this.tab.navigate(url);
         this.b.trace(`page ${this.tab.id} loaded ${url}`);

@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
- * What only the browser e2e suites run: the extension's functions that ran in
- * Chrome (test/e2eCoverage.ts) but not in the Vitest suite, by src/ file.
- * That's where the integration tests need to go first.
+ * What only Chrome runs: the extension's functions that ran in the browser
+ * e2e suites (test/e2eCoverage.ts) but neither in the unit tests nor in the
+ * fake browser (test/fakeBrowser/coverage.ts), by src/ file. That's where
+ * the integration tests need to go next.
  *
  *   node scripts/coverageReport.mjs            build with source maps, run the
- *                                              e2e suites and Vitest with
- *                                              coverage, then report
+ *                                              e2e suites (--full) and Vitest
+ *                                              with coverage, then report
  *   node scripts/coverageReport.mjs --report   report from the last run's data
  *   --e2e=<suites>                             only these e2e suites (comma-separated)
  *
@@ -21,23 +22,29 @@ import { TraceMap, originalPositionFor } from "@jridgewell/trace-mapping";
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const out = path.join(root, "coverage");
 const e2eDir = path.join(out, "e2e");
+const fakeDir = path.join(out, "fake");
 const args = process.argv.slice(2);
 const opt = (name) => args.find((a) => a.startsWith(`--${name}=`))?.split("=")[1];
 
 if (!args.includes("--report")) {
     rmSync(e2eDir, { recursive: true, force: true });
+    rmSync(fakeDir, { recursive: true, force: true });
     mkdirSync(out, { recursive: true });
     const env = { ...process.env, TT_SOURCEMAP: "1", E2E_COVERAGE: e2eDir };
     const run = (cmd, argv, extra = {}) => spawnSync(cmd, argv, { cwd: root, stdio: "inherit", env: { ...env, ...extra } });
     console.log("e2e suites with coverage…");
-    run(process.execPath, ["scripts/e2e.mjs", ...(opt("e2e") ? opt("e2e").split(",") : [])]);
-    console.log("Vitest with coverage…");
+    // --full: every block runs in Chrome too, so "ran in Chrome" is complete
+    run(process.execPath, ["scripts/e2e.mjs", "--full", ...(opt("e2e") ? opt("e2e").split(",") : [])]);
+    console.log("Vitest with coverage (unit tests, and the fake browser's bundles)…");
     run(process.execPath, ["node_modules/vitest/vitest.mjs", "run", "--coverage", "--coverage.provider=v8", "--coverage.reporter=json", "--coverage.include=src/**", `--coverage.reportsDirectory=${path.join(out, "unit")}`], {
         NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --no-experimental-webstorage`.trim(),
+        FAKE_BROWSER_COVERAGE: fakeDir,
+        // the e2e run's source-mapped build is the one to measure
+        FAKE_BROWSER_NO_BUILD: "1",
     });
 }
 
-// ---- Vitest: the lines its functions start on, per src/ file, that ran ----
+// ---- Vitest unit tests: the lines their functions start on, per src/ file, that ran ----
 const unitFile = path.join(out, "unit/coverage-final.json");
 if (!existsSync(unitFile)) throw new Error(`no Vitest coverage at ${unitFile}`);
 const unitRan = new Map();
@@ -57,7 +64,7 @@ for (const [abs, fc] of Object.entries(JSON.parse(readFileSync(unitFile, "utf8")
     unitAll.set(rel, all);
 }
 
-// ---- e2e: map each function that ran to its src/ file and line ----
+// ---- Chrome and the fake browser: each function that ran, mapped to its src/ file and line ----
 const dist = path.join(root, "dist-chrome");
 const maps = new Map();
 const lineStarts = new Map();
@@ -84,57 +91,76 @@ const positionOf = (file, offset) => {
     return { line: lo + 1, column: offset - starts[lo] };
 };
 
-const e2eRan = new Map(); // src file → Map(line → name)
-const files = existsSync(e2eDir) ? readdirSync(e2eDir).filter((f) => f.endsWith(".json")) : [];
-if (!files.length) throw new Error(`no e2e coverage in ${e2eDir}`);
-let unmapped = 0;
-for (const f of files) {
-    for (const [bundle, fns] of Object.entries(JSON.parse(readFileSync(path.join(e2eDir, f), "utf8")))) {
-        if (!existsSync(path.join(dist, bundle))) continue;
-        const map = mapOf(bundle);
-        if (!map) {
-            unmapped += fns.length;
-            continue;
-        }
-        for (const [offset, name] of fns) {
-            const pos = originalPositionFor(map, positionOf(bundle, offset));
-            if (!pos.source || pos.line == null) continue;
-            const src = path.relative(root, path.resolve(path.dirname(path.join(dist, bundle)), pos.source));
-            if (!src.startsWith("src/")) continue;
-            let lines = e2eRan.get(src);
-            if (!lines) e2eRan.set(src, (lines = new Map()));
-            if (!lines.has(pos.line)) lines.set(pos.line, name || "(anonymous)");
+/** src file → Map(line → name) of what ran, from a folder of `{ bundle: [[offset, name]] }` files */
+function ranIn(dir, what) {
+    const ran = new Map();
+    const files = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith(".json")) : [];
+    if (!files.length) throw new Error(`no ${what} coverage in ${dir}`);
+    let unmapped = 0;
+    for (const f of files) {
+        for (const [bundle, fns] of Object.entries(JSON.parse(readFileSync(path.join(dir, f), "utf8")))) {
+            if (!existsSync(path.join(dist, bundle))) continue;
+            const map = mapOf(bundle);
+            if (!map) {
+                unmapped += fns.length;
+                continue;
+            }
+            for (const [offset, name] of fns) {
+                const pos = originalPositionFor(map, positionOf(bundle, offset));
+                if (!pos.source || pos.line == null) continue;
+                const src = path.relative(root, path.resolve(path.dirname(path.join(dist, bundle)), pos.source));
+                if (!src.startsWith("src/")) continue;
+                let lines = ran.get(src);
+                if (!lines) ran.set(src, (lines = new Map()));
+                if (!lines.has(pos.line)) lines.set(pos.line, name || "(anonymous)");
+            }
         }
     }
+    if (unmapped) console.log(`(${what}: ${unmapped} functions in bundles without a source map were skipped: build with TT_SOURCEMAP=1)`);
+    return ran;
 }
+const e2eRan = ranIn(e2eDir, "e2e");
+const fakeRan = ranIn(fakeDir, "fake browser");
 
 // ---- report ----
 const rows = [];
-let e2eTotal = 0;
-let onlyTotal = 0;
+const total = { chrome: 0, unitOnly: 0, fake: 0, only: 0 };
 for (const [src, lines] of e2eRan) {
-    const ran = unitRan.get(src) ?? new Set();
-    const only = [...lines].filter(([line]) => !ran.has(line));
-    e2eTotal += lines.size;
-    onlyTotal += only.length;
-    if (only.length) rows.push({ src, e2e: lines.size, only: only.length, untested: !unitAll.has(src) || !ran.size, fns: only.sort((a, b) => a[0] - b[0]).map(([line, name]) => `${name}:${line}`) });
+    const unit = unitRan.get(src) ?? new Set();
+    const fake = fakeRan.get(src) ?? new Map();
+    const notUnit = [...lines].filter(([line]) => !unit.has(line));
+    const only = notUnit.filter(([line]) => !fake.has(line));
+    total.chrome += lines.size;
+    total.unitOnly += notUnit.length;
+    total.fake += notUnit.length - only.length;
+    total.only += only.length;
+    if (notUnit.length)
+        rows.push({
+            src,
+            chrome: lines.size,
+            notUnit: notUnit.length,
+            fake: notUnit.length - only.length,
+            only: only.length,
+            untested: !unitAll.has(src) || !unit.size,
+            fns: only.sort((a, b) => a[0] - b[0]).map(([line, name]) => `${name}:${line}`),
+        });
 }
-rows.sort((a, b) => b.only - a.only);
+rows.sort((a, b) => b.only - a.only || b.notUnit - a.notUnit);
+const pct = (n) => `${Math.round((n / Math.max(1, total.chrome)) * 100)}%`;
 const md = [
-    `# Code only the browser e2e suites run`,
+    `# Code only Chrome runs`,
     ``,
-    `${e2eTotal} functions ran in Chrome; ${onlyTotal} of them (${Math.round((onlyTotal / Math.max(1, e2eTotal)) * 100)}%) never run in the Vitest suite, in ${rows.length} files.`,
-    `"no unit coverage": the Vitest suite runs none of that file's functions.`,
+    `${total.chrome} functions ran in the browser e2e suites. ${total.unitOnly} of them (${pct(total.unitOnly)}) never run in the unit tests; the fake browser runs ${total.fake} of those, so ${total.only} (${pct(total.only)}) run only in Chrome.`,
+    `"no unit coverage": the unit tests run none of that file's functions.`,
     ``,
-    `| file | e2e-only functions | of those that ran in Chrome | |`,
-    `|---|---:|---:|---|`,
-    ...rows.map((r) => `| ${r.src} | ${r.only} | ${r.e2e} | ${r.untested ? "no unit coverage" : ""} |`),
+    `| file | only in Chrome | not in unit tests | fake browser runs | ran in Chrome | |`,
+    `|---|---:|---:|---:|---:|---|`,
+    ...rows.filter((r) => r.only || r.fake).map((r) => `| ${r.src} | ${r.only} | ${r.notUnit} | ${r.fake} | ${r.chrome} | ${r.untested ? "no unit coverage" : ""} |`),
     ``,
-    `## Functions`,
+    `## Functions only Chrome runs`,
     ``,
-    ...rows.flatMap((r) => [`### ${r.src}`, "", r.fns.join(", "), ""]),
+    ...rows.filter((r) => r.only).flatMap((r) => [`### ${r.src}`, "", r.fns.join(", "), ""]),
 ].join("\n");
 writeFileSync(path.join(out, "e2e-only.md"), md);
 writeFileSync(path.join(out, "e2e-only.json"), JSON.stringify(rows, null, 2));
 console.log(md.split("\n## Functions")[0]);
-if (unmapped) console.log(`\n(${unmapped} functions in bundles without a source map were skipped: build with TT_SOURCEMAP=1)`);

@@ -32,9 +32,12 @@ import HTMLIFrameElement from "happy-dom/lib/nodes/html-iframe-element/HTMLIFram
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { FakeEvent, StorageData, setListenerErrorHandler, type StorageChanges } from "./events";
 import { FakeMessageChannel, FakePort, closeChannels, installPostMessage, jsonCopy, later, link, targetOf, viewOf } from "./ports";
-import { matchesScript } from "./match";
+import { matchesPattern, matchesScript } from "./match";
+import { applyHeaderOps, decide, type DnrDecision, type ResourceType } from "./dnr";
 import { makeChrome } from "./chromeApi";
 import { cloneInto, jsonInto, realmOf, type Realm } from "./realm";
+import { coverageDist, coverageSnapshot, coverageWrite, noteScript } from "./coverage";
+import { MemoryFs, keepHandlesInClones, observerClass } from "./fileSystem";
 
 const ROOT = path.resolve(new URL("../..", import.meta.url).pathname);
 /** Chrome on a Mac (the extension reads the platform for Mod = ⌘) */
@@ -88,6 +91,7 @@ function callerWindow(): any {
 // compiled once per process: V8's code cache keyed by the source
 const codeCache = new Map<string, Buffer>();
 function script(code: string, filename: string): vm.Script {
+    noteScript(filename, code);
     const cachedData = codeCache.get(code);
     const s = new vm.Script(code, { filename, cachedData });
     if (!cachedData && code.length > 50_000) codeCache.set(code, s.createCachedData());
@@ -128,9 +132,12 @@ function opened(b: FakeBrowser): void {
         process.removeAllListeners("uncaughtException").on("uncaughtException", onException);
     }
     open.add(b);
+    keepHandlesInClones(true);
 }
 function closed(b: FakeBrowser): void {
-    if (!open.delete(b) || open.size || !saved) return;
+    if (!open.delete(b)) return;
+    keepHandlesInClones(false);
+    if (open.size || !saved) return;
     process.off("unhandledRejection", onRejection).off("uncaughtException", onException);
     for (const l of saved.rejection) process.on("unhandledRejection", l as any);
     for (const l of saved.exception) process.on("uncaughtException", l as any);
@@ -195,6 +202,26 @@ export interface WebReply {
     headers?: Record<string, string>;
     body?: string | Uint8Array;
 }
+/** a request on the network (what webRequest and declarativeNetRequest see) */
+export interface NetRequest {
+    url: string;
+    method: string;
+    headers: Record<string, string>;
+    body?: string;
+    type: ResourceType;
+    tabId: number;
+    frameId: number;
+    parentFrameId: number;
+    documentId?: string;
+    initiator?: string;
+}
+export interface NetResult {
+    reply: WebReply;
+    /** where it ended (after the rules' redirects) */
+    url: string;
+    redirected: boolean;
+}
+
 /** answers a request; undefined → 404. Script loads (`<script src>`) need an answer without awaiting */
 export type WebHandler = (req: WebRequest) => WebReply | undefined | Promise<WebReply | undefined>;
 
@@ -211,6 +238,8 @@ export class Context {
     readonly ports = new Set<FakePort>();
     readonly events = new Map<string, FakeEvent>();
     readonly timers = new Set<any>();
+    /** chrome.webRequest listeners: event → each listener with its filter and extra info options */
+    readonly webRequestListeners = new Map<string, { fn: (d: any) => void; filter: any; extra: string[] }[]>();
     private readonly deathWatch = new Set<() => void>();
     lastError: { message: string } | undefined;
     lastErrorChecked = false;
@@ -461,6 +490,8 @@ export class FakeBrowser {
     readonly tabs = new Map<number, Tab>();
     readonly storage: { local: StorageData; session: StorageData; sync: StorageData };
     readonly idb = new IDBFactory();
+    /** the extension's origin-private file system (OPFS): the worker's and its pages' navigator.storage.getDirectory() */
+    readonly fs = new MemoryFs();
     readonly userScripts = new Map<string, UserScriptReg>();
     readonly worldConfigs = new Map<string, any>();
     readonly sessionRules: any[] = [];
@@ -469,6 +500,13 @@ export class FakeBrowser {
     /** chrome.permissions.request: the user accepts */
     acceptPermissionRequests = true;
     private readonly pending = new Set<Promise<unknown>>();
+    private requestSeq = 0;
+    /** windows that have their document (a navigation's request comes from one that doesn't yet) */
+    private readonly committed = new WeakSet<object>();
+    /** the worker registered webRequest listeners: a request wakes it, as in Chrome */
+    workerHadWebRequest = false;
+    /** what the rules decided for each request (newest last): for tests and debugging */
+    readonly ruleMatches: { url: string; tabId: number; decision: DnrDecision }[] = [];
     readonly badge = new Map<number | "all", { text: string; color?: string; title?: string }>();
     readonly alarms = new Map<string, { name: string; scheduledTime: number; periodInMinutes?: number; timer: any }>();
     readonly granted: Set<string>;
@@ -524,6 +562,7 @@ export class FakeBrowser {
             },
         });
         owners.set(this.happy, this);
+        coverageDist(this.dist);
         opened(this);
     }
 
@@ -548,56 +587,187 @@ export class FakeBrowser {
         return this.files.get(rel);
     }
 
-    private where(win: any): { tabId: number; frameId: number } {
-        const doc = this.frameDocs.get(this.frameOf(win));
-        return doc ? { tabId: doc.tab.id, frameId: doc.frameId } : { tabId: -1, frameId: -1 };
+    /** a request's tab and frame (a navigation's: the frame it loads into, no document yet) */
+    private where(win: any, navigation: boolean): Omit<NetRequest, "url" | "method" | "headers" | "type" | "body"> {
+        let frame: any;
+        try {
+            frame = this.frameOf(win);
+        } catch {}
+        const tab = frame && this.tabOfPage(frame.page);
+        if (!tab) return { tabId: -1, frameId: -1, parentFrameId: -1, initiator: this.origin };
+        const doc = navigation ? undefined : this.frameDocs.get(frame);
+        return {
+            tabId: tab.id,
+            frameId: this.frameId(frame),
+            parentFrameId: frame.parentFrame ? this.frameId(frame.parentFrame) : -1,
+            documentId: doc?.documentId,
+            initiator: navigation ? undefined : this.originOf(win),
+        };
     }
 
-    private requestOf(request: any, win: any, body?: string): WebRequest {
-        return { url: new URL(request.url), method: request.method, headers: Object.fromEntries(request.headers), body, ...this.where(win) };
+    /** a window's request as the network sees it */
+    private netRequestOf(request: any, win: any, sync: boolean, body?: string): NetRequest {
+        // a navigation's request comes from the window it loads into, before that window has a document
+        const navigation = !sync && !this.committed.has(win) && request.url.split("#")[0] === String(win.location.href).split("#")[0];
+        let type: ResourceType = sync ? "script" : "xmlhttprequest";
+        if (navigation) {
+            let frame: any;
+            try {
+                frame = this.frameOf(win);
+            } catch {}
+            type = frame?.parentFrame ? "sub_frame" : "main_frame";
+        }
+        return { url: request.url, method: request.method, headers: Object.fromEntries(request.headers), body, type, ...this.where(win, navigation) };
+    }
+
+    /** an extension file, or undefined for a web URL */
+    private extensionFile(url: string): { status: number; headers: Record<string, string>; body: Buffer | null } | undefined {
+        if (!url.startsWith(this.origin + "/")) return undefined;
+        const p = new URL(url).pathname;
+        const f = this.file(p);
+        return { status: f ? 200 : 404, headers: { "content-type": MIME[path.extname(p)] ?? "application/octet-stream" }, body: f ?? null };
     }
 
     private async answerAsync(request: any, win: any): Promise<any> {
-        if (request.url.startsWith(this.origin + "/")) {
-            const f = this.file(new URL(request.url).pathname);
-            return new win.Response(f ?? "", { status: f ? 200 : 404, headers: { "content-type": MIME[path.extname(new URL(request.url).pathname)] ?? "application/octet-stream" } });
-        }
+        const ext = this.extensionFile(request.url);
+        if (ext) return new win.Response(ext.body ?? "", { status: ext.status, headers: ext.headers });
         if (!/^https?:/.test(request.url)) return undefined;
         const body = request.body ? await request.text().catch(() => undefined) : undefined;
-        const reply = await this.ask(this.requestOf(request, win, body));
-        return new win.Response(reply.body ?? "", { status: reply.status ?? 200, headers: reply.headers ?? {} });
+        let res: NetResult;
+        try {
+            res = await this.network(this.netRequestOf(request, win, false, body), false);
+        } catch (e: any) {
+            throw new win.TypeError(e?.message ?? "Failed to fetch");
+        }
+        const out = new win.Response(res.reply.body ?? "", { status: res.reply.status ?? 200, headers: res.reply.headers ?? {} });
+        out.url = res.url;
+        out.redirected = res.redirected;
+        return out;
     }
 
     private answerSync(request: any, win: any): any {
-        const respond = (status: number, headers: Record<string, string>, body: Buffer | null) => ({ status, statusText: status === 200 ? "OK" : "", ok: status < 300, url: request.url, redirected: false, headers: new win.Headers(headers), body });
-        if (request.url.startsWith(this.origin + "/")) {
-            const f = this.file(new URL(request.url).pathname);
-            return respond(f ? 200 : 404, { "content-type": MIME[path.extname(new URL(request.url).pathname)] ?? "application/octet-stream" }, f ?? null);
-        }
+        const respond = (status: number, headers: Record<string, string>, body: Buffer | null, url = request.url, redirected = false) => ({ status, statusText: status === 200 ? "OK" : "", ok: status >= 200 && status < 300, url, redirected, headers: new win.Headers(headers), body });
+        const ext = this.extensionFile(request.url);
+        if (ext) return respond(ext.status, ext.headers, ext.body);
         if (!/^https?:/.test(request.url)) return undefined;
-        const reply = this.web(this.requestOf(request, win));
-        if (reply && typeof (reply as any).then === "function") throw new Error(`fake browser: answer ${request.url} without awaiting (a script load is synchronous)`);
-        const r = (reply as WebReply | undefined) ?? { status: 404, body: "" };
-        return respond(r.status ?? 200, r.headers ?? {}, Buffer.from(r.body ?? ""));
+        let res: NetResult;
+        try {
+            res = this.network(this.netRequestOf(request, win, true), true) as NetResult;
+        } catch {
+            // a blocked script: a network error, as an empty failed load
+            return respond(0, {}, null);
+        }
+        return respond(res.reply.status ?? 200, res.reply.headers ?? {}, Buffer.from(res.reply.body ?? ""), res.url, res.redirected);
     }
 
-    private async ask(req: WebRequest): Promise<WebReply> {
-        return (await this.web(req)) ?? { status: 404, headers: { "content-type": "text/plain" }, body: "not found" };
+    /**
+     * A request through the network: webRequest events, the extension's
+     * declarativeNetRequest rules (block, redirect, header changes), the web.
+     * `sync`: the web must answer without awaiting (a `<script src>` load).
+     */
+    network(req: NetRequest, sync: true): NetResult;
+    network(req: NetRequest, sync: false): Promise<NetResult>;
+    network(req: NetRequest, sync: boolean): NetResult | Promise<NetResult> {
+        const requestId = String(++this.requestSeq);
+        let r = req;
+        let redirected = false;
+        let d: DnrDecision;
+        for (let hops = 0; ; hops++) {
+            this.webRequest("onBeforeRequest", r, requestId);
+            d = decide([...this.sessionRules, ...this.dynamicRules], { url: r.url, method: r.method, type: r.type, tabId: r.tabId, initiator: r.initiator }, this.origin);
+            this.ruleMatches.push({ url: r.url, tabId: r.tabId, decision: d });
+            if (d.block) {
+                this.webRequest("onErrorOccurred", r, requestId, { error: "net::ERR_BLOCKED_BY_CLIENT" });
+                throw new TypeError("Failed to fetch");
+            }
+            if (d.redirect && d.redirect !== r.url && hops < 10) {
+                this.webRequest("onBeforeRedirect", r, requestId, { redirectUrl: d.redirect, statusCode: 307, statusLine: "HTTP/1.1 307 Internal Redirect" });
+                r = { ...r, url: d.redirect };
+                redirected = true;
+                continue;
+            }
+            break;
+        }
+        const headers = applyHeaderOps(Object.fromEntries(Object.entries(r.headers).map(([k, v]) => [k.toLowerCase(), v])), d.requestHeaders);
+        this.webRequest("onBeforeSendHeaders", r, requestId, { requestHeaders: headers });
+        this.webRequest("onSendHeaders", r, requestId, { requestHeaders: headers });
+        const web: WebRequest = { url: new URL(r.url), method: r.method, headers, body: r.body, tabId: r.tabId, frameId: r.frameId };
+        const done = (reply: WebReply | undefined): NetResult => {
+            const got = reply ?? { status: 404, headers: { "content-type": "text/plain" }, body: "not found" };
+            const out = { ...got, headers: applyHeaderOps(Object.fromEntries(Object.entries(got.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])), d.responseHeaders) };
+            const status = out.status ?? 200;
+            const info = { statusCode: status, statusLine: `HTTP/1.1 ${status}`, responseHeaders: out.headers };
+            this.webRequest("onHeadersReceived", r, requestId, info);
+            this.webRequest("onResponseStarted", r, requestId, info);
+            this.webRequest("onCompleted", r, requestId, info);
+            return { reply: out, url: r.url, redirected };
+        };
+        const reply = this.web(web);
+        if (sync) {
+            if (reply && typeof (reply as any).then === "function") throw new Error(`fake browser: answer ${r.url} without awaiting (a script load is synchronous)`);
+            return done(reply as WebReply | undefined);
+        }
+        return Promise.resolve(reply).then(done);
     }
 
-    /** `fetch` for the worker: the extension's files, and the web */
+    /** dispatches a webRequest event to the listeners whose filter takes it (a task later; the worker wakes for it) */
+    private webRequest(name: string, r: NetRequest, requestId: string, extra: Record<string, unknown> = {}): void {
+        const listening = [...this.contexts].some((c) => c.alive && c.webRequestListeners.get(name)?.length);
+        if (!listening && !this.worker?.alive && this.workerHadWebRequest) this.ensureWorker();
+        const details: any = {
+            requestId,
+            url: r.url,
+            method: r.method,
+            frameId: r.frameId,
+            parentFrameId: r.parentFrameId,
+            tabId: r.tabId,
+            type: r.type,
+            timeStamp: Date.now(),
+            ...(r.initiator ? { initiator: r.initiator } : {}),
+            ...(r.documentId ? { documentId: r.documentId, documentLifecycle: "active" } : {}),
+            ...(r.frameId >= 0 ? { frameType: r.frameId === 0 ? "outermost_frame" : "sub_frame" } : {}),
+            ...extra,
+        };
+        const headerList = (h: unknown) => Object.entries((h ?? {}) as Record<string, string>).map(([name, value]) => ({ name, value }));
+        later(() => {
+            for (const c of [...this.contexts]) {
+                if (!c.alive) continue;
+                for (const l of c.webRequestListeners.get(name) ?? []) {
+                    const f = l.filter ?? {};
+                    if (f.urls && !f.urls.some((p: string) => matchesPattern(p, r.url))) continue;
+                    if (f.types && !f.types.includes(r.type)) continue;
+                    if (f.tabId !== undefined && f.tabId !== r.tabId) continue;
+                    const d = { ...details };
+                    if (!l.extra.includes("requestHeaders")) delete d.requestHeaders;
+                    else d.requestHeaders = headerList(d.requestHeaders);
+                    if (!l.extra.includes("responseHeaders")) delete d.responseHeaders;
+                    else d.responseHeaders = headerList(d.responseHeaders);
+                    if (name === "onBeforeRequest" && l.extra.includes("requestBody") && r.body != null) d.requestBody = { raw: [{ bytes: new TextEncoder().encode(r.body).buffer }] };
+                    try {
+                        l.fn(c.own(d));
+                    } catch (e) {
+                        this.reportError(c, e);
+                    }
+                }
+            }
+        });
+    }
+
+    /** `fetch` for the worker: the extension's files, and the web (through the extension's rules, as tab -1) */
     workerFetch = async (input: any, init?: any): Promise<Response> => {
         const req = new Request(input, init);
-        if (req.url.startsWith(this.origin + "/")) {
-            const p = new URL(req.url).pathname;
-            const f = this.file(p);
-            if (!f) throw new TypeError("Failed to fetch");
-            return new Response(f as any, { headers: { "content-type": MIME[path.extname(p)] ?? "application/octet-stream" } });
+        const ext = this.extensionFile(req.url);
+        if (ext) {
+            if (ext.status === 404) throw new TypeError("Failed to fetch");
+            return new Response(ext.body as any, { headers: ext.headers });
         }
         if (!/^https?:/.test(req.url)) throw new TypeError("Failed to fetch");
         const body = req.body ? await req.text() : undefined;
-        const reply = await this.ask({ url: new URL(req.url), method: req.method, headers: Object.fromEntries(req.headers), body, tabId: -1, frameId: -1 });
-        return new Response((reply.body ?? "") as any, { status: reply.status ?? 200, headers: reply.headers ?? {} });
+        const res = await this.network({ url: req.url, method: req.method, headers: Object.fromEntries(req.headers), body, type: "xmlhttprequest", tabId: -1, frameId: -1, parentFrameId: -1, initiator: this.origin }, false);
+        const out = new Response((res.reply.body ?? "") as any, { status: res.reply.status ?? 200, headers: res.reply.headers ?? {} });
+        Object.defineProperty(out, "url", { value: res.url });
+        Object.defineProperty(out, "redirected", { value: res.redirected });
+        return out;
     };
 
     // ---- contexts and messaging ----
@@ -794,6 +964,7 @@ export class FakeBrowser {
     /** stops the worker (Chrome reaping an idle one): its ports disconnect, its timers stop, its memory is gone */
     stopWorker(): void {
         this.trace("worker stops");
+        void coverageSnapshot();
         this.worker?.destroy();
         this.worker = undefined;
     }
@@ -850,7 +1021,7 @@ export class FakeBrowser {
             btoa,
             indexedDB: this.idb,
             IDBKeyRange,
-            navigator: { userAgent: CHROME_UA, platform: "MacIntel", language: "en-US", languages: ["en-US"], hardwareConcurrency: 8, onLine: true, storage: { estimate: async () => ({ usage: 0, quota: 1e10 }), persisted: async () => true } },
+            navigator: { userAgent: CHROME_UA, platform: "MacIntel", language: "en-US", languages: ["en-US"], hardwareConcurrency: 8, onLine: true, storage: this.storageManager() },
             location: new ChromeURL(ctx.url),
             addEventListener: self.addEventListener.bind(self),
             removeEventListener: self.removeEventListener.bind(self),
@@ -861,6 +1032,11 @@ export class FakeBrowser {
         };
         g.self = g;
         return g;
+    }
+
+    /** navigator.storage for the extension's worker and pages */
+    private storageManager(): unknown {
+        return { estimate: async () => ({ usage: 0, quota: 1e10 }), persisted: async () => true, persist: async () => true, getDirectory: async () => this.fs.rootHandle() };
     }
 
     // ---- pages ----
@@ -994,6 +1170,7 @@ export class FakeBrowser {
     /** a new document in a frame (navigation.beforeContentCallback): Chrome's document_start */
     onWindow(win: any): void {
         windowId(win);
+        this.committed.add(win);
         installPostMessage(win, callerWindow, this.originOf);
         win.MessageChannel = FakeMessageChannel;
         // web APIs Chrome has and happy-dom doesn't
@@ -1066,6 +1243,8 @@ export class FakeBrowser {
         win.chrome = ctx.chrome;
         win.indexedDB = this.idb;
         win.IDBKeyRange = IDBKeyRange;
+        Object.defineProperty(win.navigator, "storage", { configurable: true, value: this.storageManager() });
+        win.FileSystemObserver = observerClass(this.fs);
         if (isOffscreen) this.offscreen!.ctx = ctx;
         this.framePages.set(frame, ctx);
     }
@@ -1167,6 +1346,7 @@ export class FakeBrowser {
     async closeTab(tabId: number): Promise<void> {
         const tab = this.tabs.get(tabId);
         if (!tab) return;
+        await coverageSnapshot();
         for (const d of tab.docs) {
             d.destroy();
             this.docs.delete(d);
@@ -1250,6 +1430,8 @@ export class FakeBrowser {
     }
 
     async close(): Promise<void> {
+        await coverageSnapshot();
+        coverageWrite();
         for (const c of [...this.contexts]) c.destroy();
         for (const d of this.docs) d.destroy();
         for (const a of this.alarms.values()) clearTimeout(a.timer);

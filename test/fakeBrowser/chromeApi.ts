@@ -12,6 +12,8 @@ import type { Context, FakeBrowser, UserScriptReg } from "./browser";
 import type { StorageData } from "./events";
 import { jsonCopy, later } from "./ports";
 import { matchesPattern } from "./match";
+import { RE2JS } from "re2js";
+import { regexCost } from "../../src/shared/dnrRules";
 
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
@@ -369,7 +371,7 @@ export function makeChrome(b: FakeBrowser, ctx: Context): any {
         updateSessionRules: session.update,
         getDynamicRules: dynamic.get,
         updateDynamicRules: dynamic.update,
-        isRegexSupported: (_r: any, cb?: unknown) => call(cb, () => ({ isSupported: true })),
+        isRegexSupported: (r: any, cb?: unknown) => call(cb, () => regexSupport(r?.regex ?? "", !!r?.requireCapturing)),
         getAvailableStaticRuleCount: (cb?: unknown) => call(cb, () => 30000),
         getEnabledRulesets: (cb?: unknown) => call(cb, () => []),
         updateEnabledRulesets: (_o: any, cb?: unknown) => call(cb, () => undefined),
@@ -378,7 +380,28 @@ export function makeChrome(b: FakeBrowser, ctx: Context): any {
         onRuleMatchedDebug: ev("declarativeNetRequest.onRuleMatchedDebug"),
     };
 
-    const webRequestEvent = (name: string) => ev(`webRequest.${name}`);
+    // listeners keep their filter (urls, types, tabId) and extra info options (requestHeaders…)
+    const webRequestEvent = (name: string) => {
+        const list = () => {
+            let l = ctx.webRequestListeners.get(name);
+            if (!l) ctx.webRequestListeners.set(name, (l = []));
+            return l;
+        };
+        return {
+            addListener: (fn: (d: any) => void, filter?: any, extra?: string[]) => {
+                if (list().some((l) => l.fn === fn)) return;
+                list().push({ fn, filter, extra: extra ?? [] });
+                if (ctx.kind === "background") b.workerHadWebRequest = true;
+            },
+            removeListener: (fn: (d: any) => void) => {
+                const l = list();
+                const i = l.findIndex((x) => x.fn === fn);
+                if (i >= 0) l.splice(i, 1);
+            },
+            hasListener: (fn: (d: any) => void) => list().some((l) => l.fn === fn),
+            hasListeners: () => list().length > 0,
+        };
+    };
     chrome.webRequest = Object.fromEntries(
         ["onBeforeRequest", "onBeforeSendHeaders", "onSendHeaders", "onHeadersReceived", "onAuthRequired", "onResponseStarted", "onBeforeRedirect", "onCompleted", "onErrorOccurred", "onActionIgnored"].map((n) => [n, webRequestEvent(n)])
     );
@@ -431,4 +454,24 @@ function contextsMatching(b: FakeBrowser, filter: { contextTypes?: string[]; doc
         out.push({ contextType, contextId: String(c.id), tabId: c.tab?.id ?? -1, windowId: c.tab ? 1 : -1, frameId: c.tab ? 0 : -1, documentUrl: c.kind === "background" ? undefined : c.url, documentOrigin: c.kind === "background" ? undefined : b.origin, incognito: false });
     }
     return out;
+}
+
+/**
+ * chrome.declarativeNetRequest.isRegexSupported: RE2's syntax (re2js, a port
+ * of the engine Chrome uses), then Chrome's 2 KB compiled-size limit as the
+ * testing package estimates it (character classes, plus captures when the
+ * rule needs them: src/shared/dnrRules.ts regexCost). The limit sits where
+ * Chrome draws it for the rules suite's routes: 12 fits, 19 doesn't.
+ */
+export const REGEX_COST_LIMIT = 15;
+function regexSupport(regex: string, requireCapturing: boolean): { isSupported: boolean; reason?: string } {
+    try {
+        RE2JS.compile(regex);
+    } catch {
+        return { isSupported: false, reason: "syntaxError" };
+    }
+    const { classes, captures } = regexCost(regex);
+    const cost = classes + (requireCapturing ? captures : 0);
+    if (process.env.FAKE_BROWSER_TRACE) console.log(`[trace regex] cost ${cost} (${classes} classes, ${captures} captures${requireCapturing ? ", capturing" : ""}) ${regex.slice(0, 80)}`);
+    return cost > REGEX_COST_LIMIT ? { isSupported: false, reason: "memoryLimitExceeded" } : { isSupported: true };
 }
