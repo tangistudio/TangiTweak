@@ -111,8 +111,12 @@ await runMv3(async ({ ctx, extId, ORIGIN, check }) => {
     await opfsWrite("while-asleep/package.json", bundlePkg("while-asleep"));
     await opfsWrite("while-asleep/index.ts", 'import { tweak } from "tangitweak"; tweak.onRequest({ url: "*://asleep.invalid/*", strategy: "page" }, () => {});\n');
     await fPage.evaluate(() => new Promise((r) => chrome.runtime.sendMessage({ type: "folderSyncStatus" }, r))); // wakes the SW
-    await fPage.waitForTimeout(2500);
-    const flist2 = await fPage.evaluate(() => new Promise((r) => chrome.runtime.sendMessage({ type: "listScripts" }, r)));
+    // the restarted worker's poller picks it up (later with suites side by side)
+    let flist2: any[] = [];
+    for (const end = Date.now() + 10_000; Date.now() < end && !flist2.some((s) => s.meta?.name === "while-asleep/index"); ) {
+        await fPage.waitForTimeout(500);
+        flist2 = (await fPage.evaluate(() => new Promise((r) => chrome.runtime.sendMessage({ type: "listScripts" }, r)))) as any[];
+    }
     check("MV3 folder sync: file copied in while the SW was stopped is imported after restart", (flist2 as any[]).some((s) => s.meta?.name === "while-asleep/index"), JSON.stringify((flist2 as any[]).map((s) => s.meta?.name)));
     await checkPageCodeAfterWorkerStop(ctx, fSend, ORIGIN, check, async () => {
         await swCdp.send("ServiceWorker.stopAllWorkers");

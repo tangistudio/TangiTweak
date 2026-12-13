@@ -6,11 +6,27 @@
 npm install
 npm run build        # bundle to dist-chrome/ (Chrome) and dist-firefox/
 npm run watch        # rebuild on change
-npm test             # vitest unit tests
+npm test             # vitest: unit tests and the fake-browser tests (~35 s)
 npm run typecheck
-npm run test:e2e     # the main browser e2e suite (test/mv3.e2e.ts, see below)
+npm run test:e2e     # the browser e2e suites in Chromium, 4 at a time (~1 min)
+npm run test:e2e:release  # everything, as before a release (see below)
 npm run test:smoke   # the same few checks on Chrome and Firefox (test/smoke.e2e.ts)
+npm run coverage:e2e # what only the browser runs: coverage/e2e-only.md
 ```
+
+Tests come in three tiers, cheapest first:
+
+| tier | where | what it runs | cost |
+|---|---|---|---|
+| unit | `test/*.test.ts(x)` | modules from `src/`, a hand-made `chrome` mock where needed | ms per test |
+| fake browser | `test/fakeBrowser*.test.ts` | the built `dist-chrome/` in an in-process Chrome: worker, offscreen sandbox, content scripts, user script worlds, pages (happy-dom) | ~0.3 s to launch, ~30 ms a tab |
+| browser e2e | `test/*.e2e.ts` | the built extension in Chromium: the Editor, layout, the debugger | seconds per check, a Chromium per suite |
+
+A behavior that crosses contexts (a save reaching an open page, a store
+synced between worlds, a shortcut in a cross-origin iframe) belongs in the
+fake browser. Keep the e2e suites for what needs Chrome itself: the Editor
+(Monaco, the panels), clicks by position, the `cdp` strategy, Chrome's own
+worker lifecycle.
 
 Unit tests run the background as it ships, with one stand-in: the sandbox
 (`src/background/sandboxCore.ts`, the only context that may eval) runs
@@ -18,6 +34,45 @@ in-process (`test/inProcessSandbox.ts`, loaded by `test/setup.ts`) instead of
 in an iframe. `src/background/sandboxLink.ts` is the one seam between the
 background and its sandbox, so compiles, handler calls, store traffic and
 the sandbox's reverse calls take the same path as in the browser.
+
+### The fake browser
+
+`test/fakeBrowser/` runs the bundles the way Chrome wires them, so a test
+drives the extension end to end without a browser. The tests build
+`dist-chrome/` first when `src/` is newer. A test:
+
+```ts
+const b = await FakeBrowser.launch({ userScripts: "on", web: ({ url }) => ({ body: `<h1>${url.pathname}</h1>`, headers: { "content-type": "text/html" } }) });
+const editor = b.extensionClient(); // messages the worker as the Editor does
+await saveTweak(editor.send, "s_hot", "hot", code); // compiled in the offscreen sandbox
+const tab = await b.openTab("http://site.test/hot"); // hook.js, bridge.js, user scripts at document_start
+tab.document.documentElement.dataset; // what onSite / onPage code did
+await tab.fetch("/api/items"); // through the hook, as the page's own fetch
+b.stopWorker(); // Chrome reaping the worker; the next message starts it again
+```
+
+The e2e suites' check blocks (`test/overlayE2e.ts` and friends) run in it
+unchanged: `test/fakeBrowser/playwright.ts` is the part of Playwright they
+use, and `test/fakeBrowser/nodeRoutes.ts` serves the suites' test server
+routes in-process. `test/fakeBrowser.hot.test.ts` is one: a block per test,
+each in a fresh browser. A block that clicks by position or needs the Editor
+stays in Chromium; `npm run test:e2e` skips the blocks the fake browser runs
+(`--full` or `--release` runs them in Chromium too).
+
+`FAKE_BROWSER_TRACE=1` prints the messages, connections and window messages;
+`FAKE_BROWSER_CONSOLE=1` the extension's console. `b.errors` holds what threw
+in the extension's code, `b.uncaught` what pages and worlds left uncaught.
+
+### Browser e2e
+
+`scripts/e2e.mjs` builds once, then runs the suites as separate processes
+(a fresh profile and a free port each), `--jobs` at a time, and prints the
+failed checks and a line per suite. Name suites to run only those
+(`node scripts/e2e.mjs mv3Places site`); `--no-build` uses `dist-*` as they
+are; `--all` adds the opt-in ones (Firefox smoke, the helper's process
+strategy, samples); `--release` adds `--full` and waits for Chrome's real
+30 s worker idle stop. Tests wait for the extension with the background's
+`whenIdle` message (`settle()` in `test/e2eTweak.ts`), not fixed sleeps.
 
 The e2e suites (`test/*.e2e.ts`) launch a fresh Chromium, load `dist-chrome/`
 and drive the real Editor page against a local HTTP server. They need a

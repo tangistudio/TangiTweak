@@ -197,9 +197,13 @@ export async function checkRulesStrategy(ctx: any, mgr: any, origin: string, che
     const tabB = await ctx.newPage();
     await tabA.goto(`${origin}/rules-page?stage=1`, { waitUntil: "domcontentloaded" });
     await tabB.goto(`${origin}/rules-page`, { waitUntil: "domcontentloaded" });
+    // Tab A's overlay sets tab.staging: let it run before Tab A navigates away
+    for (const end = Date.now() + 10_000; Date.now() < end && !tabA.frames().some((f: any) => f.url().includes("/overlay.html")); ) await tabA.waitForTimeout(100);
+    await tabA.waitForTimeout(300);
     // poll briefly until Tab A's per-tab session rule is live, then navigate both tabs cleanly
+    // (by time, not tries: the overlay has to run first, slower with suites side by side)
     let urlA = "";
-    for (let i = 0; i < 20; i++) {
+    for (const end = Date.now() + 10_000; Date.now() < end; ) {
         await tabA.waitForTimeout(150);
         await tabA.goto(`${origin}/rules-page`, { waitUntil: "domcontentloaded" });
         urlA = tabA.url();

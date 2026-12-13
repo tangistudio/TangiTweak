@@ -8,10 +8,12 @@
  *   node scripts/e2e.mjs site topLayer   only these (names below, or file names)
  *   node scripts/e2e.mjs --all           also the opt-in ones (Firefox smoke, the
  *                                        helper's process strategy, samples)
- *   --jobs=N        suites at once (E2E_JOBS; default: half the cores, at most 4)
+ *   --jobs=N        suites at once (E2E_JOBS; default: half the cores, at most 6)
  *   --no-build      use the current dist-* as they are
- *   --release       what a pre-release run adds: Chrome's real 30 s worker
- *                   idle stop instead of stopping the worker at once
+ *   --full          also the checks the fake browser runs in Vitest
+ *                   (test/fakeBrowser.*.test.ts): the same blocks in Chrome
+ *   --release       what a pre-release run adds: --full, and Chrome's real
+ *                   30 s worker idle stop instead of stopping the worker at once
  *
  * Each suite's output goes to a log in the temp folder; the end prints the
  * failed checks and a line per suite (checks passed, time).
@@ -26,20 +28,21 @@ const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 /** name → file and why it's opt-in (if it is); the longest first, so they don't finish last */
 const SUITES = {
-    mv3: { file: "test/mv3.e2e.ts" },
-    mv3Places: { file: "test/mv3Places.e2e.ts" },
     mv3Sync: { file: "test/mv3Sync.e2e.ts" },
-    mv3Slow: { file: "test/mv3Slow.e2e.ts" },
+    mv3: { file: "test/mv3.e2e.ts" },
     definitionNav: { file: "test/definition-nav.e2e.ts" },
-    mv3Rules: { file: "test/mv3Rules.e2e.ts" },
-    site: { file: "test/site.e2e.ts" },
-    toastPane: { file: "test/toastPane.e2e.ts" },
-    topLayer: { file: "test/topLayer.e2e.ts" },
+    mv3Slow: { file: "test/mv3Slow.e2e.ts" },
+    mv3Editor: { file: "test/mv3Editor.e2e.ts" },
     popupAlerts: { file: "test/popupAlerts.e2e.ts" },
-    reload: { file: "test/reload.e2e.ts" },
-    shimResilience: { file: "test/shim-resilience.e2e.ts" },
-    toastActions: { file: "test/toastActions.e2e.ts" },
     smoke: { file: "test/smoke.e2e.ts", env: { E2E_BROWSERS: "chrome" } },
+    mv3Places: { file: "test/mv3Places.e2e.ts" },
+    toastPane: { file: "test/toastPane.e2e.ts" },
+    mv3Rules: { file: "test/mv3Rules.e2e.ts" },
+    reload: { file: "test/reload.e2e.ts" },
+    site: { file: "test/site.e2e.ts" },
+    topLayer: { file: "test/topLayer.e2e.ts" },
+    toastActions: { file: "test/toastActions.e2e.ts" },
+    shimResilience: { file: "test/shim-resilience.e2e.ts" },
     smokeFirefox: { file: "test/smoke.e2e.ts", env: { E2E_BROWSERS: "firefox" }, optIn: "needs Firefox" },
     process: { file: "test/process.e2e.ts", optIn: "needs the helper (npm run build:helper)" },
     samples: { file: "test/samples.e2e.ts", optIn: "needs internet" },
@@ -55,7 +58,7 @@ if (unknown.length) {
     process.exit(2);
 }
 const picked = named.length ? named : Object.keys(SUITES).filter((k) => flag("all") || !SUITES[k].optIn);
-const jobs = Number(opt("jobs") || process.env.E2E_JOBS) || Math.max(1, Math.min(4, Math.floor(cpus().length / 2)));
+const jobs = Number(opt("jobs") || process.env.E2E_JOBS) || Math.max(1, Math.min(6, Math.floor(cpus().length / 2)));
 
 const run = (cmd, argv, opts = {}) =>
     new Promise((resolve) => {
@@ -98,7 +101,7 @@ async function worker() {
         const started = Date.now();
         const code = await run(tsx, [s.file], {
             stdio: ["ignore", "pipe", "pipe"],
-            env: { E2E_TIMES: "1", ...(flag("release") ? { E2E_REAL_IDLE: "1" } : {}), ...s.env },
+            env: { E2E_TIMES: "1", ...(flag("release") || flag("full") ? { E2E_FULL: "1" } : {}), ...(flag("release") ? { E2E_REAL_IDLE: "1" } : {}), ...s.env },
             onData: (d) => {
                 out.write(d);
                 buf += d;
