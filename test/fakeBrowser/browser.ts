@@ -14,9 +14,13 @@
  * - messaging: runtime/tab messages and ports JSON-copied on a later task,
  *   `lastError` set in callbacks, the worker woken by a message
  *
- * What it doesn't do: layout (sizes are 0), CSS, the debugger strategy,
- * declarativeNetRequest matching, real network. Those stay in the browser e2e
- * suites (scripts/e2e.mjs).
+ * - the network: every request through webRequest events and the extension's
+ *   declarativeNetRequest rules (./dnr.ts); an origin-private file system
+ *   (./fileSystem.ts); the toolbar popup (openPopup)
+ *
+ * What it doesn't do: layout (sizes are 0), CSS, the debugger strategy, the
+ * native helper, real network, a dialog blocking its page. Those stay in the
+ * browser e2e suites (scripts/e2e.mjs).
  */
 import vm from "node:vm";
 import fs from "node:fs";

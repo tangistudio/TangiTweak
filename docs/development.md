@@ -59,8 +59,15 @@ each in a fresh browser. A block that clicks by position or needs the Editor
 stays in Chromium; `npm run test:e2e` skips the blocks the fake browser runs
 (`--full` or `--release` runs them in Chromium too).
 
-`FAKE_BROWSER_TRACE=1` prints the messages, connections and window messages;
-`FAKE_BROWSER_CONSOLE=1` the extension's console. `b.errors` holds what threw
+Requests go through `webRequest` and the extension's declarativeNetRequest
+rules (`test/fakeBrowser/dnr.ts`), the worker and extension pages share an
+in-memory origin-private file system (`fileSystem.ts`, folder sync runs on
+it), and `b.openPopup()` opens the toolbar popup over the active tab.
+
+`FAKE_BROWSER_TRACE=1` prints the messages, connections, window messages and
+file system writes; `FAKE_BROWSER_CONSOLE=1` the extension's console;
+`FAKE_BROWSER_CHECKS=1` each check a block made. `FAKE_BROWSER_COVERAGE=<dir>`
+records which bundle functions ran, for `npm run coverage:e2e`. `b.errors` holds what threw
 in the extension's code, `b.uncaught` what pages and worlds left uncaught.
 
 ### Browser e2e
