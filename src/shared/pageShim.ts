@@ -16,7 +16,7 @@
  * the site's world no handle can be called (siteRemote), and the stores
  * aren't there.
  */
-import { isDebuggerSafeOverlay, isShadowOverlay, normalizeRoute, placeKeyer, placeKind, routeMatches, type DocumentWhen, type PageWorld, type PlaceApi, type RouteMeta } from "./route";
+import { isDebuggerSafeOverlay, isShadowOverlay, isTopFrame, normalizeRoute, placeKeyer, placeKind, routeMatches, runsInFrame, type DocumentWhen, type PageWorld, type PlaceApi, type RouteMeta } from "./route";
 import { inertRemote, LIB_SITE_STORE, siteRemote, SITE_NO_STORES, unusableStore, type SiteCannotCallError } from "./remote";
 import type { Exposer } from "./rpc";
 import { fromWireResponse, splitFetchInit, toWireRequest, type WtFetchInit } from "./ttFetch";
@@ -248,10 +248,10 @@ function inertHandle(): any {
     return inertRemote(LIB_HANDLE);
 }
 
-/** the handlers whose route matches this frame's URL (the others' handles answer `not running`) */
-export function domHandlersFor(dom: PageDocumentHandler[], url: string, exposer?: Exposer): PageDocumentHandler[] {
+/** the handlers whose route matches this frame's URL and runs in this frame (the others' handles answer `not running`) */
+export function domHandlersFor(dom: PageDocumentHandler[], url: string, exposer?: Exposer, top = isTopFrame()): PageDocumentHandler[] {
     return dom.filter((h) => {
-        const on = routeMatches(h.route, url);
+        const on = runsInFrame(h.route, top) && routeMatches(h.route, url);
         if (!on) exposer?.fail(h.h);
         return on;
     });

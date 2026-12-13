@@ -1766,13 +1766,20 @@ mount(${JSON.stringify(`${origin}/ov-site-hot`)}, () => ${JSON.stringify(val)} +
         await deleteTweak(send, "modcache");
     }
 
-    // ---- about:srcdoc and about:blank iframes run onSite on load and hot-reload on save ----
+    // ---- about:srcdoc and about:blank iframes run onSite (frames: "all") on load and hot-reload on save;
+    // without `frames` a handler stays in the top page, and its shortcuts still hear keys typed in the iframes ----
     {
         const frameCode = (val: string) => `import { tweak } from "tangitweak";
-tweak.onSite({ url: "*", when: "document_end" }, () => {
+tweak.onSite({ url: "*", when: "document_end", frames: "all" }, () => {
     if (!location.href.startsWith("about:")) return;
     document.documentElement.dataset.frameV = ${JSON.stringify(val)};
     document.documentElement.dataset.frameHref = location.href;
+});
+tweak.onSite({ url: "*", when: "document_end" }, () => {
+    document.documentElement.dataset.topOnly = window === window.top ? "top" : "iframe";
+});
+tweak.onPage({ url: "*", when: "document_end" }, (ctx) => {
+    ctx.shortcut("Alt+Shift+F", () => void (document.documentElement.dataset.frameKey = String(Number(document.documentElement.dataset.frameKey || 0) + 1)));
 });`;
         await saveTweak(send, "s_framesite", "framesite", frameCode("f1"));
         await mgr.waitForTimeout(800);
@@ -1788,23 +1795,32 @@ tweak.onSite({ url: "*", when: "document_end" }, () => {
             bl.src = "about:blank";
             document.body.appendChild(bl);
         });
-        const frameDs = (): Promise<{ srcdoc: { v: string; href: string }; blank: { v: string; href: string } }> =>
+        const frameDs = (): Promise<{ srcdoc: { v: string; href: string; topOnly: string }; blank: { v: string; href: string; topOnly: string }; top: string; key: string }> =>
             hostPage
                 .evaluate(() => {
                     const sd = (document.getElementById("f-srcdoc") as HTMLIFrameElement | null)?.contentDocument?.documentElement?.dataset;
                     const bl = (document.getElementById("f-blank") as HTMLIFrameElement | null)?.contentDocument?.documentElement?.dataset;
                     return {
-                        srcdoc: { v: sd?.frameV || "", href: sd?.frameHref || "" },
-                        blank: { v: bl?.frameV || "", href: bl?.frameHref || "" },
+                        srcdoc: { v: sd?.frameV || "", href: sd?.frameHref || "", topOnly: sd?.topOnly || "" },
+                        blank: { v: bl?.frameV || "", href: bl?.frameHref || "", topOnly: bl?.topOnly || "" },
+                        top: document.documentElement.dataset.topOnly || "",
+                        key: document.documentElement.dataset.frameKey || "",
                     };
                 })
-                .catch(() => ({ srcdoc: { v: "", href: "" }, blank: { v: "", href: "" } }));
+                .catch(() => ({ srcdoc: { v: "", href: "", topOnly: "" }, blank: { v: "", href: "", topOnly: "" }, top: "", key: "" }));
         const f1 = await waitFor(frameDs, (r) => r.srcdoc.v === "f1" && r.blank.v === "f1", 8000);
         check(
             t("about:srcdoc and about:blank iframes run onSite on initial load"),
             f1.srcdoc.v === "f1" && f1.srcdoc.href === "about:srcdoc" && f1.blank.v === "f1" && f1.blank.href === "about:blank",
             JSON.stringify(f1)
         );
+        check(t("a handler without frames runs in the top page only, not in its iframes"), f1.top === "top" && !f1.srcdoc.topOnly && !f1.blank.topOnly, JSON.stringify(f1));
+        // a top-frame onPage shortcut hears keys typed inside a same-origin iframe (iframes: true by default)
+        const inner = hostPage.frames().find((f: any) => f.url() === "about:srcdoc");
+        await inner?.locator("body").click();
+        await hostPage.keyboard.press("Alt+Shift+KeyF");
+        const keyed = await waitFor(frameDs, (r) => r.key === "1", 5000);
+        check(t("a top-frame onPage shortcut hears keys typed in a same-origin iframe, once"), !!inner && keyed.key === "1", JSON.stringify({ inner: !!inner, key: keyed.key }));
         await saveTweak(send, "s_framesite", "framesite", frameCode("f2"));
         const f2 = await waitFor(frameDs, (r) => r.srcdoc.v === "f2" && r.blank.v === "f2", 8000);
         check(

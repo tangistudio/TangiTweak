@@ -283,7 +283,7 @@ declare namespace TangiTweak {
 
     /** Route fields shared by `tweak.onSite`, `tweak.onPage` and `tweak.onOverlay`. */
     interface DocumentRouteOptions extends DocumentOptions {
-        /** Frame URLs (top page and iframes) to run in. See {@link UrlPatterns}. */
+        /** Page URLs to run on: the top page's (and, with `frames: "all"`, each iframe's own). See {@link UrlPatterns}. */
         url: UrlPatterns;
         /** Frame URLs to skip even when `url` matches. */
         exclude?: UrlPatterns;
@@ -307,6 +307,28 @@ declare namespace TangiTweak {
          * @see https://github.com/tangistudio/TangiTweak/blob/master/docs/scripting.md#single-page-apps
          */
         navigation?: "load" | "match" | "every";
+        /**
+         * `tweak.onSite` and `tweak.onPage` only: which frames of a matching
+         * tab run the handler.
+         * - unset / `"top"`: the top page only. The handler's code isn't
+         *   injected into the page's iframes (ads, payment and captcha
+         *   frames…), so they load less code. Its shortcuts still hear keys
+         *   pressed in same-origin iframes (`ctx.shortcut` defaults to
+         *   `{ iframes: true }` here); add `{ iframes: { crossOrigin: true } }`
+         *   for other sites' iframes.
+         * - `"all"`: the top page and every iframe `url` matches, each
+         *   running its own copy (for example to patch `fetch` in iframes
+         *   too)
+         *
+         * `onOverlay` and `tweak.site` always run in the top frame.
+         *
+         * @example
+         * // record the requests of the page's iframes too
+         * tweak.onSite({ url: "*://app.example.com/*", frames: "all" }, (ctx) => {
+         *     ctx.patch(window, "fetch", (orig) => (input, init) => orig(input, init));
+         * });
+         */
+        frames?: "top" | "all";
         /**
          * `tweak.onSite` only: where this handler's `ctx.patch`es sit when
          * other tweaks patch the same function. Patches from every tweak
@@ -766,6 +788,10 @@ declare namespace TangiTweak {
          * from other sites too (`fn` still runs here); there `"pass"`
          * doesn't give the key back, and their own iframes and
          * `document.open()` pages aren't followed.
+         *
+         * In an `onPage` handler that runs in the top frame only (the
+         * default, see `frames`) it defaults to `true`; pass `false` to
+         * listen in the top frame alone.
          */
         iframes?: ShortcutIframes;
     }
@@ -1237,7 +1263,8 @@ declare namespace TangiTweak {
          * extension injects a small hook at `document_start`. The hook asks
          * the background for the scripts with a page route covering *that
          * frame's* URL, compiles them, and schedules each matching handler
-         * according to its own `when`.
+         * according to its own `when` (in an iframe, only `frames: "all"`
+         * handlers).
          *
          * | `when` | Fires | DOM state |
          * |---|---|---|
@@ -1959,8 +1986,8 @@ declare namespace TangiTweak {
          * can't call handles. Return functions for the script's `onPage` and
          * `onOverlay` code to call ({@link TangiTweak.Remote}).
          *
-         * Runs once per document load in every frame whose URL matches the
-         * route, by default before the site's own scripts (`when:
+         * Runs once per document load in the tab's top frame when its URL
+         * matches the route (iframes too with `frames: "all"`), by default before the site's own scripts (`when:
          * "document_start"`; `document.body` is usually `null` then). See
          * {@link TangiTweak.DocumentOptions.when} for timing and
          * {@link TangiTweak.PageRoute} for the three places. On Chrome (MV3) it
@@ -1981,8 +2008,8 @@ declare namespace TangiTweak {
          * (service-worker-served HTML, cached pages, hydration). Strategies
          * don't apply.
          *
-         * Runs once per document load in every frame whose URL matches the
-         * route, by default at `DOMContentLoaded` (`when: "document_end"`), in
+         * Runs once per document load in the tab's top frame when its URL
+         * matches the route (iframes too with `frames: "all"`), by default at `DOMContentLoaded` (`when: "document_end"`), in
          * an isolated world that shares the page's DOM but not its JavaScript.
          * It's trusted: it has the script's stores and calls its handles
          * (read the site's globals through a {@link onSite} handle, draw on the

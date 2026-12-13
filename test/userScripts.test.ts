@@ -122,7 +122,7 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
             { worldId: "s2", csp: ISO_WORLD_CSP, messaging: true },
         ]);
         const r = m.registered.get("tt-iso-s1");
-        expect(r).toMatchObject({ matches: ["*://a.example/*"], allFrames: true, runAt: "document_start", world: "USER_SCRIPT", worldId: "s1" });
+        expect(r).toMatchObject({ matches: ["*://a.example/*"], allFrames: false, runAt: "document_start", world: "USER_SCRIPT", worldId: "s1" });
         // the prelude names the script and its routes; the code itself is fetched over L6
         expect(r.js[0].code).toContain('"s":"s1"');
         expect(r.js[0].code).toContain("https://a.example/*");
@@ -132,6 +132,29 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         expect(r.js[0].code.endsWith("\n/*isolated runtime*/")).toBe(true);
         expect(m.registered.get("tt-iso-s2").js[0].code).toContain("/*isolated runtime*/");
         expect([...m.registered.keys()]).toEqual(["tt-iso-s1", "tt-iso-s2"]);
+    });
+
+    it("a script's code goes into iframes only when one of its handlers says frames: \"all\" (registered, and into open tabs)", async () => {
+        const m = mockChrome();
+        m.us.execute = vi.fn(async () => []);
+        const all = (url: string, index = 0): RouteMeta => ({ ...route(url, index), frames: "all" }) as any;
+        await syncUserScripts(
+            [
+                { id: "s1", routes: [route("https://a.example/*")] },
+                { id: "s2", routes: [route("https://a.example/*"), all("https://a.example/*", 1)] },
+            ],
+            [{ id: "s3", units: ["u"], routes: anyHost }]
+        );
+        expect(m.registered.get("tt-iso-s1").allFrames).toBe(false);
+        expect(m.registered.get("tt-iso-s2").allFrames).toBe(true);
+        expect(m.registered.get("tt-main-s3").allFrames).toBe(false);
+        await runIsoScriptsInTab(9);
+        expect(m.us.execute.mock.calls.map(([a]: any) => a.target)).toEqual([{ tabId: 9, frameIds: [0] }, { tabId: 9, allFrames: true }]);
+        // frames: "all" added later re-registers (Chrome keeps allFrames apart from the code)
+        m.calls.length = 0;
+        await syncUserScripts([{ id: "s1", routes: [route("https://a.example/*")] }, { id: "s2", routes: [route("https://a.example/*"), all("https://a.example/*", 1)] }], [{ id: "s3", units: ["u"], routes: [{ ...anyHost[0], frames: "all" } as any] }]);
+        expect(m.calls).toEqual(["update tt-main-s3"]);
+        expect(m.registered.get("tt-main-s3").allFrames).toBe(true);
     });
 
     it("before Chrome 133 (no per-script worlds): the default world is configured once, no worldId", async () => {
@@ -189,7 +212,7 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         m.us.execute = vi.fn(async () => []);
         await syncUserScripts([], [{ id: "s1", units: ["u1", "lib"], routes: anyHost }]);
         const reg = m.registered.get("tt-main-s1");
-        expect(reg).toMatchObject({ matches: ["*://*/*"], allFrames: true, runAt: "document_start", world: "MAIN", js: [{ code: "u1" }, { code: "lib" }, { code: expect.stringMatching(/^\/\/ tt-sig:/) }] });
+        expect(reg).toMatchObject({ matches: ["*://*/*"], allFrames: false, runAt: "document_start", world: "MAIN", js: [{ code: "u1" }, { code: "lib" }, { code: expect.stringMatching(/^\/\/ tt-sig:/) }] });
         await syncUserScripts([], [{ id: "s1", units: ["u2", "lib"], routes: anyHost }, { id: "s2", units: ["v1"], routes: anyHost }]);
         expect(m.calls).toEqual(["register tt-main-s1", "update tt-main-s1", "register tt-main-s2"]);
         // unchanged: nothing re-registered; undefined keeps the onSite list
@@ -358,8 +381,8 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         await runIsoScriptsInTab(42);
         expect(m.us.execute).toHaveBeenCalledTimes(2);
         expect(m.us.execute.mock.calls.map(([a]: any) => ({ target: a.target, world: a.world, worldId: a.worldId, injectImmediately: a.injectImmediately }))).toEqual([
-            { target: { tabId: 42, allFrames: true }, world: "USER_SCRIPT", worldId: "s1", injectImmediately: true },
-            { target: { tabId: 42, allFrames: true }, world: "USER_SCRIPT", worldId: "s2", injectImmediately: true },
+            { target: { tabId: 42, frameIds: [0] }, world: "USER_SCRIPT", worldId: "s1", injectImmediately: true },
+            { target: { tabId: 42, frameIds: [0] }, world: "USER_SCRIPT", worldId: "s2", injectImmediately: true },
         ]);
         expect(m.us.execute.mock.calls[1][0].js[0].code).toContain('"s":"s2"');
         expect(m.us.execute.mock.calls[1][0].js[0].code.endsWith("\n/*isolated runtime*/")).toBe(true);

@@ -19,7 +19,7 @@ import { syntaxErrorOf, toRunnableJs } from "../../shared/compile";
 import { needsReact } from "../../shared/builtins";
 import { resolveParamValues } from "../../shared/scriptDef";
 import type { ShippedLib } from "../../shared/scriptImports";
-import { effectiveStrategy, hookCanSee, isShadowOverlay, isSiteRoute, pageWorld, routeMayMatch, type RouteMeta, type ScriptLayers } from "../../shared/route";
+import { effectiveStrategy, hookCanSee, isShadowOverlay, isSiteRoute, pageWorld, routeMayMatch, runsInFrame, type RouteMeta, type ScriptLayers } from "../../shared/route";
 import type { Analyzed } from "../compileHost";
 import { getTextTypes } from "../../shared/bodyKind";
 import type { IsoRun, OverlayRun } from "./overlayLinks";
@@ -384,7 +384,7 @@ export function buildIsoRuns(snap: BundleSnapshot, url: string, top: boolean): M
         let hasOverlay = false;
         for (const r of a.meta.routes) {
             if (r.kind === "onDocument") {
-                if (pageWorld(r) === "isolated" && routeMayMatch(r, url)) iso = true;
+                if (pageWorld(r) === "isolated" && runsInFrame(r, top) && routeMayMatch(r, url)) iso = true;
             } else if (r.kind === "onOverlay" && top && routeMayMatch(r, url) && !isSiteRoute(r)) {
                 if (isShadowOverlay(r, snap.shadowAll)) {
                     shadowOver = true;
@@ -499,7 +499,7 @@ export async function buildHookBundle(opts: {
             const siteOver: RouteMeta[] = [];
             for (const r of a.meta.routes) {
                 if (r.kind === "onDocument") {
-                    if (!routeMayMatch(r, url)) continue;
+                    if (!runsInFrame(r, top) || !routeMayMatch(r, url)) continue;
                     if (pageWorld(r) === "isolated") iso = true;
                     else main = true;
                 } else if (r.kind === "onOverlay") {

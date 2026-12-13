@@ -198,15 +198,22 @@ const runtimeSig = (source: string): string => (runtimeHash?.source === source ?
  * (12 MB took ~100 ms a sync). One without it (registered by an older version)
  * hashes its code and so differs, and is updated once.
  */
-const regHash = (r: { js?: { code?: string }[]; matches?: string[] }): string => {
+const regHash = (r: { js?: { code?: string }[]; matches?: string[]; allFrames?: boolean }): string => {
     const js = r.js || [];
     const last = js[js.length - 1]?.code;
     const code = last?.startsWith(SIG_PREFIX) ? last : contentHash(js.map((j) => j.code ?? "").join("\0"));
-    return `${code}\0${[...(r.matches || [])].sort().join(",")}`;
+    return `${code}\0${[...(r.matches || [])].sort().join(",")}${r.allFrames === false ? "\0top" : ""}`;
 };
 
 /** the hosts `routes` can run on, as match patterns: a registration injects (and is parsed) in every frame it matches */
 const matchesFor = (routes: RouteMeta[], any?: string): string[] => matchPatternsFor(routes.flatMap((r) => routePatterns(r.url)), any);
+
+/**
+ * Whether a script's code goes into iframes: only when one of its onSite or
+ * onPage routes says `frames: "all"`. Otherwise Chrome doesn't inject (and
+ * parse) it in every ad, payment or captcha frame of the page.
+ */
+export const injectsInIframes = (routes: RouteMeta[]): boolean => routes.some((r) => r.kind === "onDocument" && r.frames === "all");
 
 let runtime: Promise<string> | null = null;
 /** the packaged runtime's source (read once) */
@@ -291,7 +298,7 @@ async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
                     id: ID_PREFIX + s.id,
                     // <all_urls> (with file://) for an any-host route; the runtime still checks the frame's URL against the routes
                     matches: matchesFor(s.routes),
-                    allFrames: true,
+                    allFrames: injectsInIframes(s.routes),
                     runAt: "document_start",
                     world: "USER_SCRIPT",
                     ...(perWorld ? { worldId: s.id } : {}),
@@ -302,7 +309,7 @@ async function doSync(next: typeof wanted, allowRetry = true): Promise<void> {
             ...next.site.map((s) => ({
                 id: SITE_PREFIX + s.id,
                 matches: matchesFor(s.routes, "*://*/*"),
-                allFrames: true,
+                allFrames: injectsInIframes(s.routes),
                 runAt: "document_start",
                 world: "MAIN",
                 js: [...s.units.map((code) => ({ code })), sigEntry(siteScriptSig(s))],
@@ -458,7 +465,7 @@ export async function runIsoScriptsInTab(tabId: number): Promise<void> {
         try {
             await ensureWorlds(us, perWorld, [s.id]);
             await us.execute({
-                target: { tabId, allFrames: true },
+                target: injectsInIframes(s.routes) ? { tabId, allFrames: true } : { tabId, frameIds: [0] },
                 world: "USER_SCRIPT",
                 ...(perWorld ? { worldId: s.id } : {}),
                 injectImmediately: true,

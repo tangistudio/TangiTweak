@@ -1024,8 +1024,8 @@ tweak.onPage("*://app.example.com/*", async (ctx) => {
 ```
 
 - **Route.** URL pattern(s), or `{ url, exclude, when }`, matched against
-  each frame's own URL (iframes too); `onOverlay` matches the tab's top
-  page. A script may register several of each, with different routes and
+  the tab's top page (each iframe's own URL too with
+  [`frames: "all"`](#iframes--frames)); `onOverlay` matches the top page. A script may register several of each, with different routes and
   `when`s.
 - **Register at top level.** Like every handler, unconditionally and
   synchronously: the n-th `tweak.onPage` call is the same handler in every
@@ -1124,7 +1124,40 @@ tweak.onPage({ url: "https://github.com/*/*/pull/*", navigation: "match" }, (ctx
   stay without flicker.
 - **`ctx.onNavigate(fn)`** runs `fn(url)` on each in-place URL change
   while the run goes on, for when one run should follow the URL itself.
-- Iframes follow their own URL. Works in all three worlds.
+- Iframes follow their own URL (in handlers with `frames: "all"`). Works in all three worlds.
+
+### Iframes — `frames`
+
+`onSite` and `onPage` handlers run in the tab's top frame: the page you
+see. Its iframes (ads, payments, captchas, embedded widgets) don't get a
+copy of the tweak's code, even when a broad `url` such as `"<all_urls>"`
+matches them. Add `frames: "all"` for a handler that should also run in
+every iframe whose own URL matches, for example to patch `fetch` there:
+
+```ts
+// the page's iframes make requests too: record theirs as well
+tweak.onSite({ url: "*://app.example.com/*", frames: "all" }, (ctx) => {
+    ctx.patch(window, "fetch", (orig) => (input, init) => {
+        console.log("fetch", String(input));
+        return orig(input, init);
+    });
+});
+```
+
+- Code is shipped per world: if any `onSite` handler of a tweak has
+  `frames: "all"`, its `onSite` code goes to every matching frame and only
+  that handler runs in the iframes; the same goes for `onPage`, separately.
+- `ctx.shortcut` in a top-frame `onPage` handler defaults to
+  `{ iframes: true }`, so keys typed inside same-origin iframes (a rich-text
+  editor's, for instance) still reach it. Pass
+  `{ iframes: { crossOrigin: true } }` for other sites' iframes, or
+  `{ iframes: false }` to listen in the top frame alone.
+- A top-frame handler's [handles](#handles--calls-between-places) answer
+  `not running` when called from an iframe.
+- To do something inside iframes from the top frame (style them, mount
+  into them), [`ctx.iframes`](#hot-reload--runs-and-ctx) reaches same-origin
+  ones without running the tweak in them.
+- `onOverlay` and `tweak.site` always run in the top frame.
 
 ### `tweak.onSite` — the site's world
 
@@ -1751,13 +1784,14 @@ tweak.onOverlay("*://app.example.com/*", (ctx) => {
   times, also while typing in a text field or editable area. Only events
   the page makes up itself don't count.
 - **Iframes.** Keys pressed inside an iframe don't reach the page around
-  it. Editors such as Google Docs take typing in a hidden iframe, so add
-  `{ iframes: true }` to count keys pressed in child iframes too (nested
+  it. Editors such as Google Docs take typing in a hidden iframe, so
+  `{ iframes: true }` counts keys pressed in child iframes too (nested
   ones included), or a selector, `{ iframes: "iframe.editor" }`, for some
-  of them. `{ iframes: { shadow: true } }` also finds iframes inside
-  shadow roots. When an iframe wipes its page with `document.open()`, the
-  shortcut listens again right after; keys pressed in that moment go to
-  the page.
+  of them. It's the default in an `onPage` handler that runs in the top
+  frame only ([`frames`](#iframes--frames)); elsewhere, add it.
+  `{ iframes: { shadow: true } }` also finds iframes inside shadow roots.
+  When an iframe wipes its page with `document.open()`, the shortcut
+  listens again right after; keys pressed in that moment go to the page.
 
   Iframes from other sites are skipped unless you add `crossOrigin`:
   `{ iframes: { crossOrigin: true } }`. There TangiTweak watches the keys
@@ -1767,9 +1801,9 @@ tweak.onOverlay("*://app.example.com/*", (ctx) => {
   page they wipe with `document.open()` isn't followed either.
 
   ```ts
+  // the top frame hears keys typed in Docs' hidden editing iframe
   tweak.onPage("*://docs.google.com/*", (ctx) => {
-      if (window.top !== window) return;
-      ctx.shortcut("Alt+Shift+R", renameTab, { iframes: true });
+      ctx.shortcut("Alt+Shift+R", renameTab);
   });
   ```
 - **Several scripts.** If two overlays use the same keys, the one higher

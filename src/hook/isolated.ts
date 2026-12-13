@@ -33,19 +33,20 @@ import { hotRegistry } from "../shared/hotRefresh";
 import { portEndpoint, type Endpoint, type IsoInit } from "../shared/wire";
 import { Exposer, RpcClient, isRpcCall, TOP_FRAME_ONLY, type RpcResult } from "../shared/rpc";
 import { inertRemote } from "../shared/remote";
-import { followsNav, isDebuggerSafeOverlay, routeMayMatch, type PlaceApi, type RouteMeta } from "../shared/route";
+import { followsNav, isDebuggerSafeOverlay, isTopFrame, routeMayMatch, runsInFrame, type PlaceApi, type RouteMeta } from "../shared/route";
 import { NavRoutes, watchUrl } from "../shared/navRoutes";
 import { ReplicaHub } from "../shared/storeReplica";
 import { tabScopeOfPage } from "../shared/storeOps";
 import { SiteMirrors } from "../shared/siteStoreMirror";
 import { SITE_DOWN_KINDS } from "../shared/siteStoreHost";
-import { FrameShortcuts } from "../shared/shortcut";
+import { FrameShortcuts, withIframes } from "../shared/shortcut";
 import { FrameKeyOffers } from "../shared/frameKeys";
 import { instrumentIsolatedWorld, PageMetricsTracker } from "../shared/pageMetrics";
 
 (() => {
     const me = ((globalThis as any).__ttIsoQ as { s: string; routes: RouteMeta[] }[] | undefined)?.shift();
-    if (!me || !me.routes.some((r) => routeMayMatch(r, location.href))) return;
+    // (a runtime injected into an iframe that none of its handlers runs in, e.g. into an open tab's every frame, does nothing)
+    if (!me || !me.routes.some((r) => routeMayMatch(r, location.href) && runsInFrame(r, isTopFrame()))) return;
     const s = me.s;
     const top = window === window.top;
     const metrics = new PageMetricsTracker();
@@ -101,7 +102,7 @@ import { instrumentIsolatedWorld, PageMetricsTracker } from "../shared/pageMetri
     // a compile's handles call with its signal: they abort once a reload replaced it and its runs ended
     const handle = (gen: Generation) => (api: PlaceApi, key: string, route: RouteMeta) => {
         const sig = () => gen.signal;
-        if (api === "onSite" && routeMayMatch(route, location.href)) siteHere.add(key);
+        if (api === "onSite" && routeMayMatch(route, location.href) && runsInFrame(route, top)) siteHere.add(key);
         return api === "onSite"
             ? pageClient.remote(key, sig)
             : api === "onPage" || (api === "onOverlay" && isDebuggerSafeOverlay(route))
@@ -404,7 +405,8 @@ import { instrumentIsolatedWorld, PageMetricsTracker } from "../shared/pageMetri
                     d,
                     (signal) => ({
                         ...pageCtxBase(url),
-                        shortcut: (combo: string, fn: () => unknown, opts?: any) => keys.add(s, combo, fn, opts, signal),
+                        // a top-frame handler (the default) isn't in the iframes: its shortcuts hear keys pressed in them by default
+                        shortcut: (combo: string, fn: () => unknown, opts?: any) => keys.add(s, combo, fn, d.route.frames === "all" ? opts : withIframes(opts), signal),
                         onNavigate: navs.onNavigate(signal, report),
                         ...(api === "onOverlay" && {
                             modal: () => {

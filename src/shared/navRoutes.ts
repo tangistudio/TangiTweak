@@ -6,7 +6,7 @@
  * while it matches). `NavRoutes` keeps one script's such handlers in one
  * world, and the `ctx.onNavigate` listeners of its runs.
  */
-import { followsNav, routeMatches, type DocumentWhen, type RouteMeta } from "./route";
+import { followsNav, isTopFrame, routeMatches, runsInFrame, type DocumentWhen, type RouteMeta } from "./route";
 import type { Exposer } from "./rpc";
 
 export interface NavHandler {
@@ -54,7 +54,10 @@ export class NavRoutes<D extends NavHandler = NavHandler> {
         for (const it of this.items) it.token++;
         this.set_ = s;
         this.url = s.url;
-        this.items = s.dom.filter((d) => followsNav(d.route)).map((d) => ({ d, on: false, url: s.url, token: 0 }));
+        // a top-frame handler (the default) in an iframe never runs here: its handle answers `not running`
+        const top = isTopFrame();
+        for (const d of s.dom) if (followsNav(d.route) && !runsInFrame(d.route, top)) s.exposer?.fail(d.h);
+        this.items = s.dom.filter((d) => followsNav(d.route) && runsInFrame(d.route, top)).map((d) => ({ d, on: false, url: s.url, token: 0 }));
         if (this.items.length) this.startWatching();
         for (const it of this.items) {
             if (routeMatches(it.d.route, s.url)) this.start(it, s.url, !!s.now);

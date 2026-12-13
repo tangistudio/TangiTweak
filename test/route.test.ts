@@ -1,6 +1,7 @@
 /** Per-handler routes: normalization, matching, required strategy, and the page-side shim. */
 import { describe, expect, it } from "vitest";
-import { RouteIndex, autoLayerLabel, effectiveStrategy, handlerLayer, inferLayer, isShadowOverlay, sortByLayer, hookCanSee, normalizeRoute, routeGroups, routeLabel, routeMatches, routeMayMatch, sampleUrl, scriptUrls, type RouteMeta } from "../src/shared/route";
+import { RouteIndex, autoLayerLabel, effectiveStrategy, handlerLayer, inferLayer, isShadowOverlay, sortByLayer, hookCanSee, normalizeRoute, routeGroups, routeLabel, routeMatches, routeMayMatch, runsInFrame, sampleUrl, scriptUrls, type RouteMeta } from "../src/shared/route";
+import { withIframes } from "../src/shared/shortcut";
 import { domHandlersFor, makePageShim } from "../src/shared/pageShim";
 import { compileScript } from "../src/shared/compile";
 
@@ -57,6 +58,27 @@ describe("normalizeRoute", () => {
         expect(normalizeRoute("onDocument", { url: "*", navigation: "load" }, 0)).not.toHaveProperty("navigation");
         expect(() => normalizeRoute("onDocument", { url: "*", navigation: "always" }, 0)).toThrow(/navigation must be one of "load", "match", "every"/);
         expect(() => normalizeRoute("onRequest", { url: "*", navigation: "match", strategy: "page" }, 0)).toThrow(/"navigation" applies to onSite, onPage, onOverlay and site only/);
+    });
+
+    it("onSite and onPage run in the top frame only unless frames: \"all\"; elsewhere frames is an error", () => {
+        expect(normalizeRoute("onDocument", "*", 0, "onSite")).not.toHaveProperty("frames");
+        expect(normalizeRoute("onDocument", { url: "*", frames: "top" }, 0, "onPage")).not.toHaveProperty("frames");
+        expect(normalizeRoute("onDocument", { url: "*", frames: "all" }, 0, "onSite").frames).toBe("all");
+        expect(normalizeRoute("onDocument", { url: "*", frames: "all" }, 0, "onPage").frames).toBe("all");
+        expect(() => normalizeRoute("onDocument", { url: "*", frames: "iframes" }, 0, "onPage")).toThrow(/frames must be "top" or "all"/);
+        expect(() => normalizeRoute("onOverlay", { url: "*", frames: "all" }, 0, "onOverlay")).toThrow(/"frames" applies to onSite and onPage only \(onOverlay already runs in the top frame\)/);
+        expect(() => normalizeRoute("onRequest", { url: "*", frames: "all", strategy: "page" }, 0)).toThrow(/"frames" applies to onSite and onPage only/);
+        expect(runsInFrame({}, true)).toBe(true);
+        expect(runsInFrame({}, false)).toBe(false);
+        expect(runsInFrame({ frames: "all" }, false)).toBe(true);
+    });
+
+    it("ctx.shortcut in a top-frame handler hears same-origin iframes unless told otherwise", () => {
+        expect(withIframes(undefined)).toEqual({ iframes: true });
+        expect(withIframes({ priority: "after-page" })).toEqual({ priority: "after-page", iframes: true });
+        expect(withIframes({ iframes: false })).toEqual({ iframes: false });
+        expect(withIframes({ iframes: { crossOrigin: true } })).toEqual({ iframes: { crossOrigin: true } });
+        expect(withIframes("bad")).toBe("bad");
     });
 
     it("tweak.replaceResponse was removed: calling it throws with the onRequest rewrite", () => {
@@ -196,6 +218,18 @@ describe("page shim (onPage in the page)", () => {
         ]);
         expect(domHandlersFor(dom, "https://a.com/x").map((d) => d.fn({}))).toEqual([1]);
         expect(domHandlersFor(dom, "https://c.com/")).toEqual([]);
+    });
+
+    it("handlers run in the top frame only unless frames: \"all\"; in an iframe the others' handles answer not running", () => {
+        const { host, dom } = shim();
+        const tweak = host.module("main.ts").tweak;
+        tweak.onPage("*://a.com/*", () => "top");
+        tweak.onPage({ url: "*://a.com/*", frames: "all" }, () => "every");
+        const failed: string[] = [];
+        const exposer = { fail: (h: string) => failed.push(h) } as any;
+        expect(domHandlersFor(dom, "https://a.com/", undefined, true).map((d) => d.fn({}))).toEqual(["top", "every"]);
+        expect(domHandlersFor(dom, "https://a.com/", exposer, false).map((d) => d.fn({}))).toEqual(["every"]);
+        expect(failed).toEqual([dom[0].h]);
     });
 
     it("params resolve from the bundle", () => {

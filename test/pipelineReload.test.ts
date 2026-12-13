@@ -497,6 +497,25 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         expect(await ask({ type: "siteUnits", url, rev: bundle.rev, keys: [bundle.domHandlers[0].fk] })).toEqual({ status: "ok" });
         expect(siteRuns).toEqual([{ tabId: 1, frameId: 0 }]);
     });
+    it("an iframe's bundle leaves out the handlers that run in the top frame only (the default); frames: \"all\" ones stay", async () => {
+        const url = "https://jira.mongodb.org/a";
+        const site = (all: boolean): RouteMeta => ({ kind: "onDocument", api: "onSite", world: "page", index: 0, url: ["*://jira.mongodb.org/*"], exclude: [], ...(all ? { frames: "all" as const } : {}) });
+        const page = (all: boolean): RouteMeta => ({ kind: "onDocument", api: "onPage", world: "isolated", index: 0, url: ["*://jira.mongodb.org/*"], exclude: [], ...(all ? { frames: "all" as const } : {}) });
+        setScripts([
+            makeScript("siteTop", "siteTop/index", "exports.a = 1;", [site(false)]),
+            makeScript("siteAll", "siteAll/index", "exports.b = 1;", [site(true)]),
+            makeScript("pageTop", "pageTop/index", "exports.c = 1;", [page(false)]),
+            makeScript("pageAll", "pageAll/index", "exports.d = 1;", [page(true)]),
+        ]);
+        await bootPipeline();
+        const ask = (frameId: number) =>
+            new Promise<any>((r) => {
+                for (const l of msgListeners) l({ type: "getHookBundle", url }, { tab: { id: 1, active: true }, frameId }, r);
+            });
+        const names = (b: any) => ({ site: b.domHandlers.map((d: any) => d.name).sort(), page: (b.isoHandlers || []).map((d: any) => d.name).sort() });
+        expect(names(await ask(0))).toEqual({ site: ["siteAll/index", "siteTop/index"], page: ["pageAll/index", "pageTop/index"] });
+        expect(names(await ask(5))).toEqual({ site: ["siteAll/index"], page: ["pageAll/index"] });
+    });
     it("a frame's bundle names its onSite code without carrying it: every frame of every tab asks on each change", async () => {
         const url = "https://jira.mongodb.org/a";
         const pkgUrl = "https://unpkg.com/tiny@1.0.0/index.js";

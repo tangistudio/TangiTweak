@@ -303,6 +303,17 @@ export function shortcutPriority(fn: unknown, opts?: { priority?: ShortcutPriori
     return priority;
 }
 
+/**
+ * `ctx.shortcut`'s options with `iframes: true` when they don't say: a
+ * top-frame handler (the default) has no copy in the iframes to hear keys
+ * pressed there. Anything that isn't an options object is left to be rejected.
+ */
+export function withIframes(opts: unknown): unknown {
+    if (opts === undefined) return { iframes: true };
+    if (!opts || typeof opts !== "object" || (opts as ShortcutOptions).iframes !== undefined) return opts;
+    return { ...(opts as object), iframes: true };
+}
+
 /** check `ctx.shortcut`'s `iframes` option (`doc`: checks the selector) */
 export function shortcutFrames(opts: ShortcutOptions | undefined, doc?: Document): ShortcutFrames | null {
     const v = opts?.iframes;

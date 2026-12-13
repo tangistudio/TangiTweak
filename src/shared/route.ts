@@ -167,6 +167,12 @@ export interface RouteMeta {
     navigation?: Exclude<Navigation, "load">;
     /** onDocument: the JavaScript world, "isolated" (tweak.onPage) or "page" (tweak.onSite). */
     world?: PageWorld;
+    /**
+     * onSite / onPage: `"all"` runs it in every matching frame (the page
+     * and its iframes); absent = the tab's top frame only, so its code isn't
+     * injected into the page's ad, payment and captcha frames.
+     */
+    frames?: "all";
     /** The API name it was registered with, when it differs from `kind` (tweak.onSite / tweak.onPage → kind "onDocument"; tweak.site → kind "onOverlay"). */
     api?: "onSite" | "onPage" | "site";
     /** tweak.site only: whether matching tabs start in `"custom"` (default) or `"original"` mode. */
@@ -390,9 +396,15 @@ export function normalizeRoute(kind: RouteKind, raw: unknown, index: number, api
             if (typeof obj.debuggerSafe !== "boolean") throw new Error(`${where}: debuggerSafe must be a boolean, got ${typeof obj.debuggerSafe}`);
             if (obj.debuggerSafe) route.debuggerSafe = true;
         }
+        if (obj.frames !== undefined) {
+            if (kind !== "onDocument") throw new Error(`${where}: "frames" applies to onSite and onPage only (${name} already runs in the top frame)`);
+            if (obj.frames !== "top" && obj.frames !== "all") throw new Error(`${where}: frames must be "top" or "all", got ${JSON.stringify(obj.frames)}`);
+            if (obj.frames === "all") route.frames = "all";
+        }
         if (kind === "onDocument") route.world = api === "onSite" ? "page" : "isolated";
         return route;
     }
+    if (obj.frames !== undefined) throw new Error(`${where}: "frames" applies to onSite and onPage only`);
     if (obj.when !== undefined) throw new Error(`${where}: "when" applies to onSite, onPage, onOverlay and site only`);
     if (obj.navigation !== undefined) throw new Error(`${where}: "navigation" applies to onSite, onPage, onOverlay and site only`);
     if (obj.defaultMode !== undefined) throw new Error(`${where}: "defaultMode" applies to tweak.site only`);
@@ -438,6 +450,18 @@ export function routeMatches(route: RouteMeta, url: string, method?: string, typ
     if (route.methods && method && !route.methods.includes(method.toUpperCase())) return false;
     if (route.resourceTypes && type && !route.resourceTypes.includes(type)) return false;
     return true;
+}
+
+/** Whether a route runs in a frame (`top`: the tab's top frame): onSite and onPage run in iframes only with `frames: "all"`. */
+export const runsInFrame = (route: Pick<RouteMeta, "frames">, top: boolean): boolean => top || route.frames === "all";
+
+/** Whether this code runs in the tab's top frame (no window, as in a worker or test: yes). */
+export function isTopFrame(): boolean {
+    try {
+        return typeof window === "undefined" || window === window.top;
+    } catch {
+        return false;
+    }
 }
 
 /** Whether the route re-checks its match on in-place URL changes (`navigation: "match" | "every"`). */
