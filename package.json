@@ -19,11 +19,13 @@
     "test:e2e": "node scripts/e2e.mjs",
     "test:e2e:mv3": "tsx test/mv3.e2e.ts",
     "test:e2e:release": "node scripts/e2e.mjs --all --release",
+    "coverage:e2e": "node scripts/coverageReport.mjs",
     "test:smoke": "tsx test/smoke.e2e.ts",
     "test:e2e:samples": "tsx test/samples.e2e.ts",
     "screenshots": "tsx scripts/screenshots.ts"
   },
   "devDependencies": {
+    "@jridgewell/trace-mapping": "^0.3.31",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
     "@types/chrome": "^0.0.280",

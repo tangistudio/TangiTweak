@@ -56,21 +56,34 @@ export function startCoverage(opts: { ctx: any; extId: string; devtoolsPort: str
     };
     for (const p of opts.ctx.pages()) watch(p);
     opts.ctx.on("page", watch);
+    // the service worker, the offscreen document and overlay frames (iframes in
+    // web pages) don't close through the test: read them every few seconds, so
+    // a worker the suite stops (or Chrome reaps) leaves what it ran
+    const browser = puppeteer.connect({ browserURL: `http://127.0.0.1:${opts.devtoolsPort}`, defaultViewport: null }).catch(() => null);
+    const snapTargets = async (all: boolean): Promise<void> => {
+        const b = await browser;
+        if (!b) return;
+        for (const t of b.targets()) {
+            if (!t.url().startsWith(prefix)) continue;
+            // extension pages (the Editor) are read when they close; at the end, everything
+            if (!all && t.type() === "page") continue;
+            try {
+                const cdp = await t.createCDPSession();
+                add((await cdp.send("Profiler.getBestEffortCoverage")).result as ScriptCoverage[]);
+                await cdp.detach();
+            } catch {}
+        }
+    };
+    let polling = Promise.resolve();
+    const poll = setInterval(() => {
+        polling = polling.then(() => snapTargets(false));
+    }, 3000);
     return {
         async finish() {
-            // what's still open: pages, the service worker, the offscreen document
-            const b = await puppeteer.connect({ browserURL: `http://127.0.0.1:${opts.devtoolsPort}`, defaultViewport: null }).catch(() => null);
-            if (b) {
-                for (const t of b.targets()) {
-                    if (!t.url().startsWith(prefix)) continue;
-                    try {
-                        const cdp = await t.createCDPSession();
-                        add((await cdp.send("Profiler.getBestEffortCoverage")).result as ScriptCoverage[]);
-                        await cdp.detach();
-                    } catch {}
-                }
-                await b.disconnect();
-            }
+            clearInterval(poll);
+            await polling;
+            await snapTargets(true);
+            await (await browser)?.disconnect();
             mkdirSync(dir, { recursive: true });
             const out = Object.fromEntries([...ran].map(([file, fns]) => [file, [...fns].map(([start, name]) => [start, name])]));
             writeFileSync(path.join(dir, `${opts.suite}-${process.pid}.json`), JSON.stringify(out));
