@@ -1108,6 +1108,8 @@ export function createPipeline(
             pageStrategy.runRequestDecision(msg.url, method, tabId, pageRequestBody(msg)).then((r) => {
                 reportSkipped(tabId, { url: msg.url, method, type: "xmlhttprequest" }, winnerOf(r, "page"));
                 if (r?.kind === "respond") recordNetBody({ tabId, url: msg.url, method, modified: r.content, mime: r.mime, status: r.status || 200 });
+                // a request answered (or blocked) in the page never reaches webRequest: its scripts count on the badge here
+                if (r && tabId >= 0) noteRequestForBadge?.(tabId, msg.url);
                 sendResponse(r || null);
             });
             return true;

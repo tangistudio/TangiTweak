@@ -1380,6 +1380,29 @@ export class FakeBrowser {
     }
 
     /**
+     * the toolbar popup (action.default_popup): an extension page that isn't a
+     * tab, so "the active tab" is still the page under it. `close()` it like a
+     * user clicking away.
+     */
+    async openPopup(): Promise<{ window: any; document: any; close(): Promise<void> }> {
+        const page = this.happy.newPage();
+        await page.goto(`${this.origin}/${this.manifest.action?.default_popup ?? "popup.html"}`);
+        await this.loaded(page.mainFrame.window);
+        return {
+            get window() {
+                return page.mainFrame.window;
+            },
+            get document() {
+                return page.mainFrame.document;
+            },
+            close: async () => {
+                for (const [frame, ctx] of this.framePages) if (frame.page === page) ctx.destroy(), this.framePages.delete(frame);
+                await page.close();
+            },
+        };
+    }
+
+    /**
      * a context like an extension page (the Editor, the popup) without a
      * window: `send` messages the worker as that page would
      */

@@ -60,6 +60,13 @@ for (const [abs, fc] of Object.entries(JSON.parse(readFileSync(unitFile, "utf8")
             if (fc.f[k] > 0) ran.add(line);
         }
     }
+    // Vitest's function map leaves out many arrow functions: a line whose statements ran counts too
+    for (const [k, st] of Object.entries(fc.statementMap ?? {})) {
+        const line = st.start?.line;
+        if (!line) continue;
+        all.add(line);
+        if (fc.s[k] > 0) ran.add(line);
+    }
     unitRan.set(rel, ran);
     unitAll.set(rel, all);
 }
@@ -121,6 +128,7 @@ function ranIn(dir, what) {
 }
 const e2eRan = ranIn(e2eDir, "e2e");
 const fakeRan = ranIn(fakeDir, "fake browser");
+if (!e2eRan.size) throw new Error("no e2e coverage mapped to src/: dist-chrome has no source maps for the recorded run (rerun without --report)");
 
 // ---- report ----
 const rows = [];
