@@ -57,6 +57,16 @@ async function waitFor<T>(fn: () => Promise<T>, ok: (v: T) => boolean, ms = 1000
 export async function checkPackages(ctx: any, mgr: any, origin: string, check: Check, opts: { label?: string } = {}): Promise<void> {
     const t = (s: string) => `packages${opts.label ?? ""}: ${s}`;
     const send = (msg: any): Promise<any> => mgr.evaluate((m: any) => new Promise((r) => chrome.runtime.sendMessage(m, (x: any) => r(x ?? null))), msg);
+    // the Editor's parts (its Explorer marks, dialogs, Monaco) run where `mgr` is the Editor (not the fake browser's stand-in)
+    const editor: boolean = await mgr.evaluate(() => !!document.querySelector("#script-list"));
+    await packageInstallAndUpdate(ctx, mgr, origin, check, t, send, editor);
+    if (editor) await packagesInEditor(ctx, mgr, origin, check, t, send);
+}
+
+type Send = (msg: any) => Promise<any>;
+
+/** a package installed from its link, running, an update waiting for review, applied, rolled back */
+async function packageInstallAndUpdate(ctx: any, mgr: any, origin: string, check: Check, t: (s: string) => string, send: Send, editor: boolean): Promise<void> {
     version = 1;
     const src = `${origin}/pkg/package.json`;
 
@@ -96,8 +106,10 @@ export async function checkPackages(ctx: any, mgr: any, origin: string, check: C
     check(t("the installed entry runs with its library and JSON"), out === "PKG-OK!", out);
 
     await mgr.bringToFront();
-    const badge = await mgr.waitForSelector('#script-list li.script-item[data-id="dir:demo"] .file-icon.package', { timeout: 8000 }).then(() => true, () => false);
-    check(t("the Explorer shows the package's folder with the package icon"), badge);
+    if (editor) {
+        const badge = await mgr.waitForSelector('#script-list li.script-item[data-id="dir:demo"] .file-icon.package', { timeout: 8000 }).then(() => true, () => false);
+        check(t("the Explorer shows the package's folder with the package icon"), badge);
+    }
 
     // an update that adds a route waits for review
     version = 2;
@@ -108,17 +120,22 @@ export async function checkPackages(ctx: any, mgr: any, origin: string, check: C
         !!held?.pending && held.revision === pkg.revision && held.pending.added.some((a: string) => a.includes("/pkg-other")),
         JSON.stringify({ pending: held?.pending && { added: held.pending.added, reasons: held.pending.reasons }, error: held?.lastError })
     );
-    const pendingBadge = await mgr.waitForSelector("#script-list .pkg-ind.pending", { timeout: 8000 }).then(() => true, () => false);
-    check(t("the Explorer marks the waiting update"), pendingBadge);
+    if (editor) {
+        const pendingBadge = await mgr.waitForSelector("#script-list .pkg-ind.pending", { timeout: 8000 }).then(() => true, () => false);
+        check(t("the Explorer marks the waiting update"), pendingBadge);
 
-    // clicking the mark reviews the update in the Install dialog
-    await mgr.click("#script-list .pkg-ind.pending").catch(() => {});
-    const applyShown = await mgr.waitForSelector("#install-dialog #update-apply", { timeout: 15000 }).then(() => true, () => false);
-    const rvText = await mgr.evaluate(() => (document.querySelector("#install-dialog") as HTMLElement | null)?.innerText || "");
-    check(t("the update review (a dialog in the Editor) shows what the update adds"), applyShown && rvText.includes("Review Update") && rvText.includes("/pkg-other"), rvText.slice(0, 400));
-    if (applyShown) await mgr.click("#update-apply");
-    await mgr.waitForSelector("#install-dialog >> text=Open in the Editor", { timeout: 15000 }).catch(() => {});
-    await mgr.keyboard.press("Escape");
+        // clicking the mark reviews the update in the Install dialog
+        await mgr.click("#script-list .pkg-ind.pending").catch(() => {});
+        const applyShown = await mgr.waitForSelector("#install-dialog #update-apply", { timeout: 15000 }).then(() => true, () => false);
+        const rvText = await mgr.evaluate(() => (document.querySelector("#install-dialog") as HTMLElement | null)?.innerText || "");
+        check(t("the update review (a dialog in the Editor) shows what the update adds"), applyShown && rvText.includes("Review Update") && rvText.includes("/pkg-other"), rvText.slice(0, 400));
+        if (applyShown) await mgr.click("#update-apply");
+        await mgr.waitForSelector("#install-dialog >> text=Open in the Editor", { timeout: 15000 }).catch(() => {});
+        await mgr.keyboard.press("Escape");
+    } else {
+        // what the review's Apply sends
+        await send({ type: "packageApply", id: pkg.id });
+    }
     const updated = (await send({ type: "listPackages" }))?.[pkg.id];
     // hot updates reach the tabs on screen; a hidden one catches up when it's shown (pipeline.ts pushHotUpdate)
     await page.bringToFront();
@@ -132,7 +149,10 @@ export async function checkPackages(ctx: any, mgr: any, origin: string, check: C
     for (const s of (await send({ type: "listScripts" })) || []) if (s.meta.name.startsWith("demo/")) await send({ type: "deleteScript", id: s.id });
     for (const d of (await send({ type: "listDataFiles" })) || []) if (d.path.startsWith("demo/")) await send({ type: "deleteDataFile", id: d.id });
     await send({ type: "packageForget", id: pkg.id });
+}
 
+/** the Editor's side: the Install dialog (a dropped file, a dropped link), New Tweak…, package.json problems, Export Package… */
+async function packagesInEditor(ctx: any, mgr: any, origin: string, check: Check, t: (s: string) => string, send: Send): Promise<void> {
     // the Explorer's Install Tweak… button opens the dialog on the picker; a lone script file dropped on it isn't a tweak
     await mgr.click("#btn-install");
     const picker = await mgr.waitForSelector("#install-dialog #install-drop", { timeout: 8000 }).then(() => true, () => false);

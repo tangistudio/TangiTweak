@@ -44,6 +44,8 @@ export function block(name: string, run: (s: Block) => Promise<void>, opts: { us
             const { ctx, mgr, extId } = await playwrightShaped(b);
             const results: { name: string; ok: boolean; extra?: string }[] = [];
             await run({ b, ctx, mgr, extId, check: (name, ok, extra) => void results.push({ name, ok, extra }) });
+            // FAKE_BROWSER_CHECKS=1: every check the block made
+            if (process.env.FAKE_BROWSER_CHECKS) for (const r of results) console.log(`${r.ok ? "PASS" : "FAIL"}  ${r.name}${r.extra ? ` — ${r.extra.slice(0, 160)}` : ""}`);
             expect(results.filter((r) => !r.ok).map((r) => `${r.name} — ${(r.extra ?? "").slice(0, 300)}`)).toEqual([]);
             expect(results.length).toBeGreaterThan(0);
             expect(b.errors.map((e) => `${e.where}: ${String((e.error as any)?.stack ?? e.error).slice(0, 300)}`)).toEqual([]);

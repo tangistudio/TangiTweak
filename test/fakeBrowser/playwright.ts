@@ -33,6 +33,26 @@ async function poll<T>(read: () => Promise<T> | T, ok: (v: T) => boolean, timeou
     }
 }
 
+/**
+ * Playwright's selectors as the check blocks use them: CSS, `text=…` (the
+ * innermost elements whose text has it) and `a >> b` (b inside a)
+ */
+export function queryAll(doc: any, selector: string): any[] {
+    let roots: any[] = doc ? [doc] : [];
+    for (const raw of selector.split(">>").map((p) => p.trim())) {
+        const out: any[] = [];
+        for (const root of roots) {
+            if (raw.startsWith("text=")) {
+                const want = raw.slice(5).replace(/^(["'])(.*)\1$/, "$2");
+                const has = (el: any) => (el.textContent ?? "").includes(want);
+                for (const el of root.querySelectorAll("*")) if (has(el) && ![...el.children].some(has)) out.push(el);
+            } else out.push(...root.querySelectorAll(raw));
+        }
+        roots = [...new Set(out)];
+    }
+    return roots;
+}
+
 const NO_LAYOUT = "the fake browser has no layout: this check needs the browser e2e suites";
 
 /** a frame (the page's main frame, an iframe, an overlay frame) */
@@ -114,7 +134,7 @@ class FakeFrame {
 
     async waitForSelector(sel: string, opts: { timeout?: number; state?: "attached" | "visible" | "hidden" | "detached" } = {}): Promise<FakeLocator | null> {
         const gone = opts.state === "hidden" || opts.state === "detached";
-        await poll(() => !!this.document?.querySelector(sel), (has) => has !== gone, opts.timeout ?? 30_000, `waitForSelector ${sel}`);
+        await poll(() => queryAll(this.document, sel).length > 0, (has) => has !== gone, opts.timeout ?? 30_000, `waitForSelector ${sel}`);
         return gone ? null : this.locator(sel);
     }
 
@@ -135,7 +155,7 @@ class FakeFrame {
     }
 
     async textContent(sel: string): Promise<string | null> {
-        return this.document?.querySelector(sel)?.textContent ?? null;
+        return queryAll(this.document, sel)[0]?.textContent ?? null;
     }
 
     async title(): Promise<string> {
@@ -154,7 +174,7 @@ class FakeLocator {
         readonly index: number
     ) {}
     private all(): any[] {
-        return [...(this.frame.document?.querySelectorAll(this.sel) ?? [])];
+        return queryAll(this.frame.document, this.sel);
     }
     private el(): any {
         const all = this.all();
