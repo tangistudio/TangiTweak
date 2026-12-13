@@ -18,7 +18,7 @@
  * `overlayServerRoute` serves the pages; call it in the suite's test server.
  */
 import type http from "node:http";
-import { deleteTweak, saveTweak, settle } from "./e2eTweak";
+import { deleteTweak, logLines, saveTweak, settle } from "./e2eTweak";
 
 type Check = (name: string, ok: boolean, extra?: string) => void;
 
@@ -599,7 +599,7 @@ export async function checkOverlayShortcuts(ctx: any, mgr: any, origin: string, 
     const made = await state();
     check(t("page-made key events don't trigger it"), made.shown === true, JSON.stringify(made));
 
-    const lines: string[] = await mgr.evaluate(() => [...document.querySelectorAll("#log-entries .log-line")].map((l) => (l as HTMLElement).dataset.text || ""));
+    const lines = await logLines(mgr);
     check(
         t("a Log warning names the script that keeps the keys"),
         lines.some((l) => l.includes("[keys second/index]") && l.includes("Alt+Shift+H") && l.includes('"keys first/index" (earlier in the list) uses these keys too')),
@@ -613,7 +613,7 @@ export async function checkOverlayShortcuts(ctx: any, mgr: any, origin: string, 
         return n;
     };
     await (await f1.frameElement()).evaluate((el: Element) => el.remove());
-    const evictLines = () => mgr.evaluate(() => [...document.querySelectorAll("#log-entries .log-line")].map((l) => (l as HTMLElement).dataset.text || "").filter((l) => l.includes("removed by another extension")));
+    const evictLines = async () => (await logLines(mgr)).filter((l) => l.includes("removed by another extension"));
     const evicted: string[] = await waitFor(evictLines, (v) => v.length > 0, 5000);
     check(t("a frame removed by another extension logs a warning naming the script"), evicted.length === 1 && evicted[0].includes("[keys first/index]"), JSON.stringify(evicted));
     await page.keyboard.press("Alt+Shift+KeyH");
@@ -671,7 +671,7 @@ export async function checkPageShortcuts(ctx: any, mgr: any, origin: string, che
     check(t("the page doesn't see a before-page key"), !one.pageKeys.includes("KeyJ"), JSON.stringify(one.pageKeys));
     if (!opts.separateWorlds) {
         check(t("the same keys in a second script stay with the first"), one.n2 === "0", JSON.stringify(one));
-        const lines: string[] = await mgr.evaluate(() => [...document.querySelectorAll("#log-entries .log-line")].map((l) => (l as HTMLElement).dataset.text || ""));
+        const lines = await logLines(mgr);
         check(
             t("a Log warning names the script that keeps the keys"),
             lines.some((l) => l.includes("[page keys second/index] onPage: shortcut Alt+Shift+J") && l.includes('"page keys first/index" (earlier in the list)')),

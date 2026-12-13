@@ -35,3 +35,20 @@ export const deleteTweak = (send: Send, folder: string): Promise<any> => send({ 
  * waitFor where it matters.
  */
 export const settle = (send: Send, quietMs?: number): Promise<any> => send({ type: "whenIdle", ...(quietMs === undefined ? {} : { quietMs }) });
+
+/**
+ * The Log's lines (their text): the Editor's Log panel, or for a page
+ * without one (the fake browser's stand-in Editor) the extension's log as
+ * the Editor gets it (the `logs` port's replay).
+ */
+export const logLines = (mgr: any): Promise<string[]> =>
+    mgr.evaluate(() => {
+        const panel = document.querySelector("#log-entries");
+        if (panel) return [...panel.querySelectorAll(".log-line")].map((l) => (l as HTMLElement).dataset.text || l.textContent || "");
+        return new Promise<string[]>((done) => {
+            const out: string[] = [];
+            const port = chrome.runtime.connect({ name: "logs" });
+            port.onMessage.addListener((m: any) => m?.type === "log" && out.push(m.entry.message));
+            setTimeout(() => (port.disconnect(), done(out)), 300);
+        });
+    });

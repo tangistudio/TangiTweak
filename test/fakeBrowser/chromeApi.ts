@@ -27,13 +27,13 @@ export function makeChrome(b: FakeBrowser, ctx: Context): any {
         });
         if (typeof cb === "function") {
             p.then(
-                (v) => later(() => ctx.withLastError(undefined, () => cb(v))),
+                (v) => later(() => ctx.withLastError(undefined, () => cb(ctx.own(v)))),
                 (e) => later(() => ctx.withLastError(errText(e), () => cb(undefined)))
             );
             return undefined;
         }
         return p.then(
-            (v) => new Promise((r) => later(() => r(v))),
+            (v) => new Promise((r) => later(() => r(ctx.own(v)))),
             (e) => new Promise((_r, rej) => later(() => rej(e instanceof Error ? e : new Error(String(e)))))
         );
     };
@@ -49,12 +49,12 @@ export function makeChrome(b: FakeBrowser, ctx: Context): any {
         const message = args.length >= 2 && typeof args[0] === "string" && args[1] !== undefined && typeof args[1] !== "function" ? args[1] : args[0];
         const sent = b.sendRuntimeMessage(ctx, message);
         if (cb) {
-            void sent.then((r) => ctx.withLastError(r.error, () => cb(r.response)));
+            void sent.then((r) => ctx.withLastError(r.error, () => cb(ctx.own(r.response))));
             return undefined;
         }
         return sent.then((r) => {
             if (r.error === "Could not establish connection. Receiving end does not exist.") throw new Error(r.error);
-            return r.response;
+            return ctx.own(r.response);
         });
     };
     const runtime: any = {
@@ -129,6 +129,7 @@ export function makeChrome(b: FakeBrowser, ctx: Context): any {
                     .filter((t) => (q.active === undefined || t.active === q.active) && (q.status === undefined || t.status === q.status))
                     .filter((t) => !q.url || [q.url].flat().some((p: string) => matchesPattern(p, t.url)))
                     .filter((t) => q.windowId === undefined || q.windowId < 0 || t.windowId === q.windowId)
+                    .filter((t) => !(q.currentWindow || q.lastFocusedWindow || q.windowId === -2) || t.windowId === b.focusedWindow)
                     .map((t) => t.info())
             ),
         get: (id: number, cb?: unknown) => call(cb, () => tabOf(id).info()),
@@ -136,7 +137,7 @@ export function makeChrome(b: FakeBrowser, ctx: Context): any {
         create: (props: any, cb?: unknown) =>
             call(cb, () => {
                 const tab = b.createTab(props.active ?? true);
-                b.track(tab.page.goto(new URL(props.url ?? "about:blank", b.origin + "/").href).then(() => b.settle()));
+                b.track(tab.page.goto(new URL(props.url ?? "about:blank", b.origin + "/").href));
                 return { ...tab.info(), pendingUrl: props.url };
             }),
         update: (...args: any[]) => {
@@ -145,26 +146,27 @@ export function makeChrome(b: FakeBrowser, ctx: Context): any {
             return call(cb, () => {
                 const tab = tabOf(id);
                 if (props.active) b.activate(id);
-                if (props.url) b.track(tab.navigate(props.url));
+                // (tracked: the load, not a settle, which waits for what's tracked)
+                if (props.url) b.track(tab.page.goto(new URL(props.url, tab.url).href));
                 return tab.info();
             });
         },
         reload: (...args: any[]) => {
             const cb = lastArgFn(args);
             const id: number = typeof args[0] === "number" ? args[0] : (ctx.tab?.id ?? -1);
-            return call(cb, () => void b.track(tabOf(id).reload()));
+            return call(cb, () => void b.track(tabOf(id).page.goto(tabOf(id).url)));
         },
         remove: (ids: number | number[], cb?: unknown) => call(cb, async () => void (await Promise.all([ids].flat().map((id) => b.closeTab(id))))),
         sendMessage: (tabId: number, message: unknown, ...rest: any[]) => {
             const cb = lastArgFn(rest);
             const sent = b.sendTabMessage(ctx, tabId, message, rest[0] ?? {});
             if (cb) {
-                void sent.then((r) => ctx.withLastError(r.error, () => cb(r.response)));
+                void sent.then((r) => ctx.withLastError(r.error, () => cb(ctx.own(r.response))));
                 return undefined;
             }
             return sent.then((r) => {
                 if (r.error === "Could not establish connection. Receiving end does not exist.") throw new Error(r.error);
-                return r.response;
+                return ctx.own(r.response);
             });
         },
         onCreated: ev("tabs.onCreated"),
@@ -177,21 +179,31 @@ export function makeChrome(b: FakeBrowser, ctx: Context): any {
         onDetached: ev("tabs.onDetached"),
         onMoved: ev("tabs.onMoved"),
     };
-    const win = (populate?: boolean) => ({ id: 1, focused: true, type: "normal", state: "normal", incognito: false, alwaysOnTop: false, ...(populate ? { tabs: [...b.tabs.values()].map((t) => t.info()) } : {}) });
+    const win = (populate?: boolean, id = b.focusedWindow) => ({ id, focused: id === b.focusedWindow, type: "normal", state: "normal", incognito: false, alwaysOnTop: false, ...(populate ? { tabs: [...b.tabs.values()].filter((t) => t.windowId === id).map((t) => t.info()) } : {}) });
     chrome.windows = {
         WINDOW_ID_NONE: -1,
         WINDOW_ID_CURRENT: -2,
-        get: (_id: number, opts?: any, cb?: unknown) => call(typeof opts === "function" ? opts : cb, () => win(opts?.populate)),
+        get: (id: number, opts?: any, cb?: unknown) =>
+            call(typeof opts === "function" ? opts : cb, () => {
+                if (!b.windows.has(id)) throw new Error(`No window with id: ${id}.`);
+                return win(opts?.populate, id);
+            }),
         getCurrent: (opts?: any, cb?: unknown) => call(typeof opts === "function" ? opts : cb, () => win(opts?.populate)),
         getLastFocused: (opts?: any, cb?: unknown) => call(typeof opts === "function" ? opts : cb, () => win(opts?.populate)),
-        getAll: (opts?: any, cb?: unknown) => call(typeof opts === "function" ? opts : cb, () => [win(opts?.populate)]),
+        getAll: (opts?: any, cb?: unknown) => call(typeof opts === "function" ? opts : cb, () => [...b.windows].map((id) => win(opts?.populate, id))),
         create: (props: any, cb?: unknown) =>
             call(cb, () => {
-                const tab = b.createTab(true);
-                if (props?.url) b.track(tab.page.goto(new URL(props.url, b.origin + "/").href));
-                return { ...win(), tabs: [tab.info()] };
+                const id = b.createWindow(props?.focused !== false);
+                const tab = b.createTab(true, id);
+                const url = [props?.url ?? "about:blank"].flat()[0];
+                b.track(tab.page.goto(new URL(url, b.origin + "/").href));
+                return { ...win(false, id), tabs: [tab.info()] };
             }),
-        update: (_id: number, _p: unknown, cb?: unknown) => call(cb, () => win()),
+        update: (id: number, p: any, cb?: unknown) =>
+            call(cb, () => {
+                if (p?.focused) b.focusedWindow = id;
+                return win(false, id);
+            }),
         remove: (_id: number, cb?: unknown) => call(cb, () => undefined),
         onFocusChanged: ev("windows.onFocusChanged"),
         onCreated: ev("windows.onCreated"),

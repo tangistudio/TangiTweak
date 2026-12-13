@@ -8,7 +8,7 @@
  * `rulesServerRoute` serves the endpoints; call it first in the suite's
  * test server.
  */
-import { deleteTweak, saveTweak } from "./e2eTweak";
+import { deleteTweak, logLines, saveTweak } from "./e2eTweak";
 import type http from "node:http";
 
 type Check = (name: string, ok: boolean, extra?: string) => void;
@@ -64,7 +64,7 @@ export async function checkRulesStrategy(ctx: any, mgr: any, origin: string, che
     }, indSel);
     check(t("a handler reading ctx.method → red ⚠ naming the handler and reason"), !!ind && ind.aria === "rules error" && /onRequest #2: rules are fixed.*ctx\.method/.test(ind.title), JSON.stringify(ind));
     const problem = await mgr.waitForFunction(() => [...document.querySelectorAll("#problems-list .pb-item.error")].some((l) => /onRequest #2: .*ctx\.method/.test(l.textContent || "") && /\[Ln 2\b/.test(l.textContent || "")), null, { timeout: 8000 }).then(() => true, () => false);
-    const logged = await mgr.evaluate(() => [...document.querySelectorAll("#log-entries .log-line")].some((l) => /rules error/.test((l as HTMLElement).dataset.text || l.textContent || "")));
+    const logged = (await logLines(mgr)).some((l) => /rules error/.test(l));
     check(t("a rules error in the Problems view at its handler's line, not in the Log"), problem && !logged, JSON.stringify({ problem, logged }));
     const listed = (await send({ type: "listScripts" })).find((s: any) => s.id === "s_rules");
     check(t("listScripts carries the per-handler rule error"), listed?.ruleErrors?.length === 1 && /^onRequest #2:/.test(listed.ruleErrors[0]), JSON.stringify(listed?.ruleErrors));

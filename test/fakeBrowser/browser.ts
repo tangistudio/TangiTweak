@@ -27,13 +27,18 @@ import HappyURL from "happy-dom/lib/url/URL.js";
 import BrowserWindowClass from "happy-dom/lib/window/BrowserWindow.js";
 import WindowBrowserContext from "happy-dom/lib/window/WindowBrowserContext.js";
 import JavaScriptCompiler from "happy-dom/lib/javascript/JavaScriptCompiler.js";
+import BrowserFrameFactory from "happy-dom/lib/browser/utilities/BrowserFrameFactory.js";
+import HTMLIFrameElement from "happy-dom/lib/nodes/html-iframe-element/HTMLIFrameElement.js";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { FakeEvent, StorageData, setListenerErrorHandler, type StorageChanges } from "./events";
-import { FakeMessageChannel, FakePort, closeChannels, installPostMessage, jsonCopy, later, link } from "./ports";
+import { FakeMessageChannel, FakePort, closeChannels, installPostMessage, jsonCopy, later, link, targetOf, viewOf } from "./ports";
 import { matchesScript } from "./match";
 import { makeChrome } from "./chromeApi";
+import { cloneInto, jsonInto, realmOf, type Realm } from "./realm";
 
 const ROOT = path.resolve(new URL("../..", import.meta.url).pathname);
+/** Chrome on a Mac (the extension reads the platform for Mod = ⌘) */
+export const CHROME_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 const NO_RECEIVER = "Could not establish connection. Receiving end does not exist.";
 const PORT_CLOSED = "The message port closed before a response was received.";
 
@@ -96,6 +101,73 @@ const evaluateScript = PropertySymbol.evaluateScript;
 const compile = JavaScriptCompiler.prototype.compile;
 JavaScriptCompiler.prototype.compile = function (this: unknown, url: string, code: string) {
     return compile.call(this, url, code + "\n");
+};
+
+/** the fake browser a happy-dom Browser belongs to */
+const owners = new WeakMap<object, FakeBrowser>();
+
+// An unhandled rejection or uncaught error in a page or a world (Chrome logs
+// "Uncaught (in promise)" to its console) would fail the whole Vitest run:
+// while fake browsers are open, those land in their `uncaught` list instead.
+// Anything else still reaches the listeners that were there.
+const open = new Set<FakeBrowser>();
+const fromFake = (e: unknown): boolean => /#ttw|userscript:/.test(String((e as any)?.stack ?? ""));
+let saved: { rejection: Function[]; exception: Function[] } | null = null;
+const onRejection = (reason: unknown, p: unknown) => {
+    if (fromFake(reason)) for (const b of open) b.uncaught.push(reason);
+    else for (const l of saved?.rejection ?? []) l(reason, p);
+};
+const onException = (err: unknown, origin: unknown) => {
+    if (fromFake(err)) for (const b of open) b.uncaught.push(err);
+    else for (const l of saved?.exception ?? []) l(err, origin);
+};
+function opened(b: FakeBrowser): void {
+    if (!open.size) {
+        saved = { rejection: process.listeners("unhandledRejection"), exception: process.listeners("uncaughtException") };
+        process.removeAllListeners("unhandledRejection").on("unhandledRejection", onRejection);
+        process.removeAllListeners("uncaughtException").on("uncaughtException", onException);
+    }
+    open.add(b);
+}
+function closed(b: FakeBrowser): void {
+    if (!open.delete(b) || open.size || !saved) return;
+    process.off("unhandledRejection", onRejection).off("uncaughtException", onException);
+    for (const l of saved.rejection) process.on("unhandledRejection", l as any);
+    for (const l of saved.exception) process.on("uncaughtException", l as any);
+    saved = null;
+}
+
+// an iframe without a src is about:blank (happy-dom would load the parent's URL again)
+const iframeSrc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "src")!;
+Object.defineProperty(HTMLIFrameElement.prototype, "src", {
+    ...iframeSrc,
+    get(this: any) {
+        return iframeSrc.get!.call(this) || "about:blank";
+    },
+});
+// a cross-origin iframe's contentWindow: the same view of that window its own frames see
+const contentWindow = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "contentWindow")!;
+Object.defineProperty(HTMLIFrameElement.prototype, "contentWindow", {
+    ...contentWindow,
+    get(this: any) {
+        const w = contentWindow.get!.call(this);
+        if (!w || w.constructor?.name !== "CrossOriginBrowserWindow") return w;
+        const target = targetOf(w);
+        return target ? viewOf(target) : w;
+    },
+});
+// a srcdoc frame gets its document written in place (no navigation): its first open() is its document_start
+const createChildFrame = BrowserFrameFactory.createChildFrame;
+BrowserFrameFactory.createChildFrame = function (this: unknown, parent: any) {
+    const frame = createChildFrame.call(this, parent);
+    const doc: any = frame.window?.document;
+    if (doc)
+        doc.open = function (this: any, ...args: unknown[]) {
+            delete doc.open;
+            owners.get(frame.page.context.browser)?.onWindow(frame.window);
+            return doc.open(...args);
+        };
+    return frame;
 };
 
 /** the language's own globals: each world has its own */
@@ -169,9 +241,19 @@ export class Context {
         return e;
     }
 
+    /** the built-ins of its vm context: what it receives is made with them */
+    get realm(): Realm | undefined {
+        return this.global ? realmOf(this.global) : undefined;
+    }
+
+    /** a JSON value (a message, an API result) as this context's own */
+    own<T>(v: T): T {
+        return v !== null && typeof v === "object" && (Array.isArray(v) || Object.getPrototypeOf(v) === Object.prototype) ? jsonInto(v, this.realm) : v;
+    }
+
     /** dispatch `name` here if anything listens */
     emit(name: string, ...args: any[]): void {
-        if (this.alive) this.events.get(name)?.dispatch(...args);
+        if (this.alive) this.events.get(name)?.dispatch(...args.map((a) => this.own(a)));
     }
 
     withLastError(message: string | undefined, fn: () => void): void {
@@ -244,6 +326,12 @@ export class Doc {
     get url(): string {
         return this.win.location.href;
     }
+    /** about:blank / srcdoc: its URL is local; scripts match it by its parent's */
+    local = false;
+    parentUrl: string | undefined;
+    get matchUrl(): string {
+        return this.parentUrl ?? this.url;
+    }
 
     destroy(): void {
         if (!this.alive) return;
@@ -262,9 +350,14 @@ export class Doc {
 
 /** a browser tab: a happy-dom page */
 export class Tab {
+    /** the active tab of its window (on screen) */
     active = true;
     status: "loading" | "complete" = "loading";
-    readonly windowId = 1;
+    windowId = 1;
+    /** run in the page's own world first thing in each new document (Playwright's addInitScript) */
+    readonly initScripts: string[] = [];
+    /** answers the page's alert / confirm / prompt (default: dismissed) */
+    onDialog?: (d: { type: "alert" | "confirm" | "prompt"; message: string; defaultValue?: string }) => unknown;
 
     constructor(
         readonly browser: FakeBrowser,
@@ -383,6 +476,10 @@ export class FakeBrowser {
     /** errors thrown in the extension's code (any context), and pages' uncaught errors */
     readonly errors: { where: string; error: unknown }[] = [];
     readonly uncheckedLastErrors: string[] = [];
+    /** unhandled rejections and uncaught errors in pages and worlds (what Chrome logs as "Uncaught") */
+    readonly uncaught: unknown[] = [];
+    /** told about every new tab (the test's and the extension's) */
+    readonly tabCreated = new Set<(tab: Tab) => void>();
     /** what the extension logged (background and pages), newest last */
     readonly consoleLines: { where: string; level: string; text: string }[] = [];
     worker?: Context;
@@ -415,6 +512,7 @@ export class FakeBrowser {
                 suppressInsecureJavaScriptEnvironmentWarning: true,
                 suppressCodeGenerationFromStringsWarning: true,
                 disableComputedStyleRendering: true,
+                navigator: { userAgent: CHROME_UA, maxTouchPoints: 0 },
                 fetch: {
                     disableSameOriginPolicy: true,
                     interceptor: {
@@ -425,6 +523,8 @@ export class FakeBrowser {
                 navigation: { beforeContentCallback: (win: any) => this.onWindow(win) },
             },
         });
+        owners.set(this.happy, this);
+        opened(this);
     }
 
     /** starts the browser with the extension installed (its worker runs) */
@@ -440,6 +540,7 @@ export class FakeBrowser {
     /** a file of the extension (dist-chrome), cached */
     file(p: string): Buffer | undefined {
         const rel = p.replace(/^\/+/, "").split(/[?#]/)[0];
+        if (rel === BLANK_PAGE) return Buffer.from("<!doctype html><html><head><title>TangiTweak</title></head><body></body></html>");
         if (!this.files.has(rel)) {
             const abs = path.join(this.dist, rel);
             this.files.set(rel, abs.startsWith(this.dist) && fs.existsSync(abs) && fs.statSync(abs).isFile() ? fs.readFileSync(abs) : (undefined as any));
@@ -533,7 +634,7 @@ export class FakeBrowser {
                         heard = true;
                         let keep: unknown;
                         try {
-                            keep = fn(text === undefined ? undefined : JSON.parse(text), jsonCopy(sender), (r: unknown) => later(() => settle({ response: jsonCopy(r) })));
+                            keep = fn(text === undefined ? undefined : (t.realm ?? globalThis).JSON.parse(text), jsonInto(sender, t.realm), (r: unknown) => later(() => settle({ response: jsonCopy(r) })));
                         } catch (e) {
                             this.reportError(t, e);
                         }
@@ -580,7 +681,7 @@ export class FakeBrowser {
         const opener = new FakePort(name, undefined, from);
         const listening = this.extensionContexts().filter((c) => c !== from && c.events.get(eventName)?.hasListeners());
         this.trace(`${from.kind} connect "${name}" (${listening.length} listening)`);
-        const ends = listening.map((c) => new FakePort(name, from.sender(), c));
+        const ends = listening.map((c) => new FakePort(name, c.own(from.sender()), c));
         link(opener, ends);
         ends.forEach((end, i) => later(() => listening[i].alive && end.connected && listening[i].emit(eventName, end.api)));
         return opener;
@@ -749,7 +850,7 @@ export class FakeBrowser {
             btoa,
             indexedDB: this.idb,
             IDBKeyRange,
-            navigator: { userAgent: "Mozilla/5.0 (Macintosh) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36", language: "en-US", languages: ["en-US"], hardwareConcurrency: 8, onLine: true, storage: { estimate: async () => ({ usage: 0, quota: 1e10 }), persisted: async () => true } },
+            navigator: { userAgent: CHROME_UA, platform: "MacIntel", language: "en-US", languages: ["en-US"], hardwareConcurrency: 8, onLine: true, storage: { estimate: async () => ({ usage: 0, quota: 1e10 }), persisted: async () => true } },
             location: new ChromeURL(ctx.url),
             addEventListener: self.addEventListener.bind(self),
             removeEventListener: self.removeEventListener.bind(self),
@@ -785,28 +886,55 @@ export class FakeBrowser {
         return script(code, `${filename}#ttw${windowId(win)}`).runInContext(win);
     }
 
-    /** a world over `doc`'s DOM with its own globals (an isolated world or a user script world) */
+    /**
+     * a world over `doc`'s DOM with its own globals (an isolated world or a
+     * user script world): `window` is its own global, as in Chrome, so what
+     * the page sets on its window isn't seen here (nor the other way)
+     */
     private world(doc: Doc, ctx: Context): any {
         const win = doc.win;
         const sb: any = {};
+        let inner: any;
+        /** the page's window seen from here is this world's own */
+        const mine = (v: unknown) => (v === win ? inner : v);
+        // message listeners: an event from this window has this world's window as its source
+        const wrapped = new WeakMap<object, (e: any) => void>();
+        // and its data made in this world's realm (one copy per event)
+        const copies = new WeakMap<object, unknown>();
+        const dataOf = (e: any) => {
+            if (!copies.has(e)) copies.set(e, cloneInto(e.data, realmOf(sb)));
+            return copies.get(e);
+        };
+        const wrap = (type: string, fn: any) => {
+            if (type !== "message" || !fn) return fn;
+            let w = wrapped.get(fn);
+            if (!w) {
+                const call = typeof fn === "function" ? fn : (e: any) => fn.handleEvent(e);
+                wrapped.set(fn, (w = (e: any) => call(Object.create(e, { source: { value: e?.source === win ? inner : e?.source }, data: { value: dataOf(e) } }))));
+            }
+            return w;
+        };
+        const listen = {
+            addEventListener: (type: string, fn: any, o?: unknown) => win.addEventListener(type, wrap(type, fn), o),
+            removeEventListener: (type: string, fn: any, o?: unknown) => win.removeEventListener(type, (fn && wrapped.get(fn)) ?? fn, o),
+        };
         for (const k of doc.names) {
-            if (JS_GLOBALS.has(k) || k === "chrome" || k === "browser" || k === "window" || k === "self") continue;
-            const pristine = doc.pristine.has(k) ? doc.pristine.get(k) : undefined;
+            if (JS_GLOBALS.has(k) || k === "chrome" || k === "browser") continue;
+            const pristine = k in listen ? listen[k as keyof typeof listen] : doc.pristine.has(k) ? doc.pristine.get(k) : undefined;
+            const self = k === "window" || k === "self" || k === "frames" || k === "globalThis";
             Object.defineProperty(sb, k, {
                 configurable: true,
                 enumerable: true,
-                get: () => {
-                    if (pristine !== undefined) return pristine;
-                    return win[k];
-                },
+                get: () => (self ? inner : pristine !== undefined ? pristine : mine(win[k])),
                 set: (v) => Object.defineProperty(sb, k, { value: v, writable: true, configurable: true, enumerable: true }),
             });
         }
-        Object.defineProperty(sb, "window", { get: () => win });
-        Object.defineProperty(sb, "self", { get: () => win });
+        for (const k of ["window", "self", "frames"]) Object.defineProperty(sb, k, { configurable: true, enumerable: true, get: () => inner });
         sb.chrome = ctx.chrome;
         sb.console = this.contextConsole(`${ctx.kind} ${doc.url}`);
-        return vm.createContext(sb);
+        vm.createContext(sb);
+        inner = vm.runInContext("globalThis", sb);
+        return sb;
     }
 
     /** runs `code` in one of `doc`'s worlds ("MAIN", the content scripts', or a user script world) */
@@ -852,11 +980,19 @@ export class FakeBrowser {
     private originOf = (win: any): string => {
         const href = win?.location?.href ?? "";
         if (href.startsWith(this.origin + "/") && this.isSandboxPage(href)) return "null";
+        // about:blank and srcdoc documents have their creator's origin
+        if (/^about:(blank|srcdoc)/.test(href)) {
+            let parent: any;
+            try {
+                parent = this.frameOf(win)?.parentFrame?.window;
+            } catch {}
+            if (parent && parent !== win) return this.originOf(parent);
+        }
         return win?.location?.origin ?? "null";
     };
 
     /** a new document in a frame (navigation.beforeContentCallback): Chrome's document_start */
-    private onWindow(win: any): void {
+    onWindow(win: any): void {
         windowId(win);
         installPostMessage(win, callerWindow, this.originOf);
         win.MessageChannel = FakeMessageChannel;
@@ -864,19 +1000,29 @@ export class FakeBrowser {
         if (!win.URLPattern) win.URLPattern = (globalThis as any).URLPattern;
         win.addEventListener("error", (e: any) => this.errors.push({ where: `page ${win.location.href}`, error: e.error ?? e.message }));
         const frame = this.frameOf(win);
-        // happy-dom takes `top`/`parent` before it makes the new window: a navigated top frame's would be the old one
-        win[PropertySymbol.parent] = frame.parentFrame ? frame.parentFrame.window : win;
-        win[PropertySymbol.top] = frame.parentFrame ? frame.page.mainFrame.window : win;
+        // happy-dom takes `top`/`parent` before it makes the new window: a navigated top frame's would be the old one.
+        // Another origin's window is seen through its cross-origin view (its document isn't reachable)
+        const view = (w: any) => (w === win || this.originOf(w) === this.originOf(win) ? w : viewOf(w));
+        win[PropertySymbol.parent] = frame.parentFrame ? view(frame.parentFrame.window) : win;
+        win[PropertySymbol.top] = frame.parentFrame ? view(frame.page.mainFrame.window) : win;
         this.frameDocs.get(frame)?.destroy();
         this.frameDocs.delete(frame);
         this.framePages.get(frame)?.destroy();
         this.framePages.delete(frame);
         const url: string = win.location.href;
+        const tabOfFrame = this.tabOfPage(frame.page);
+        if (tabOfFrame) this.tabWindow(win, tabOfFrame);
         if (url.startsWith(this.origin + "/")) return this.extensionPage(win, frame);
-        const tab = this.tabOfPage(frame.page);
-        if (!tab || !/^https?:/.test(url)) return;
+        const tab = tabOfFrame;
+        // about:blank and srcdoc frames match by their parent's URL (match_about_blank, match_origin_as_fallback)
+        const parentDoc = frame.parentFrame ? this.frameDocs.get(frame.parentFrame) : undefined;
+        const local = /^about:(blank|srcdoc)/.test(url);
+        const matchUrl = local ? parentDoc?.matchUrl : url;
+        if (!tab || !matchUrl || !/^https?:/.test(matchUrl)) return;
         const frameId = this.frameId(frame);
         const doc = new Doc(tab, frameId, frame.parentFrame ? this.frameId(frame.parentFrame) : -1, win);
+        doc.local = local;
+        doc.parentUrl = local ? matchUrl : undefined;
         doc.names = namesOf(win);
         for (const k of doc.names) {
             if (JS_GLOBALS.has(k) || !/^[a-z]/.test(k)) continue;
@@ -891,6 +1037,7 @@ export class FakeBrowser {
             tab.status = "loading";
             this.emitAll((c) => c.kind === "background" || c.kind === "extension", ["tabs.onUpdated", tab.id, { status: "loading", url }, tab.info()]);
         }
+        for (const code of tab.initScripts) this.runInWorld(doc, "MAIN", code, "init-script");
         this.inject(doc, "document_start");
         win.document.addEventListener("DOMContentLoaded", () => {
             if (!doc.alive) return;
@@ -923,16 +1070,31 @@ export class FakeBrowser {
         this.framePages.set(frame, ctx);
     }
 
+    /** a tab's document: hidden unless its tab is the active one; its dialogs go to the tab's handler */
+    private tabWindow(win: any, tab: Tab): void {
+        const doc = win.document;
+        Object.defineProperty(doc, "hidden", { configurable: true, get: () => !tab.active });
+        Object.defineProperty(doc, "visibilityState", { configurable: true, get: () => (tab.active ? "visible" : "hidden") });
+        const ask = (type: "alert" | "confirm" | "prompt", dflt: unknown) => (message?: unknown, defaultValue?: string) => {
+            const answer = tab.onDialog?.({ type, message: String(message ?? ""), defaultValue });
+            return answer === undefined ? dflt : answer;
+        };
+        win.alert = ask("alert", undefined);
+        win.confirm = ask("confirm", false);
+        win.prompt = ask("prompt", null);
+    }
+
     /** the manifest's content scripts and the registered user scripts that match `doc`, for one `runAt` */
     private inject(doc: Doc, runAt: "document_start" | "document_end" | "document_idle"): void {
         const top = doc.frameId === 0;
         for (const cs of this.manifest.content_scripts ?? []) {
-            if ((cs.run_at ?? "document_idle") !== runAt || (!top && !cs.all_frames) || !matchesScript({ matches: cs.matches, excludeMatches: cs.exclude_matches }, doc.url)) continue;
+            if ((cs.run_at ?? "document_idle") !== runAt || (!top && !cs.all_frames) || !matchesScript({ matches: cs.matches, excludeMatches: cs.exclude_matches }, doc.matchUrl)) continue;
+            if (doc.local && !cs.match_about_blank && !cs.match_origin_as_fallback) continue;
             for (const f of cs.js ?? []) this.runInWorld(doc, cs.world === "MAIN" ? "MAIN" : "ISOLATED", this.file(f)!.toString("utf8"), `${this.origin}/${f}`);
         }
         if (!this.userScriptsOn()) return;
         for (const us of this.userScripts.values()) {
-            if ((us.runAt ?? "document_idle") !== runAt || (!top && !us.allFrames) || !matchesScript(us, doc.url)) continue;
+            if ((us.runAt ?? "document_idle") !== runAt || (!top && !us.allFrames) || !matchesScript(us, doc.matchUrl)) continue;
             this.runUserScript(doc, us.world ?? "USER_SCRIPT", us.js, us.worldId ?? "", us.id);
         }
     }
@@ -967,22 +1129,38 @@ export class FakeBrowser {
         return tab;
     }
 
-    createTab(active: boolean): Tab {
+    /** the browser windows (each has its own active tab, on screen) and the focused one */
+    readonly windows = new Set<number>([1]);
+    focusedWindow = 1;
+
+    /** a new window (chrome.windows.create): its id */
+    createWindow(focused: boolean): number {
+        const id = Math.max(...this.windows) + 1;
+        this.windows.add(id);
+        if (focused) this.focusedWindow = id;
+        return id;
+    }
+
+    createTab(active: boolean, windowId = this.focusedWindow): Tab {
         const page = this.happy.newPage();
         const tab = new Tab(this, ++this.tabSeq, page);
-        if (active) for (const t of this.tabs.values()) t.active = false;
-        tab.active = active;
+        tab.windowId = windowId;
+        tab.active = false;
         this.tabs.set(tab.id, tab);
         this.emitAll((c) => c.kind === "background" || c.kind === "extension", ["tabs.onCreated", tab.info()]);
-        if (active) this.emitAll((c) => c.kind === "background" || c.kind === "extension", ["tabs.onActivated", { tabId: tab.id, windowId: tab.windowId }]);
+        if (active) this.activate(tab.id);
+        for (const fn of this.tabCreated) fn(tab);
         return tab;
     }
 
-    /** makes `tabId` the active tab (the user switching to it) */
+    /** makes `tabId` its window's active tab (the user switching to it): the one before it gets hidden */
     activate(tabId: number): void {
         const tab = this.tabs.get(tabId);
-        if (!tab) return;
-        for (const t of this.tabs.values()) t.active = t === tab;
+        if (!tab || tab.active) return;
+        const peers = [...this.tabs.values()].filter((t) => t.windowId === tab.windowId);
+        const changed = peers.filter((t) => t.active !== (t === tab));
+        for (const t of peers) t.active = t === tab;
+        for (const t of changed) for (const f of allFrames(t.page.mainFrame)) f.window?.document?.dispatchEvent(new f.window.Event("visibilitychange"));
         this.emitAll((c) => c.kind === "background" || c.kind === "extension", ["tabs.onActivated", { tabId, windowId: tab.windowId }]);
     }
 
@@ -997,6 +1175,12 @@ export class FakeBrowser {
         this.tabs.delete(tabId);
         await tab.page.close();
         this.emitAll((c) => c.kind === "background" || c.kind === "extension", ["tabs.onRemoved", tabId, { windowId: tab.windowId, isWindowClosing: false }]);
+        const next = [...this.tabs.values()].filter((t) => t.windowId === tab.windowId).pop();
+        if (tab.active && next) this.activate(next.id);
+        if (!next && tab.windowId !== 1) {
+            this.windows.delete(tab.windowId);
+            if (this.focusedWindow === tab.windowId) this.focusedWindow = 1;
+        }
     }
 
     /** opens the offscreen document (chrome.offscreen.createDocument) */
@@ -1071,6 +1255,7 @@ export class FakeBrowser {
         for (const a of this.alarms.values()) clearTimeout(a.timer);
         await this.happy.close().catch(() => {});
         closeChannels();
+        closed(this);
     }
 }
 
@@ -1081,3 +1266,11 @@ function safeJson(v: unknown): string {
         return String(v);
     }
 }
+
+/** a happy-dom frame and its descendants */
+export function allFrames(frame: any): any[] {
+    return [frame, ...frame.childFrames.flatMap((f: any) => allFrames(f))];
+}
+
+/** an empty extension page (`chrome-extension://<id>/__blank.html`): a stand-in Editor tab for messaging */
+export const BLANK_PAGE = "__blank.html";
