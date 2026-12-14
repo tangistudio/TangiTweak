@@ -1209,6 +1209,15 @@ declare namespace TangiTweak {
     /** A JSON value: what a {@link Tweak.globalStore} may hold. */
     type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
 
+    /** Values JSON can't hold as they are: a store refuses them (store a `Date` as `date.toISOString()` or `Date.now()`, a `Map` as an object or entries). */
+    type NotStoreData = Date | Map<any, any> | Set<any> | WeakMap<any, any> | WeakSet<any> | RegExp | Error | Promise<any> | ArrayBuffer | ArrayBufferView | bigint | symbol | ((...args: any[]) => any);
+
+    /** What a store field may hold: JSON data (`undefined` deletes the field). Anything else is flagged where the store is declared. */
+    type StoreData<T> = T extends NotStoreData ? "✗ not JSON: a store holds plain objects, arrays, strings, finite numbers, booleans and null" : T extends object ? { [K in keyof T]: StoreData<T[K]> } : T;
+
+    /** A store's `initial`: JSON data fields, plus top-level functions and getters (they stay local to each copy). */
+    type StoreShape<T> = { [K in keyof T]: T[K] extends (...args: any[]) => any ? T[K] : StoreData<T[K]> };
+
     /** Options for {@link Tweak.globalStore}. */
     interface StoreOptions<T> {
         /**
@@ -2197,7 +2206,7 @@ declare namespace TangiTweak {
          *     if (state.mocking) return { replaceResponse: { body: { mocked: true } } };
          * });
          */
-        globalStore<T extends object>(id: string, initial: T, opts?: TangiTweak.StoreOptions<T>): T;
+        globalStore<T extends object>(id: string, initial: T & TangiTweak.StoreShape<T>, opts?: TangiTweak.StoreOptions<T>): T;
 
         /**
          * Reactive [valtio](https://valtio.dev) store scoped to one browser tab.
@@ -2221,7 +2230,7 @@ declare namespace TangiTweak {
          *     // toggle tab.staging, then refresh: this tab's requests redirect from the start
          * });
          */
-        tabStore<T extends object>(initial: T): T;
+        tabStore<T extends object>(initial: T & TangiTweak.StoreShape<T>): T;
 
         /**
          * Reactive [valtio](https://valtio.dev) store scoped to a single page document load.
@@ -2245,7 +2254,7 @@ declare namespace TangiTweak {
          *     // a checkbox bound to page.staging (useSnapshot(page) from "valtio")
          * });
          */
-        pageStore<T extends object>(initial: T): T;
+        pageStore<T extends object>(initial: T & TangiTweak.StoreShape<T>): T;
 
         /**
          * Reactive [valtio](https://valtio.dev) store living in the site's own JavaScript world.
@@ -2272,7 +2281,7 @@ declare namespace TangiTweak {
          *     // a checkbox bound to flags.mock (useSnapshot(flags) from "valtio")
          * });
          */
-        siteStore<T extends object>(initial: T): T;
+        siteStore<T extends object>(initial: T & TangiTweak.StoreShape<T>): T;
 
         /**
          * `fetch` for scripts. By default it runs in the background with the

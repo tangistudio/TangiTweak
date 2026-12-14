@@ -27,7 +27,7 @@
 import { proxy, subscribe } from "valtio/vanilla";
 import type { Json, StoreOp } from "./wire";
 import { applyOps, badPath, badValue, isPlainObject, missingOps, STORE_MAX_BYTES, jsonBytes } from "./storeOps";
-import { isLocalField, splitInitial, toJson } from "./storeView";
+import { isLocalField, jsonWrite, splitInitial, toJson } from "./storeView";
 
 /**
  * A message from a mirror (onPage or onOverlay code's `tweak.siteStore`) to
@@ -261,23 +261,20 @@ export class SiteStoreHost {
         return out;
     }
 
+    /** the store's corrections to JSON (shared/storeView.ts jsonWrite) are in the ops they come with */
+    private fixing = false;
+
     private onOps(st: HostStore, ops: any[]): void {
-        for (const op of ops) {
-            const [kind, path] = op as [string, PropertyKey[]];
-            if (!Array.isArray(path) || path.some((k) => typeof k === "symbol")) continue;
-            const keys = path as string[];
-            if (keys.length === 1 && isLocalField(st.proxy, keys[0])) continue;
-            const v = op[2];
-            if (kind === "delete" || (kind === "set" && v === undefined)) {
-                if (!(typeof v === "function" && keys.length === 1)) st.batch.push(["del", keys]);
-            } else if (kind === "set" && !(typeof v === "function" && keys.length === 1)) {
-                try {
-                    st.batch.push(["set", keys, toJson(v)]);
-                } catch (why) {
-                    this.warn(st, `${keys.join(".")}: ${why}`);
-                }
+        if (this.fixing) return;
+        const fix = (f: () => void) => {
+            this.fixing = true;
+            try {
+                f();
+            } finally {
+                this.fixing = false;
             }
-        }
+        };
+        for (const op of ops) st.batch.push(...jsonWrite(st.proxy, op, fix, `tweak.siteStore("${st.name}")`));
         this.queue(st);
     }
 

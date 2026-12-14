@@ -131,18 +131,18 @@ describe("tweak.siteStore: host and mirrors", () => {
         expect(site.b).toBe(3);
     });
 
-    it("onSite's local fields (methods) stay local; non-JSON site values warn once", async () => {
+    it("onSite's local fields (methods) stay local; a non-JSON value throws at the write", async () => {
         const w = world();
         const log = vi.fn();
         const host = new SiteStoreHost({ post: () => {}, log });
         const site = host.store("s1", "st", { n: 1, inc(this: any) { this.n++; } }) as any;
         site.inc();
         expect(site.n).toBe(2);
-        site.when = new Date();
-        site.other = new Map();
+        expect(() => (site.when = new Date())).toThrow(/tweak\.siteStore\("st"\): when: a Date isn't JSON/);
+        expect(() => (site.other = new Map())).toThrow(/other: a Map isn't JSON/);
+        expect("when" in site).toBe(false);
         await settle();
-        expect(log).toHaveBeenCalledTimes(1);
-        expect(log.mock.calls[0][1]).toMatch(/tweak\.siteStore\(\) st: when: a Date isn't JSON/);
+        expect(log).not.toHaveBeenCalled();
         void w;
     });
 

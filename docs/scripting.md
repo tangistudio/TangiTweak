@@ -726,7 +726,23 @@ tweak.onRequest({ url: "*://api.example.com/*", strategy: "helper" }, (ctx) => {
   that it's close to the limit): 256 KB and 768 KB at 1 MB, 1 MB and 3 MB at
   4 MB. Keep only recent items, or split it into smaller stores. Every tab
   holds a copy, so a 10 MB store in 20 tabs uses about 200 MB. Functions and getters on the object stay
-  local and aren't shared.
+  local and aren't shared (a getter that reads its own store needs a
+  return type, `get total(): number { … }`, or `this`).
+- **Not JSON.** A value JSON can't hold throws a `TypeError` at the
+  write, and the store stays as it was: `state.at = new Date()` (store
+  `date.toISOString()` or `Date.now()`), a `Map` or `Set`, `NaN`, a class
+  instance, a function inside the data. TypeScript flags them where the
+  store is declared: `tweak.globalStore("s", { at: new Date() })` doesn't
+  type-check. What JSON does hold, but differently, is written the JSON way
+  at once, so every copy (this one too) reads the same:
+
+  | Write | The store has |
+  |---|---|
+  | `state.title = undefined` | no `title` key (`"title" in state` is `false`) |
+  | `state.items.length = 3` (was 0) | `[null, null, null]` |
+  | `state.items[5] = 1` (was `[]`) | `[null, null, null, null, null, 1]` |
+  | `delete state.items[0]` | `null` at index 0 |
+  | `state.o = { a: 1, b: undefined }` | `{ a: 1 }` |
 - **Watching.** `import { subscribe } from "valtio"` runs code when the
   store changes. A `rules` handler that reads a store is re-run (and its
   rules rebuilt) when the store changes.

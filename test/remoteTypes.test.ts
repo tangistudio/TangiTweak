@@ -88,6 +88,20 @@ tweak.pageStore("x", {});`)).toHaveLength(1);
         expect(errorsOf(`import { tweak } from "tangitweak";
 const s: { a: number } = tweak.tabStore({ a: "x" });`)).toHaveLength(1);
     });
+
+    it("a store holds JSON: a Date, Map, Set or nested function doesn't type-check; interfaces, optional fields, methods and getters do", () => {
+        expect(
+            errorsOf(`import { tweak } from "tangitweak";
+interface Item { id: number; title?: string; tags: string[] }
+const s = tweak.globalStore("s", { items: [] as Item[], sel: undefined as string | undefined, at: "", n: 0, bump() { s.n++; }, get double(): number { return s.n * 2; }, get half() { return this.n / 2; } });
+s.items.push({ id: 1, tags: [] });
+s.sel = undefined;
+const p = tweak.pageStore({ any: null as unknown, raw: {} as any });`)
+        ).toEqual([]);
+        for (const bad of [`tweak.globalStore("s", { at: new Date() })`, `tweak.tabStore({ m: new Map<string, number>() })`, `tweak.pageStore({ list: [new Set<number>()] })`, `tweak.siteStore({ o: { fn: () => 1 } })`, `tweak.globalStore("s", { when: null as Date | null })`])
+            expect(errorsOf(`import { tweak } from "tangitweak";\n${bad};`).join("\n")).toMatch(/not JSON/);
+        expect(errorsOf(`import { tweak } from "tangitweak";\nconst s = tweak.globalStore("s", { at: "" });\ns.at = new Date();`)).toHaveLength(1);
+    });
 });
 
 describe("onSite / onPage / onOverlay typings", () => {

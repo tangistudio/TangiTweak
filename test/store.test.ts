@@ -121,20 +121,56 @@ describe("tweak.globalStore replica + owner", () => {
         expect(t.owner.get("s1", "c")!.data).toEqual({ n: 2 });
     });
 
-    it("reverts and logs a non-JSON value", async () => {
+    it("refuses a non-JSON value at the write: it throws, and the store is as before", async () => {
         const t = setup();
         const A = t.hub("a");
-        const a = A.hub.store("s1", "x", { when: null as any, m: 1 });
+        const B = t.hub("b");
+        const a = A.hub.store("s1", "x", { when: null as any, m: 1, list: [1] as any[] });
+        const b = B.hub.store("s1", "x", { when: null as any, m: 1, list: [1] as any[] });
         await settle();
-        a.when = new Date();
+        expect(() => (a.when = new Date())).toThrow(new TypeError(`tweak.globalStore("x"): when: a Date isn't JSON (store date.toISOString() or date.getTime()) — store values must be JSON: plain objects, arrays, strings, finite numbers, booleans and null`));
+        expect(a.when).toBe(null);
+        expect(() => (a.when = new Map())).toThrow(/when: a Map isn't JSON \(store an object, or \[\.\.\.map\]\)/);
+        expect(() => (a.m = NaN)).toThrow(/m: NaN isn't JSON/);
+        expect(() => (a.when = { at: { fn() {} } })).toThrow(/when: a function can only be a top-level field/);
+        // pushed, then undone: no hole left behind
+        expect(() => a.list.push(new Set())).toThrow(/list\.1: a Set isn't JSON/);
+        expect(a.list).toEqual([1]);
+        expect(a.list.length).toBe(1);
         a.m = 2;
         await settle();
-        expect(a.when).toBe(null);
-        expect(a.m).toBe(1);
-        expect(t.logs.join("\n")).toMatch(/when: a Date isn't JSON — the change was reverted/);
-        a.when = new Map() as any;
+        expect({ a: { ...a }, b: { ...b } }).toEqual({ a: { when: null, m: 2, list: [1] }, b: { when: null, m: 2, list: [1] } });
+        expect(t.logs).toEqual([]);
+    });
+
+    it("every copy shows what JSON keeps: = undefined deletes, holes and length growth become null", async () => {
+        const t = setup();
+        const A = t.hub("a");
+        const B = t.hub("b");
+        const init = () => ({ title: "t" as string | undefined, items: [] as any[], o: {} as any, list: [1, 2, 3] as (number | null)[] });
+        const a = A.hub.store("s1", "j", init());
+        const b = B.hub.store("s1", "j", init());
         await settle();
-        expect(a.when).toBe(null);
+        a.title = undefined;
+        a.items.length = 3;
+        a.o.x = { keep: 1, drop: undefined };
+        a.list[5] = 6;
+        delete a.list[0];
+        a.list.pop();
+        // the writer's copy already is what JSON keeps
+        expect("title" in a).toBe(false);
+        expect(a.items).toEqual([null, null, null]);
+        expect(0 in a.items).toBe(true);
+        expect(Object.keys(a.o.x)).toEqual(["keep"]);
+        expect(a.list).toEqual([null, 2, 3, null, null]);
+        await settle();
+        const want = { items: [null, null, null], o: { x: { keep: 1 } }, list: [null, 2, 3, null, null] };
+        expect(JSON.parse(JSON.stringify(a))).toEqual(want);
+        expect({ ...a }).toEqual({ ...b });
+        expect("title" in b).toBe(false);
+        expect(b.items).toEqual([null, null, null]);
+        expect(b.list).toEqual(want.list);
+        expect(t.owner.get("s1", "j")!.data).toEqual(want);
     });
 
     it("throws for a non-JSON initial", () => {

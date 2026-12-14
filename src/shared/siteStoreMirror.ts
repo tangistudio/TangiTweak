@@ -15,7 +15,7 @@
 import { proxy, subscribe } from "valtio/vanilla";
 import type { Json, StoreOp } from "./wire";
 import { applyOps, badPath, badValue, cloneJson, isPlainObject, jsonBytes, overLimit, STORE_MAX_BYTES, withMissing } from "./storeOps";
-import { isLocalField, splitInitial, toJson, writeDiff } from "./storeView";
+import { jsonWrite, splitInitial, writeDiff } from "./storeView";
 import type { SiteDown, SiteLog, SiteUp } from "./siteStoreHost";
 
 /** how long a mirror waits for the site's world before saying so (once) */
@@ -29,7 +29,6 @@ interface Mirror {
     data: Json;
     pending: { op: string; ops: StoreOp[] }[];
     batch: StoreOp[];
-    bad: string | null;
     queued: boolean;
     /** a change was reverted for size, and reported: until the store shrinks */
     overWarned?: boolean;
@@ -82,7 +81,6 @@ export class SiteMirrors {
             data: {},
             pending: [],
             batch: [],
-            bad: null,
             queued: false,
             fill: t.json,
             synced: false,
@@ -185,21 +183,16 @@ export class SiteMirrors {
     }
 
     private onLocal(m: Mirror, ops: any[]): void {
-        for (const op of ops) {
-            const [kind, path] = op as [string, PropertyKey[]];
-            if (!Array.isArray(path) || path.some((k) => typeof k === "symbol")) continue;
-            const keys = path as string[];
-            if (keys.length === 1 && isLocalField(m.proxy, keys[0])) continue;
-            const v = op[2];
-            if (typeof v === "function" && keys.length === 1) continue;
-            if (kind === "delete" || (kind === "set" && v === undefined)) m.batch.push(["del", keys]);
-            else if (kind === "set")
-                try {
-                    m.batch.push(["set", keys, toJson(v)]);
-                } catch (why) {
-                    m.bad ??= `${keys.join(".")}: ${why}`;
-                }
-        }
+        const fix = (f: () => void) => {
+            const was = this.applying;
+            this.applying = true;
+            try {
+                f();
+            } finally {
+                this.applying = was;
+            }
+        };
+        for (const op of ops) m.batch.push(...jsonWrite(m.proxy, op, fix, `tweak.siteStore("${m.name}")`));
         if (!m.queued) {
             m.queued = true;
             queueMicrotask(() => this.flush(m));
@@ -209,14 +202,7 @@ export class SiteMirrors {
     private flush(m: Mirror): void {
         m.queued = false;
         const batch = m.batch;
-        const bad = m.bad;
         m.batch = [];
-        m.bad = null;
-        if (bad) {
-            this.o.log?.(m.s, `tweak.siteStore() ${m.name}: ${bad} — the change was reverted (store values must be JSON)`, "error");
-            this.render(m);
-            return;
-        }
         if (!batch.length) return;
         const op = `${m.sub}:${++this.seq}`;
         m.pending.push({ op, ops: batch });

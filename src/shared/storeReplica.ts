@@ -21,9 +21,9 @@
  */
 import { proxy, subscribe } from "valtio/vanilla";
 import type { Endpoint, Json, StoreOp, StorePersist } from "./wire";
-import { STORE_CAP_MAX_BYTES, applyOps, cloneJson, isPlainObject, jsonBytes, missingOps, opsMaxGrowth, overLimit, storeKey, withMissing } from "./storeOps";
+import { STORE_CAP_MAX_BYTES, applyOps, cloneJson, isPlainObject, isTabScope, jsonBytes, missingOps, opsMaxGrowth, overLimit, storeKey, withMissing } from "./storeOps";
 import { currentCall, currentPage, currentTab, noteRuleTabStore, RULES_PAGE, RULES_TAB } from "./currentPage";
-import { isLocalField, splitInitial, toJson, writeDiff, type Template } from "./storeView";
+import { guardJson, isLocalField, jsonWrite, splitInitial, writeDiff, type Template } from "./storeView";
 
 interface Replica {
     s: string;
@@ -41,7 +41,6 @@ interface Replica {
     data: Json;
     pending: { op: string; ops: StoreOp[] }[];
     batch: StoreOp[];
-    bad: string | null;
     flushQueued: boolean;
     /** a change was reverted for size, and reported: until the store shrinks */
     overWarned?: boolean;
@@ -242,7 +241,7 @@ export class ReplicaHub {
             const obj: Record<string, any> = {};
             for (const [k, d] of t.local) Object.defineProperty(obj, k, d);
             for (const k of Object.keys(t.json)) if (!(k in obj)) obj[k] = cloneJson(t.json[k]);
-            return proxy(obj) as T;
+            return guardJson(proxy(obj), `${api}("${name}")`) as T;
         }
         if (bound !== undefined) return this.pageReplica(s, name, bound)!.proxy as T;
         const currentCtx = scope === "tab" ? currentTab : currentPage;
@@ -285,7 +284,7 @@ export class ReplicaHub {
         const obj: Record<string, any> = {};
         for (const [k, d] of t.local) Object.defineProperty(obj, k, d);
         for (const k of Object.keys(t.json)) if (!(k in obj)) obj[k] = cloneJson(t.json[k]);
-        const p = proxy(obj);
+        const p = guardJson(proxy(obj), `${this.templateScopes.get(tk) === "tab" ? "tweak.tabStore" : "tweak.pageStore"}`);
         this.scratch.set(tk, { call, obj: p });
         return p;
     }
@@ -307,7 +306,6 @@ export class ReplicaHub {
             data,
             pending: [],
             batch: [],
-            bad: null,
             flushQueued: false,
             fill: t.json,
             declareGen: 0,
@@ -338,29 +336,19 @@ export class ReplicaHub {
 
     // ---- local writes ----
 
+    /** a write to the store here, as it happens: corrected to JSON (or refused, throwing at the write) and batched */
     private onLocal(rep: Replica, ops: any[]): void {
-        for (const op of ops) {
-            const [kind, path] = op as [string, PropertyKey[]];
-            if (!Array.isArray(path) || path.some((k) => typeof k === "symbol")) continue;
-            const keys = path as string[];
-            if (keys.length === 1 && Object.prototype.hasOwnProperty.call(rep.base, keys[0]) && isLocalField(rep.base, keys[0])) continue;
-            if (kind === "delete") {
-                if (typeof op[2] === "function" && keys.length === 1) continue;
-                rep.batch.push(["del", keys]);
-            } else if (kind === "set") {
-                const v = op[2];
-                if (typeof v === "function" && keys.length === 1) continue;
-                if (v === undefined) {
-                    rep.batch.push(["del", keys]);
-                    continue;
-                }
-                try {
-                    rep.batch.push(["set", keys, toJson(v)]);
-                } catch (why) {
-                    rep.bad ??= `${keys.join(".")}: ${why}`;
-                }
+        const fix = (f: () => void) => {
+            const was = this.applying;
+            this.applying = true;
+            try {
+                f();
+            } finally {
+                this.applying = was;
             }
-        }
+        };
+        const where = `${rep.page === undefined ? "tweak.globalStore" : isTabScope(rep.page) ? "tweak.tabStore" : "tweak.pageStore"}("${rep.name}")`;
+        for (const op of ops) rep.batch.push(...jsonWrite(rep.proxy, op, fix, where));
         if (!rep.flushQueued) {
             rep.flushQueued = true;
             queueMicrotask(() => this.flush(rep));
@@ -370,14 +358,7 @@ export class ReplicaHub {
     private flush(rep: Replica): void {
         rep.flushQueued = false;
         const batch = rep.batch;
-        const bad = rep.bad;
         rep.batch = [];
-        rep.bad = null;
-        if (bad) {
-            this.opts.log?.(rep.s, `store "${rep.name}": ${bad} — the change was reverted (store values must be JSON)`, "error");
-            this.render(rep);
-            return;
-        }
         if (!batch.length) return;
         const op = `${this.id}:${++this.seq}`;
         rep.pending.push({ op, ops: batch });
@@ -492,7 +473,7 @@ export class ReplicaHub {
     private view(rep: Replica): Json {
         const v = cloneJson(rep.data);
         for (const p of rep.pending) applyOps(v, p.ops);
-        if (rep.batch.length && !rep.bad) applyOps(v, rep.batch);
+        if (rep.batch.length) applyOps(v, rep.batch);
         if (rep.fill) applyOps(v, missingOps(v, rep.fill));
         return v;
     }
