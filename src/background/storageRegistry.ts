@@ -18,10 +18,12 @@ export const STORAGE_KEYS = {
     FOLDERS: "resFolders",
     SCRIPT_ORDER: "resScriptOrder",
     META_VERSION: "resMetaVersion",
-    /** the old home of tweak data, before IndexedDB "tangitweak-stores" (engine/storeDb.ts); no longer read */
+    /** the old home of tweak data, before IndexedDB "tangitweak-stores" (engine/storeDb.ts): copied there once, kept */
     SCRIPT_STORE_PREFIX: "resStore.",
     /** set by the removed move of `resStore.*` to IndexedDB; no longer read */
     STORES_IN_IDB: "resStoresInIdb",
+    /** true once every `resStore.*` value's keys are copied to IndexedDB (engine/scriptStore legacyCopied) */
+    STORES_COPIED: "resStoresCopied",
     PARAMS: "resParams",
     SCRIPT_LAYERS: "resScriptLayers",
     ANALYZE_CACHE: "resAnalyzeCache",
@@ -88,6 +90,7 @@ export const STORAGE_REGISTRY: readonly StorageKeySpec[] = [
     // Local: per-script stores, params, layers
     { area: "local", match: "prefix", key: STORAGE_KEYS.SCRIPT_STORE_PREFIX, bucket: "tweakStores", retention: "persistent", owner: "engine/scriptStore" },
     { area: "local", match: "exact", key: STORAGE_KEYS.STORES_IN_IDB, bucket: "tweakStores", retention: "persistent", owner: "engine/storeDb" },
+    { area: "local", match: "exact", key: STORAGE_KEYS.STORES_COPIED, bucket: "tweakStores", retention: "persistent", owner: "engine/scriptStore" },
     { area: "local", match: "exact", key: STORAGE_KEYS.PARAMS, bucket: "tweakStores", retention: "persistent", owner: "engine/scriptStore" },
     { area: "local", match: "exact", key: STORAGE_KEYS.SCRIPT_LAYERS, bucket: "tweakStores", retention: "persistent", owner: "engine/scriptStore" },
     // Local: caches (safe to prune/clear)

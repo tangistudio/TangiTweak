@@ -189,6 +189,38 @@ describe("fake browser: saved stores", () => {
         expect(await storeFile(send)).toEqual({ v: 1 });
         expect(b.errors).toEqual([]);
     });
+
+    it("an edit saved just before the worker stops is there after it restarts (the restart copy isn't older)", async () => {
+        const { b, send, idle } = await launch();
+        await saveTweak(send, "s1", "notes", NOTES);
+        await idle();
+        expect(await send({ type: "applyTweakDataFile", path: STORE_FILE, text: JSON.stringify({ v: 1 }) })).toEqual({});
+        // the copy kept for a restart takes {v: 1} (1.5 s after a change)
+        await new Promise((r) => setTimeout(r, 1650));
+        expect(await send({ type: "applyTweakDataFile", path: STORE_FILE, text: JSON.stringify({ v: 2 }) })).toEqual({});
+        // saved; the worker stops before the restart copy's next turn
+        b.stopWorker();
+        await idle();
+        expect(await storeFile(send)).toEqual({ v: 2 });
+        // and it stays: the next save doesn't bring {v: 1} back
+        await new Promise((r) => setTimeout(r, 700));
+        b.stopWorker();
+        await idle();
+        expect(await storeFile(send)).toEqual({ v: 2 });
+        expect(b.errors).toEqual([]);
+    });
+
+    it("after an update from a version that kept tweak data in chrome.storage.local, the tweak finds it there", async () => {
+        const { b, send, idle } = await launch();
+        // what 0.43 saved: the tweak's store (and a tweak.storage key) in one resStore value
+        b.storage.local.set({ "resStore.s1": { "$store:notes": { v: 41 }, hits: 3 } });
+        await saveTweak(send, "s1", "notes", NOTES);
+        await idle();
+        expect(await storeFile(send)).toEqual({ v: 41 });
+        // kept, for going back to an older version
+        expect(b.storage.local.get("resStore.s1")).toEqual({ "resStore.s1": { "$store:notes": { v: 41 }, hits: 3 } });
+        expect(b.errors).toEqual([]);
+    });
 });
 
 describe("fake browser: two writers at once", () => {

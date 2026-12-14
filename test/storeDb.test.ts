@@ -41,14 +41,42 @@ const OLD = {
 };
 
 describe("tweak data in IndexedDB", () => {
-    it("leaves old resStore values alone: not read, not moved, not removed", async () => {
+    it("copies old resStore values over once, keeping them; a key saved here since isn't replaced", async () => {
         local.set("resStore.s1", OLD);
+        local.set("resStore.s2", { hits: 1, "$store:cart": { n: 2 } });
+        // s2 saved `hits` here already (an earlier copy that stopped part-way, or a save since)
+        await (await storeDb()).set("s2", "hits", 7);
         const s = await workerRestart();
-        expect(await s.scriptStorageAll("s1")).toEqual({});
-        await s.scriptStorageSet("s1", "hits", 9);
-        expect(await s.scriptStorageAll("s1")).toEqual({ hits: 9 });
+        expect(await s.scriptStorageAll("s1")).toEqual(OLD);
+        expect(await s.scriptStorageAll("s2")).toEqual({ hits: 7, "$store:cart": { n: 2 } });
         expect(local.get("resStore.s1")).toEqual(OLD);
-        expect(local.has("resStoresInIdb")).toBe(false);
+        expect(local.get("resStoresCopied")).toBe(true);
+        // once: a value deleted here doesn't come back on the next start
+        await s.scriptStorageDelete("s1", "hits");
+        const again = await workerRestart();
+        expect(await again.scriptStorageAll("s1")).not.toHaveProperty("hits");
+    });
+
+    it("an old value that can't be read: tweak data can't be read either (not empty), until it can", async () => {
+        local.set("resStore.s1", OLD);
+        const get = (globalThis as any).chrome.storage.local.get;
+        let fail = true;
+        (globalThis as any).chrome.storage.local.get = (k: any, cb: any) => {
+            if (!fail || k !== "resStore.s1") return get(k, cb);
+            (globalThis as any).chrome.runtime.lastError = { message: "IO error" };
+            try {
+                cb(undefined);
+            } finally {
+                (globalThis as any).chrome.runtime.lastError = undefined;
+            }
+        };
+        (globalThis as any).chrome.storage.local.getKeys = (cb: any) => cb([...local.keys()]);
+        const s = await workerRestart();
+        await expect(s.scriptStorageAll("s1")).rejects.toThrow(/IO error/);
+        await expect(s.scriptStorageSet("s1", "hits", 9)).rejects.toThrow(/IO error/);
+        expect(local.has("resStoresCopied")).toBe(false);
+        fail = false;
+        expect(await s.scriptStorageAll("s1")).toEqual(OLD);
     });
 
     it("saved data is there after a restart", async () => {

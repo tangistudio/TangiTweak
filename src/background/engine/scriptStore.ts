@@ -10,7 +10,7 @@ import { ensurePackages, packagesSig, packageUrlsIn, prunePackages } from "./pac
 import { logger } from "../../shared/debugLog";
 import { broadcastToUi, clearScriptErrors, clearScriptTypeErrors, log } from "./logs";
 import { findParamDef, getParamAtPath, isValidParamValue, resolveParamValues, setParamAtPath, type ParamTree } from "../../shared/scriptDef";
-import { DATA_FILES_KEY, FOLDERS_KEY, MAX_DATA_FILE, loadDataFiles, localRead, setDataFilesSnapshot, type DataFile } from "./dataFiles";
+import { DATA_FILES_KEY, FOLDERS_KEY, MAX_DATA_FILE, StorageUnavailableError, loadDataFiles, localRead, setDataFilesSnapshot, type DataFile } from "./dataFiles";
 import { allFolders, ancestorFolders, isInFolder, movedPath, stackingOrder } from "../../shared/folders";
 import { dataFilePathProblem, folderPathProblem, scriptNameProblem, scriptFileKey } from "../../shared/scriptName";
 import { perf } from "../perfMonitor";
@@ -1010,13 +1010,71 @@ export function deleteFolder(path: string): Promise<{ scripts: number; dataFiles
 
 // ---- per-script KV storage ----
 // In IndexedDB, one record per key (engine/storeDb).
-export function scriptStorageGet(scriptId: string, key: string): Promise<any> {
+export async function scriptStorageGet(scriptId: string, key: string): Promise<any> {
+    await legacyCopied();
     return storeDb.get(scriptId, key);
 }
 
 /** every key of a script's storage (tweak.storage and the `$store:` persistence) */
-export function scriptStorageAll(scriptId: string): Promise<Record<string, any>> {
+export async function scriptStorageAll(scriptId: string): Promise<Record<string, any>> {
+    await legacyCopied();
     return storeDb.getAll(scriptId);
+}
+
+/** a chrome.storage.local call, by callback or promise (either answers); its error rejects */
+function localCall<T = void>(call: (cb: (v: T) => void) => unknown): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+        let settled = false;
+        const finish = (v: T, error?: unknown) => {
+            if (settled) return;
+            settled = true;
+            const err = error ?? chrome.runtime?.lastError;
+            if (err) reject(new StorageUnavailableError(`chrome.storage.local failed: ${(err as any)?.message ?? err}`));
+            else resolve(v);
+        };
+        const ret: any = call((v) => finish(v));
+        if (ret && typeof ret.then === "function") ret.then((v: T) => finish(v), (e: unknown) => finish(undefined as T, e ?? "failed"));
+    });
+}
+
+const LEGACY_PREFIX = STORAGE_KEYS.SCRIPT_STORE_PREFIX;
+const COPIED_KEY = STORAGE_KEYS.STORES_COPIED;
+let copying: Promise<void> | null = null;
+
+/**
+ * Tweak data saved before it moved to IndexedDB (one `resStore.<id>` value
+ * per tweak in chrome.storage.local) is copied over once: each key IndexedDB
+ * doesn't have yet. The old values stay, so going back to an older version
+ * still finds them. Every read and write of tweak data waits for it: a store
+ * that loaded first would start from `initial` and save that over the copy.
+ * When a read fails, nothing is marked done and the tweak data can't be read
+ * (the stores refuse changes) until it's tried again and works.
+ */
+function legacyCopied(): Promise<void> {
+    if (!copying) {
+        const p = (copying = copyLegacy());
+        p.catch(() => {
+            if (copying === p) copying = null;
+        });
+    }
+    return copying;
+}
+
+async function copyLegacy(): Promise<void> {
+    if (!(globalThis as any).chrome?.storage?.local) return;
+    if ((await localRead(COPIED_KEY))[COPIED_KEY] === true) return;
+    const local: any = chrome.storage.local;
+    // getKeys: Chrome 130+ (reading everything would read the scripts too)
+    const keys = typeof local.getKeys === "function" ? await localCall<string[]>((cb) => local.getKeys(cb)) : Object.keys(await localRead(null));
+    if (!Array.isArray(keys)) throw new StorageUnavailableError("chrome.storage.local read failed: no answer");
+    let tweaks = 0;
+    for (const key of keys.filter((k) => k.startsWith(LEGACY_PREFIX))) {
+        const old = (await localRead(key))[key];
+        if (!old || typeof old !== "object" || Array.isArray(old)) continue;
+        if (await storeDb.addMissing(key.slice(LEGACY_PREFIX.length), old)) tweaks++;
+    }
+    await localCall((cb) => local.set({ [COPIED_KEY]: true }, cb));
+    if (tweaks) logger("storage").info(`copied the saved data of ${tweaks} tweak(s) from chrome.storage.local to IndexedDB (the old copies stay)`);
 }
 
 // the Editor shows saved stores as files in the tweaks' data folder
@@ -1051,11 +1109,11 @@ export function scriptStorageSet(scriptId: string, key: string, value: any, plai
         if (text === undefined) return scriptStorageDelete(scriptId, key);
         value = JSON.parse(text);
     }
-    return oneStorageWrite(scriptId, () => storeDb.set(scriptId, key, value));
+    return oneStorageWrite(scriptId, () => legacyCopied().then(() => storeDb.set(scriptId, key, value)));
 }
 
 export function scriptStorageDelete(scriptId: string, key: string): Promise<void> {
-    return oneStorageWrite(scriptId, () => storeDb.remove(scriptId, key));
+    return oneStorageWrite(scriptId, () => legacyCopied().then(() => storeDb.remove(scriptId, key)));
 }
 
 // ---- per-script layer set by the user (popup, Editor, .tweak/settings.json) ----

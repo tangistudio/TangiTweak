@@ -7,7 +7,8 @@
  * chrome.storage can't change part of a value, so saving one store re-read and
  * rewrote every store the tweak had: about 95 ms for 1 MB and 480 ms for
  * 5 × 1 MB, measured in Chromium, against 5 ms for one 1 MB record here.
- * Old `resStore.*` values are neither read nor removed here.
+ * Old `resStore.*` values are copied here once (scriptStore's legacyCopied:
+ * the keys IndexedDB doesn't have yet) and kept.
  */
 
 const DB = "tangitweak-stores";
@@ -91,6 +92,24 @@ export async function remove(scriptId: string, key: string): Promise<void> {
     const tx = (await ready()).transaction(KV, "readwrite");
     tx.objectStore(KV).delete([scriptId, key] satisfies Key);
     await done(tx);
+}
+
+/** writes the keys of `values` the script doesn't have yet, in one transaction; how many it wrote */
+export async function addMissing(scriptId: string, values: Record<string, unknown>): Promise<number> {
+    const tx = (await ready()).transaction(KV, "readwrite");
+    const s = tx.objectStore(KV);
+    let added = 0;
+    const keys = s.getAllKeys(scriptRange(scriptId));
+    keys.onsuccess = () => {
+        const have = new Set((keys.result as Key[]).map((k) => k[1]));
+        for (const [key, v] of Object.entries(values)) {
+            if (have.has(key) || v === undefined) continue;
+            s.put(v, [scriptId, key] satisfies Key);
+            added++;
+        }
+    };
+    await done(tx);
+    return added;
 }
 
 /** every tweak's keys, by script id (the storage overview) */

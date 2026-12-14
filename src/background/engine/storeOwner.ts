@@ -169,6 +169,8 @@ interface SavedState {
     dead: string[];
     /** read from a v1 session snapshot: written again as v2 */
     legacy: boolean;
+    /** read from the session copy (else from the saved fields) */
+    session?: boolean;
 }
 
 export class StoreOwner {
@@ -357,7 +359,8 @@ export class StoreOwner {
         for (const t of this.sessionTimers.values()) clearTimeout(t);
         this.persistTimers.clear();
         this.sessionTimers.clear();
-        await Promise.all([...persists.map((k) => this.writePersist(k)), ...sessions.map((s) => this.writeSession(s))]);
+        await Promise.all(sessions.map((s) => this.writeSession(s)));
+        await Promise.all(persists.map((k) => this.writePersist(k)));
     }
 
     /** inspect all global and live page stores for `scriptIds` (hydrating persisted `$store:` keys first) */
@@ -424,7 +427,7 @@ export class StoreOwner {
                     clearTimeout(t);
                     this.persistTimers.delete(timerKey);
                 }
-                await this.deps.storageSet(scriptId, STORE_KEY_PREFIX + name, persistedPart(e.data, e.persist ?? true));
+                await this.saveDurably(scriptId, () => this.deps.storageSet(scriptId, STORE_KEY_PREFIX + name, cloneJson(persistedPart(e.data, e.persist ?? true))));
             }
             return { rev: e.rev, data: cloneJson(e.data) };
         });
@@ -462,7 +465,6 @@ export class StoreOwner {
                 clearTimeout(t);
                 this.persistTimers.delete(timerKey);
             }
-            await this.deps.storageDelete?.(scriptId, STORE_KEY_PREFIX + name);
             const tpl = st.globalTemplates.get(name);
             const e = st.stores.get(name);
             if (tpl && e && isPlainObject(tpl)) {
@@ -482,15 +484,15 @@ export class StoreOwner {
                     for (const ep of e.subs) if (!ep.closed) ep.push("store.patch", patch, scriptId);
                 }
                 st.dirtySession.add(name);
-                this.scheduleSession(scriptId);
                 this.changed(scriptId, name);
             } else if (st.stores.delete(name)) {
                 st.dirtySession.delete(name);
                 st.removedSession.add(name);
                 st.sessionManifestDirty = true;
-                this.scheduleSession(scriptId);
                 this.changed(scriptId, name);
             }
+            // the session copy goes first: a restart between the two finds the store gone in both, or in neither
+            await this.saveDurably(scriptId, () => this.deps.storageDelete?.(scriptId, STORE_KEY_PREFIX + name) ?? Promise.resolve());
         });
     }
 
@@ -582,7 +584,9 @@ export class StoreOwner {
         await this.deps.ready?.();
         for (let attempt = 1; ; attempt++) {
             try {
-                this.apply(s, st, await this.readSaved(s));
+                const got = await this.readSaved(s);
+                this.apply(s, st, got);
+                if (got.session) void this.catchUpSaved(s, got);
                 if (st.loadFailed) this.deps.log?.(s, "stores: the saved state could be read again", "info");
                 st.loadFailed = false;
                 return;
@@ -635,11 +639,29 @@ export class StoreOwner {
         return got;
     }
 
+    /**
+     * After a restart from the session copy: a saved store behind it (the
+     * worker stopped between the two writes) is saved again. The session copy
+     * is written first, so it's never the one behind.
+     */
+    private async catchUpSaved(s: string, got: SavedState): Promise<void> {
+        let all: Record<string, unknown>;
+        try {
+            all = (await this.deps.storageAll(s)) ?? {};
+        } catch {
+            return;
+        }
+        for (const [key, e] of got.stores) {
+            if (splitStoreKey(key).page || e.persist === undefined || e.persist === false) continue;
+            if (!jsonEqual(all[STORE_KEY_PREFIX + key] as Json, persistedPart(e.data, e.persist))) this.schedulePersist(s, key);
+        }
+    }
+
     /** the session copy, or null when there's none */
     private async readSession(s: string): Promise<SavedState | null> {
         const sess = await this.deps.sessionGet?.(SESSION_PREFIX + s);
         if (!sess || typeof sess !== "object") return null;
-        const got: SavedState = { stores: new Map(), local: new Set(), dead: [], legacy: false };
+        const got: SavedState = { stores: new Map(), local: new Set(), dead: [], legacy: false, session: true };
         if (sess.v === 2 && Array.isArray(sess.keys)) {
             for (const n of Array.isArray(sess.local) ? sess.local : []) if (typeof n === "string") got.local.add(n);
             const aliveKeys: string[] = [];
@@ -844,11 +866,41 @@ export class StoreOwner {
         const name = k.slice(i + 1);
         const e = this.scripts.get(s)?.stores.get(name);
         if (!e || e.persist === undefined) return;
+        // what's saved is the store as the session copy has it (ops landing meanwhile are the next save's)
+        const value = cloneJson(persistedPart(e.data, e.persist));
         try {
-            await this.deps.storageSet(s, STORE_KEY_PREFIX + name, persistedPart(e.data, e.persist));
+            await this.saveDurably(s, () => this.deps.storageSet(s, STORE_KEY_PREFIX + name, value));
         } catch (err: any) {
             this.deps.log?.(s, `store "${name}": couldn't save: ${err?.message || err}`, "warn");
         }
+    }
+
+    /**
+     * A write of the saved fields, after the session copy (what a restart
+     * starts from) has every change up to it: that copy is never older than
+     * the saved fields, or a restart would bring back what the save replaced.
+     * When the session copy can't be written, it's dropped (a restart reads
+     * the saved fields).
+     */
+    private async saveDurably(s: string, write: () => Promise<void>): Promise<void> {
+        const timer = this.sessionTimers.get(s);
+        if (timer) {
+            clearTimeout(timer);
+            this.sessionTimers.delete(s);
+        }
+        if (!(await this.writeSession(s))) await this.dropSession(s);
+        await write();
+    }
+
+    /** the session copy can't be kept current: removed, so a restart reads the saved fields; written in full again later */
+    private async dropSession(s: string): Promise<void> {
+        const st = this.scripts.get(s);
+        if (st) {
+            for (const key of st.stores.keys()) st.dirtySession.add(key);
+            st.sessionManifestDirty = true;
+            this.scheduleSession(s);
+        }
+        await this.deps.sessionRemove?.(SESSION_PREFIX + s).catch(() => {});
     }
 
     private scheduleSession(s: string): void {
@@ -862,9 +914,10 @@ export class StoreOwner {
         );
     }
 
-    private async writeSession(s: string): Promise<void> {
+    /** false: it failed (the session copy may be behind) */
+    private async writeSession(s: string): Promise<boolean> {
         const st = this.scripts.get(s);
-        if (!st || (!this.deps.sessionSet && !this.deps.sessionSetMany)) return;
+        if (!st || (!this.deps.sessionSet && !this.deps.sessionSetMany)) return true;
         const dirty = [...st.dirtySession];
         const removed = [...st.removedSession];
         const manifestDirty = st.sessionManifestDirty;
@@ -925,13 +978,18 @@ export class StoreOwner {
                 await this.deps.sessionRemove(removed.map((k) => sessionEntryKey(s, k)));
             }
             st.sessionFailed = false;
+            return true;
         } catch (err: any) {
             // a lost batch would leave a gap: start over from a full copy
             for (const e of sent) e.sessionLog = undefined;
+            for (const key of written) st.dirtySession.add(key);
+            for (const key of removed) st.removedSession.add(key);
+            if (manifestDirty) st.sessionManifestDirty = true;
             if (!st.sessionFailed) {
                 st.sessionFailed = true;
                 this.deps.log?.(s, `couldn't save store state for a background restart: ${err?.message || err}`, "warn");
             }
+            return false;
         }
     }
 }

@@ -30,6 +30,9 @@ function memDeps(over: Partial<StoreOwnerDeps> = {}) {
         },
         sessionGet: async (k) => structuredClone(session.get(k)),
         sessionSet: async (k, v) => void session.set(k, structuredClone(v)),
+        sessionRemove: async (k) => {
+            for (const x of Array.isArray(k) ? k : [k]) session.delete(x);
+        },
         persistDelayMs: 1,
         sessionDelayMs: 1,
         ...over,
@@ -355,6 +358,63 @@ describe("tweak.globalStore replica + owner", () => {
         a.n = 4;
         await settle();
         expect(owner2.get("s1", "x")!.data).toEqual({ n: 4 });
+    });
+
+    it("a restart right after a save starts from it, not from an older session copy", async () => {
+        // the session copy's own turn doesn't come before the restart
+        const t = setup({ sessionDelayMs: 60_000 });
+        const a = t.hub("a").hub.store("s1", "x", { n: 0 });
+        await settle();
+        a.n = 1;
+        await settle();
+        await t.owner.flush();
+        // saved (the Editor's Save on the store file); the worker stops right after
+        await t.owner.replace("s1", "x", { n: 2 });
+        const owner2 = new StoreOwner(t.deps);
+        expect((await owner2.init(["s1"])).s1.x.data).toEqual({ n: 2 });
+        // the same goes for a change saved by its own timer
+        a.n = 3;
+        await settle();
+        await new Promise((r) => setTimeout(r, 20));
+        const owner3 = new StoreOwner(t.deps);
+        expect((await owner3.init(["s1"])).s1.x.data).toEqual({ n: 3 });
+        await t.owner.deleteStore("s1", "x");
+        const owner4 = new StoreOwner(t.deps);
+        expect((await owner4.init(["s1"])).s1.x.data).toEqual({ n: 0 });
+    });
+
+    it("a session copy that can't be written is dropped: a restart reads the saved values", async () => {
+        const t = setup({ sessionDelayMs: 60_000 });
+        const a = t.hub("a").hub.store("s1", "x", { n: 0 });
+        await settle();
+        a.n = 1;
+        await settle();
+        await t.owner.flush();
+        const sessionSet = t.deps.sessionSet!;
+        t.deps.sessionSet = async () => {
+            throw new Error("session storage full");
+        };
+        await t.owner.replace("s1", "x", { n: 2 });
+        t.deps.sessionSet = sessionSet;
+        expect(t.storage.get("s1")!["$store:x"]).toEqual({ n: 2 });
+        const owner2 = new StoreOwner(t.deps);
+        expect((await owner2.init(["s1"])).s1.x.data).toEqual({ n: 2 });
+    });
+
+    it("after a restart from the session copy, saved values behind it catch up", async () => {
+        const t = setup();
+        const a = t.hub("a").hub.store("s1", "x", { n: 0, list: [] as number[] });
+        await settle();
+        a.n = 1;
+        a.list.push(1);
+        await settle();
+        await t.owner.flush();
+        // the worker stopped between writing the session copy and the saved values
+        t.storage.get("s1")!["$store:x"] = { n: 0, list: [] };
+        const owner2 = new StoreOwner(t.deps);
+        expect((await owner2.init(["s1"])).s1.x.data).toEqual({ n: 1, list: [1] });
+        await new Promise((r) => setTimeout(r, 20));
+        expect(t.storage.get("s1")!["$store:x"]).toEqual({ n: 1, list: [1] });
     });
 
     it("re-sends changes the owner lost when it restarted", async () => {
