@@ -81,8 +81,11 @@ export function helperView(st: HelperReport) {
     const lines: string[] = [];
     if (st.scripts?.length) lines.push(`Scripts: ${st.scripts.join(", ")}`);
     if (st.state === "permission") lines.push("Click Allow so TangiTweak can start the helper and clear cached copies of the pages it routes. Chrome asks to let it communicate with cooperating native applications.");
-    if (st.state === "missing") {
-        lines.push(`Install the helper: paste this into ${helperInstallShell()}, then click Retry:`);
+    const optionalInstall = !__FIREFOX__ && st.state === "idle";
+    if (st.state === "missing" || optionalInstall) {
+        lines.push(optionalInstall
+            ? `Optional: to install the helper in advance, paste this command into ${helperInstallShell()}. It will be used when you enable a helper handler:`
+            : `Install the helper: paste this into ${helperInstallShell()}, then click Retry:`);
         lines.push(`  ${helperInstallCommand(st.extensionId)}`);
     }
     if (st.state === "ready") {
@@ -98,13 +101,12 @@ export function helperView(st: HelperReport) {
         if (st.caFingerprint) lines.push(`Helper certificate: ${st.caPath} (SHA-256 ${st.caFingerprint})`);
     }
     if (st.trust) lines.push(`Trust certificate: ${st.trust.msg}`);
-    const needsInstall = st.state === "missing" || !!st.outdated;
     return {
         state: labels[st.state] || st.state,
         detail: lines.join("\n"),
         trust: st.state === "ready" && st.caTrusted !== true,
         /** the install command to copy, or "" */
-        installCommand: needsInstall ? helperInstallCommand(st.extensionId) : "",
+        installCommand: optionalInstall || st.state === "missing" || st.outdated ? helperInstallCommand(st.extensionId) : "",
         grant: st.state === "permission",
         retry: !((st.state === "ready" && !st.outdated) || st.state === "idle" || st.state === "unsupported" || st.state === "permission"),
     };

@@ -1,8 +1,8 @@
 /**
  * MV3 Editor e2e: what the Editor shows about a tweak's errors — the list's
  * error indicators (compile, runtime, TypeScript) in the Editor and the
- * popup, custom tooltips, Monaco's hovers, the Problems view — and save
- * conflicts with outside changes.
+ * popup, custom tooltips, Monaco's hovers, the Problems view — the open
+ * files' tabs, and save conflicts with outside changes.
  *
  * Usage: npm run build && npx tsx test/mv3Editor.e2e.ts (or scripts/e2e.mjs)
  */
@@ -112,6 +112,9 @@ await runMv3(async ({ ctx, extId, PORT, ORIGIN, check }) => {
         return title;
     };
     const typedSel = '#script-list li[data-id="s_typed"] .err-ind.types';
+    // the Code view shows the editor once a file is open (Editor tabs): open one to point away from the list
+    await openScript("s_typed", "Typed");
+    await mgr.waitForFunction(() => !!document.querySelector("#monaco-host")?.getBoundingClientRect().height, null, { timeout: 8000 }).catch(() => {});
     const host = (await mgr.locator("#monaco-host").boundingBox())!;
     const typedTitle = await tipFlow(mgr, typedSel, "manager", { x: host.x + host.width / 2, y: host.y + host.height - 20 });
     await mgr.mouse.move(host.x + host.width / 2, host.y + host.height - 20, { steps: 4 });
@@ -236,10 +239,57 @@ await runMv3(async ({ ctx, extId, PORT, ORIGIN, check }) => {
     const logLeft = await mgr.evaluate(() => document.querySelectorAll("#log-entries > *").length);
     check("⌥⇧K clears the Log (even from the editor)", logLeft === 0, JSON.stringify({ logLeft }));
     await mgr.locator("#log-header-title").click();
+    // editor tabs: a file opened from the Explorer takes the preview tab; edited, it stays, and its unsaved edits survive switching tabs
+    {
+        const tab = (id: string) => `#editor-tabs .editor-tab#editor-tab-${id}`;
+        const value = (): Promise<string> => mgr.evaluate(() => (window as any).monaco.editor.getEditors()[0].getValue() as string);
+        const tabIds = (): Promise<string[]> => mgr.evaluate(() => [...document.querySelectorAll("#editor-tabs .editor-tab")].map((t) => `${t.classList.contains("preview") ? "~" : ""}${decodeURIComponent(t.id.slice("editor-tab-".length))}${t.classList.contains("dirty") ? "*" : ""}`));
+        const asked: string[] = [];
+        const onDialog = (d: any) => {
+            asked.push(d.message());
+            void d.accept();
+        };
+        mgr.on("dialog", onDialog);
+        await saveTweak(mgrSend, "s_tabA", "TabA", "// a\n");
+        await saveTweak(mgrSend, "s_tabB", "TabB", "// b\n");
+        await openScript("s_tabA", "TabA");
+        await mgr.waitForSelector(`${tab("s_tabA")}.preview.active`, { timeout: 8000 }).catch(() => {});
+        await openScript("s_tabB", "TabB");
+        await mgr.waitForSelector(`${tab("s_tabB")}.active`, { timeout: 8000 }).catch(() => {});
+        const replaced = await tabIds();
+        check("tabs: the next file opened from the Explorer replaces the preview tab", !replaced.some((t) => t.includes("s_tabA")) && replaced.includes("~s_tabB"), JSON.stringify(replaced));
+        await mgr.evaluate(() => (window as any).monaco.editor.getEditors()[0].trigger("t", "type", { text: "// edited\n" }));
+        await openScript("s_tabA", "TabA");
+        await mgr.waitForFunction(() => (window as any).monaco.editor.getEditors()[0].getValue() === "// a\n", null, { timeout: 8000 }).catch(() => {});
+        const both = await tabIds();
+        await mgr.click(tab("s_tabB"));
+        await mgr.waitForFunction(() => (window as any).monaco.editor.getEditors()[0].getValue().startsWith("// edited"), null, { timeout: 8000 }).catch(() => {});
+        const kept = await value();
+        const saveState = await mgr.getAttribute("#btn-save", "data-state");
+        check(
+            "tabs: an edited file keeps its tab, and its unsaved edits when switching (no prompt)",
+            both.includes("s_tabB*") && both.includes("~s_tabA") && kept.startsWith("// edited") && saveState === "unsaved" && !asked.length,
+            JSON.stringify({ both, kept, saveState, asked })
+        );
+        await mgr.click(`${tab("s_tabB")} .editor-tab-close`);
+        await mgr.waitForFunction(() => !document.querySelector("#editor-tab-s_tabB"), null, { timeout: 5000 }).catch(() => {});
+        const afterClose = { tabs: await tabIds(), value: await value(), asked: [...asked] };
+        const stored = ((await mgrSend({ type: "listScripts" })) as any[]).find((s) => s.id === "s_tabB")?.code;
+        await openScript("s_tabB", "TabB");
+        await mgr.waitForSelector(`${tab("s_tabB")}.active`, { timeout: 8000 }).catch(() => {});
+        const reopened = await value();
+        check(
+            "tabs: closing a tab with unsaved edits asks, drops them and shows its neighbor",
+            /Discard unsaved changes to TabB\/index\.ts\?/.test(afterClose.asked.join()) && !afterClose.tabs.some((t) => t.includes("s_tabB")) && afterClose.value === "// a\n" && stored === "// b\n" && reopened === "// b\n",
+            JSON.stringify({ ...afterClose, stored, reopened })
+        );
+        mgr.off("dialog", onDialog);
+        await deleteTweak(mgrSend, "TabA");
+        await deleteTweak(mgrSend, "TabB");
+    }
     // save conflict: the stored copy changes while the editor holds unsaved edits
     await mgr.bringToFront();
     await saveTweak(mgrSend, "s_conf", "Conflicted", "// v1\n");
-    mgr.once("dialog", (d: any) => void d.accept()); // earlier probes may leave the open buffer dirty
     await openScript("s_conf", "Conflicted");
     await mgr.waitForFunction(() => (window as any).monaco.editor.getEditors()[0].getValue() === "// v1\n", null, { timeout: 8000 }).catch(() => {});
     await mgr.evaluate(() => (window as any).monaco.editor.getEditors()[0].trigger("t", "type", { text: "// mine\n" }));

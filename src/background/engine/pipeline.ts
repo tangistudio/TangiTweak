@@ -50,7 +50,7 @@ import { DEBUGGER_OVERLAYS_KEY, TEXT_TYPES_KEY } from "../../shared/settingsJson
 import { getTextTypes, setTextTypes } from "../../shared/bodyKind";
 import { packBytes, unpackBytes } from "../../shared/bytesPack";
 import type { RequestBody } from "../../shared/requestBody";
-import { hasBridgeLink, pushBundleUpdate, type BridgeLink } from "./bridgePorts";
+import { bridgeLinks, hasBridgeLink, pushBundleUpdate, type BridgeLink } from "./bridgePorts";
 import { importFiles } from "./importFiles";
 import { installPages } from "./pages";
 import { pushIsoUpdate, pushPreviewUpdate, revalidateOverlayLinks, setupOverlayLinks, type IsoRun } from "./overlayLinks";
@@ -117,6 +117,7 @@ export const reloadSignatures = (): ReloadSignatures | null => appliedSignatures
 
 export interface Pipeline {
     reload(): Promise<void>;
+    needsTabReload(tabId: number): boolean;
     ready: Promise<void>;
     pageStrategy: PageStrategy;
     cdp: DebuggerStrategy;
@@ -1394,7 +1395,10 @@ export function createPipeline(
         // doesn't wait on (un)registering, which takes seconds when Chrome is busy and lets it keep writing stores
         const goneIsoIds = new Set([...changedIsoIds].filter((id) => !nextReload.isoSigs.has(id)));
         const wakeIsoIds = new Set([...changedIsoIds].filter((id) => !goneIsoIds.has(id)));
-        if (goneIsoIds.size) pushIsoUpdate(goneIsoIds);
+        if (goneIsoIds.size) {
+            for (const link of bridgeLinks()) for (const id of goneIsoIds) link.isoNeedsReload?.delete(id);
+            pushIsoUpdate(goneIsoIds);
+        }
         // onPage and onSite code: (un)register user scripts only when registrations changed; wake only changed isolated worlds
         if (userScriptsChanged) {
             void syncUserScripts(isoScripts, analyzed ? site : undefined).then(() => {
@@ -1509,6 +1513,10 @@ export function createPipeline(
 
     return {
         reload,
+        needsTabReload(tabId) {
+            const links = bridgeLinks(tabId);
+            return links.some((link) => link.isoNeedsReload?.size || [...siteReload.values()].some((frames) => frames.has(`${tabId}:${link.frameId}`)));
+        },
         ready,
         pageStrategy,
         cdp,

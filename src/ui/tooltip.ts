@@ -23,6 +23,8 @@ const GAP = 4;
 const MARGIN = 6;
 const PARKED = "data-tt-title";
 const ICON = "data-tt-icon";
+/** An explicit help button also shows its tooltip on keyboard focus or tap. */
+const HELP = "data-tt-help";
 
 let installed = false;
 
@@ -144,7 +146,8 @@ export function installTooltips(): void {
         top = Math.max(MARGIN, Math.min(top, vh - h - MARGIN));
         // right of the pointer when it fits; otherwise anchor to the right edge of the
         // target so hovering a right-side badge (e.g. ⚠) keeps buttons to its right clear
-        let left = mouse.x + 12 + w <= vw - MARGIN ? mouse.x + 12 : Math.min(r.right, mouse.x + 12) - w;
+        const x = anchor.hasAttribute(HELP) ? r.left : mouse.x + 12;
+        let left = x + w <= vw - MARGIN ? x : Math.min(r.right, x) - w;
         left = Math.max(MARGIN, Math.min(left, vw - w - MARGIN));
         tip.style.left = `${Math.round(left)}px`;
         tip.style.top = `${Math.round(top)}px`;
@@ -152,6 +155,7 @@ export function installTooltips(): void {
 
     function render(): void {
         if (!anchor) return;
+        tip.classList.toggle("help-tip", anchor.hasAttribute(HELP));
         tip.classList.toggle("has-icon", !!icon);
         tip.classList.toggle("icon-only", !!icon && !text);
         if (icon) {
@@ -211,7 +215,7 @@ export function installTooltips(): void {
         }
         if (!el) {
             dismissed = null;
-            scheduleHide();
+            if (!(anchor?.hasAttribute(HELP) && document.activeElement === anchor)) scheduleHide();
             return;
         }
         if (el !== dismissed) dismissed = null;
@@ -220,6 +224,20 @@ export function installTooltips(): void {
 
     document.addEventListener("pointerover", onPoint, true);
     document.addEventListener("pointermove", onPoint, true);
+    function showHelp(e: Event): void {
+        const el = e.target;
+        if (!(el instanceof HTMLElement) || !el.hasAttribute(HELP)) return;
+        dismissed = null;
+        if (el !== anchor) track(el, false);
+        cancelHide();
+        clearTimeout(showTimer);
+        reveal();
+    }
+    document.addEventListener("focusin", showHelp);
+    document.addEventListener("click", showHelp);
+    document.addEventListener("focusout", (e) => {
+        if (e.target === anchor && anchor?.hasAttribute(HELP) && !tip.matches(":hover")) scheduleHide();
+    });
     document.addEventListener(
         "pointerout",
         (e) => {
@@ -233,6 +251,7 @@ export function installTooltips(): void {
         (e) => {
             if (!anchor || tip.contains(e.target as Node)) return;
             const a = anchor;
+            if (a.hasAttribute(HELP) && a.contains(e.target as Node)) return;
             release();
             if (a.contains(e.target as Node)) dismissed = a;
         },
@@ -241,10 +260,17 @@ export function installTooltips(): void {
     document.addEventListener(
         "keydown",
         (e) => {
-            if (e.key === "Escape" && visible && anchor) {
+            if (e.key === "Escape" && visible && !tip.hidden && anchor) {
                 const a = anchor;
+                if (a.hasAttribute(HELP)) {
+                    e.preventDefault();
+                    e.stopPropagation(); // dismiss help first; a second Escape closes Settings
+                }
                 release();
                 dismissed = a;
+            } else if (visible && anchor?.hasAttribute(HELP) && e.target === anchor && tip.scrollHeight > tip.clientHeight && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+                e.preventDefault();
+                tip.scrollTop += e.key === "ArrowDown" ? 32 : -32;
             }
         },
         true
@@ -253,7 +279,14 @@ export function installTooltips(): void {
         "scroll",
         (e) => {
             // only scrolling that moves the anchor (not, say, the log panel streaming)
-            if (anchor && (e.target === document || (e.target instanceof Node && e.target.contains(anchor)))) release();
+            if (!anchor || !(e.target === document || (e.target instanceof Element && e.target.contains(anchor)))) return;
+            if (visible && anchor.hasAttribute(HELP) && document.activeElement === anchor) {
+                // Tabbing to help can scroll it into view after focusin. Follow the button while it is visible.
+                const r = anchor.getBoundingClientRect();
+                const clip = e.target instanceof Element ? e.target.getBoundingClientRect() : new DOMRect(0, 0, innerWidth, innerHeight);
+                tip.hidden = r.bottom <= clip.top || r.top >= clip.bottom || r.right <= clip.left || r.left >= clip.right;
+                if (!tip.hidden) position();
+            } else release();
         },
         true
     );

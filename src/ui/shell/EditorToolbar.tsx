@@ -10,6 +10,7 @@ import { actions } from "./actions";
 import { explorer } from "../state/explorer";
 import { openSettings } from "../state/dialogs";
 import { bundleBadge, bundleView, refreshBundleModes, watchBundleModes } from "../state/bundleModes";
+import { EditorTabs } from "./EditorTabs";
 
 const cls = (...names: (string | false | null | undefined)[]): string | undefined => names.filter(Boolean).join(" ") || undefined;
 
@@ -38,6 +39,7 @@ export function EditorToolbar() {
     const status = t.status;
     return (
         <div id="editor-toolbar">
+            <EditorTabs />
             <label
                 id="script-enabled"
                 hidden={t.enabled === null}
@@ -59,7 +61,7 @@ export function EditorToolbar() {
             {t.progress ? (
                 <ProgressStatus id="editor-progress" progress={t.progress} />
             ) : (
-                <span id="editor-status" className={[status.cls, status.onClick && "clickable"].filter(Boolean).join(" ")} onClick={() => status.onClick?.()}>
+                <span id="editor-status" className={[status.cls, status.onClick && "clickable"].filter(Boolean).join(" ")} title={status.text || undefined} onClick={() => status.onClick?.()}>
                     {status.text}
                 </span>
             )}

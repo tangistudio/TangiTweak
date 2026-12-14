@@ -632,9 +632,46 @@ export class FakeBrowser {
         return { status: f ? 200 : 404, headers: { "content-type": MIME[path.extname(p)] ?? "application/octet-stream" }, body: f ?? null };
     }
 
+    /**
+     * may `win` load this extension file? The extension's own pages may load any;
+     * a web page only what web_accessible_resources lists for its URL (an
+     * iframe's navigation: for the page around it)
+     */
+    private extensionAccess(url: string, win: any, sync: boolean): boolean {
+        let from = win;
+        const navigation = !sync && !this.committed.has(win) && url.split("#")[0] === String(win.location.href).split("#")[0];
+        if (navigation) {
+            let frame: any;
+            try {
+                frame = this.frameOf(win);
+            } catch {}
+            // a top-level navigation (the test's goto, a typed URL) may open any extension page
+            if (!frame?.parentFrame) return true;
+            from = frame.parentFrame.window;
+        }
+        const pageUrl = String(from?.location?.href ?? "");
+        if (pageUrl.startsWith(this.origin + "/")) return true;
+        // an about:blank or srcdoc frame: its creator's URL
+        let matchUrl = pageUrl;
+        if (/^about:(blank|srcdoc)/.test(pageUrl)) {
+            try {
+                matchUrl = this.frameDocs.get(this.frameOf(from))?.matchUrl ?? pageUrl;
+            } catch {}
+        }
+        const path = new URL(url).pathname.replace(/^\//, "");
+        const glob = (g: string) => new RegExp("^" + g.replace(/^\//, "").split("*").map(escapeRe).join(".*") + "$");
+        return (this.manifest.web_accessible_resources ?? []).some(
+            (w: any) => (w.resources ?? []).some((r: string) => glob(r).test(path)) && (w.matches ?? []).some((m: string) => matchesPattern(m, matchUrl))
+        );
+    }
+
     private async answerAsync(request: any, win: any): Promise<any> {
         const ext = this.extensionFile(request.url);
-        if (ext) return new win.Response(ext.body ?? "", { status: ext.status, headers: ext.headers });
+        if (ext) {
+            // Chrome: net::ERR_BLOCKED_BY_CLIENT
+            if (!this.extensionAccess(request.url, win, false)) throw new win.TypeError("Failed to fetch");
+            return new win.Response(ext.body ?? "", { status: ext.status, headers: ext.headers });
+        }
         if (!/^https?:/.test(request.url)) return undefined;
         const body = request.body ? await request.text().catch(() => undefined) : undefined;
         let res: NetResult;
@@ -652,7 +689,7 @@ export class FakeBrowser {
     private answerSync(request: any, win: any): any {
         const respond = (status: number, headers: Record<string, string>, body: Buffer | null, url = request.url, redirected = false) => ({ status, statusText: status === 200 ? "OK" : "", ok: status >= 200 && status < 300, url, redirected, headers: new win.Headers(headers), body });
         const ext = this.extensionFile(request.url);
-        if (ext) return respond(ext.status, ext.headers, ext.body);
+        if (ext) return this.extensionAccess(request.url, win, true) ? respond(ext.status, ext.headers, ext.body) : respond(0, {}, null);
         if (!/^https?:/.test(request.url)) return undefined;
         let res: NetResult;
         try {
@@ -1483,3 +1520,5 @@ export function allFrames(frame: any): any[] {
 
 /** an empty extension page (`chrome-extension://<id>/__blank.html`): a stand-in Editor tab for messaging */
 export const BLANK_PAGE = "__blank.html";
+
+const escapeRe = (s: string): string => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&");

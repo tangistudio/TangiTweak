@@ -14,6 +14,14 @@
 
 export type FileSig = { lastModified: number; size: number };
 
+/** A saved link can be paused (needs reconnection) or active but idle (watching for edits). */
+export interface FolderSyncStatus {
+    active: boolean;
+    path: string;
+    paused: boolean;
+    activity: "idle" | "sending" | "receiving";
+}
+
 export interface FolderEvents {
     changed: string[];
     added: string[];

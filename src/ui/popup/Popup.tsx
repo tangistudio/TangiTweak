@@ -75,7 +75,13 @@ export function Popup({ api }: { api: PopupApi }) {
     useEffect(() => {
         void refresh();
         void refreshSiteTab();
-        api.tabStatus().then(setTab, () => {});
+        let checkingTab = false;
+        const refreshTab = () => {
+            if (checkingTab) return;
+            checkingTab = true;
+            void api.tabStatus().then(setTab, () => {}).finally(() => { checkingTab = false; });
+        };
+        refreshTab();
         void refreshUs();
         let t: ReturnType<typeof setTimeout> | undefined;
         let listChanged = false;
@@ -97,7 +103,7 @@ export function Popup({ api }: { api: PopupApi }) {
             }, 150);
         });
         // the page keeps making requests while the popup is open
-        const poll = setInterval(() => (refreshActive(), refreshToasts(), refreshMetrics()), 1500);
+        const poll = setInterval(() => (refreshActive(), refreshToasts(), refreshMetrics(), refreshTab()), 1500);
         return () => {
             clearTimeout(t);
             clearInterval(poll);

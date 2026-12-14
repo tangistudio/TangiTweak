@@ -124,33 +124,23 @@ await clickScript("utilities");
 const vsUtil = await state();
 check("view state: utilities cursor restored too", vsUtil.uri === "file:///main%20script/utilities.ts" && JSON.stringify(vsUtil.sel) === "[2,1,2,1]", JSON.stringify(vsUtil));
 
-// unsaved edit in utilities, then navigate to main: canceled confirm keeps everything
+// an unsaved edit in main, then a definition in utilities: each open file keeps its own edits (Editor tabs), so it goes there without asking
 await clickScript("main script");
 await setCursor(1, 1);
 await mgr.evaluate(() => { (window as any).monaco.editor.getEditors()[0].trigger("t", "type", { text: "// dirty\n" }); });
 await setCursor(5, 2); // helper(1) moved down one line
-const before = await state();
 const beforeText = await mgr.evaluate(() => (window as any).monaco.editor.getEditors()[0].getValue());
-answer = false; dialogs = 0;
-await goToDefinition();
-await mgr.waitForTimeout(1500);
-const after = await state();
-const afterText = await mgr.evaluate(() => (window as any).monaco.editor.getEditors()[0].getValue());
-check("cancel: confirm was shown", dialogs === 1, `dialogs=${dialogs}`);
-check("cancel: stays on main, selection untouched", after.uri === before.uri && JSON.stringify(after.sel) === JSON.stringify(before.sel), JSON.stringify(after));
-check("cancel: unsaved edit preserved", afterText === beforeText && afterText.includes("// dirty"));
-
-// accepted: navigates (discarding edits)
-answer = true; dialogs = 0;
+dialogs = 0;
 await goToDefinition();
 await mgr.waitForTimeout(1500);
 const acc = await state();
-check("accept: confirm shown and navigation happens", dialogs === 1 && !!acc.uri?.endsWith("/utilities.ts") && JSON.stringify(acc.sel) === "[1,17,1,17]", JSON.stringify(acc) + ` dialogs=${dialogs}`);
-
-// same-file definition: no dialog, selection moves, unsaved edit kept
+check("another file's definition with unsaved edits: goes there, no prompt", dialogs === 0 && !!acc.uri?.endsWith("/utilities.ts") && JSON.stringify(acc.sel) === "[1,17,1,17]", JSON.stringify(acc) + ` dialogs=${dialogs}`);
 await clickScript("main script");
-await setCursor(1, 1);
-await mgr.evaluate(() => { (window as any).monaco.editor.getEditors()[0].trigger("t", "type", { text: "// dirty\n" }); });
+await mgr.waitForFunction(() => (window as any).monaco.editor.getEditors()[0].getModel()?.uri.path.endsWith("/index.ts"), null, { timeout: 8000 }).catch(() => {});
+const backText = await mgr.evaluate(() => (window as any).monaco.editor.getEditors()[0].getValue());
+check("…and main's unsaved edit is still there when it's back", backText === beforeText && backText.includes("// dirty"));
+
+// same-file definition: no dialog, selection moves, unsaved edit kept (main still has its one "// dirty" line)
 await setCursor(6, 2); // local()
 dialogs = 0;
 await goToDefinition();
@@ -177,19 +167,23 @@ await mgr.evaluate(() => {
 await mgr.waitForTimeout(1500);
 check("rapid switching: no Canceled litter", !(await logHas("Canceled")));
 
-// dirty-state: reverting to the exact original clears the prompt
-await clickScript("main script"); // re-select resets the editor to stored code
-const orig = await mgr.evaluate(() => (window as any).monaco.editor.getEditors()[0].getValue());
-await mgr.evaluate(() => (window as any).monaco.editor.getEditors()[0].trigger("t", "type", { text: "// dirty\n" }));
-answer = false; dialogs = 0;
-await mgr.evaluate((o: string) => (window as any).monaco.editor.getEditors()[0].setValue(o), orig);
+// dirty state: back to the stored text, a file isn't unsaved; edited, it is, and switching away keeps it (no prompt)
+const tabDirty = (id: string) => mgr.evaluate((i: string) => !!document.querySelector(`#editor-tabs .editor-tab#editor-tab-${CSS.escape(i)}.dirty`), id);
+const listScripts0 = () => mgr.evaluate(() => new Promise<any[]>((r) => chrome.runtime.sendMessage({ type: "listScripts" }, r)));
+await clickScript("main script");
+const stored = (await listScripts0()).find((x: any) => x.id === "s_main")?.code;
+dialogs = 0;
+await mgr.evaluate((o: string) => (window as any).monaco.editor.getEditors()[0].setValue(o), stored);
 await clickScript("utilities");
-check("revert to original: no discard prompt", dialogs === 0, `dialogs=${dialogs}`);
-// truly dirty → prompt still appears
+check("back to the stored text: not unsaved, no prompt", dialogs === 0 && !(await tabDirty("s_main")), `dialogs=${dialogs}`);
 await mgr.evaluate(() => (window as any).monaco.editor.getEditors()[0].trigger("t", "type", { text: "// dirty\n" }));
 dialogs = 0;
 await clickScript("main script");
-check("truly dirty: prompt appears", dialogs === 1, `dialogs=${dialogs}`);
+check("edited: switching away keeps its edits, no prompt, its tab marked unsaved", dialogs === 0 && (await tabDirty("u_util")), `dialogs=${dialogs}`);
+// the edit is dropped again, so the rename below starts from the stored text
+await clickScript("utilities");
+const utilStored = (await listScripts0()).find((x: any) => x.id === "u_util")?.code;
+await mgr.evaluate((o: string) => (window as any).monaco.editor.getEditors()[0].setValue(o), utilStored);
 
 // inline rename of the open script keeps its content (editor + storage),
 // including unsaved edits

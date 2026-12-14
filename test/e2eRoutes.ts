@@ -21,6 +21,15 @@ export function e2eRoutes(port: number): (req: http.IncomingMessage, res: http.S
             res.writeHead(200, { "content-type": "application/json" });
             return res.end(JSON.stringify({ value: "ORIGINAL" }));
         }
+        // a page with one same-origin iframe: how often each frame parses TangiTweak's page code
+        if (req.url?.startsWith("/framed-child")) {
+            res.writeHead(200, { "content-type": "text/html" });
+            return res.end("<!doctype html><title>child</title>child");
+        }
+        if (req.url?.startsWith("/framed")) {
+            res.writeHead(200, { "content-type": "text/html" });
+            return res.end('<!doctype html><title>framed</title><iframe src="/framed-child"></iframe>');
+        }
         if (req.url?.startsWith("/app.js")) {
             res.writeHead(200, { "content-type": "text/javascript" });
             return res.end('window.__marker = "ORIGINAL-MARKER";');

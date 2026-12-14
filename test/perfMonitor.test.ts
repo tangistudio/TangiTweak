@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearDebugBuffer, getDebugBuffer } from "../src/shared/debugLog";
-import { LARGE_STORE_BYTES, LOG_SPAM_COUNT, LOG_SPAM_WINDOW_MS, LOOP_TICK_MS, perf, resetPerfForTest, SLOW_OP_MS, startLoopWatch, STORE_STORM_COUNT, SUMMARY_WINDOW_MS, type Heartbeat } from "../src/background/perfMonitor";
+import { LARGE_STORE_BYTES, LOG_SPAM_COUNT, LOG_SPAM_WINDOW_MS, LOOP_TICK_MS, perf, resetPerfForTest, SLOW_OP_MS, startLoopWatch, SUMMARY_WINDOW_MS, type Heartbeat } from "../src/background/perfMonitor";
 import { beginBusy } from "../src/background/engine/busy";
 import { ScriptLife } from "../src/shared/runLifecycle";
 import { runOp } from "../src/shared/bodyOps";
@@ -85,14 +85,11 @@ describe("perfMonitor", () => {
         expect(entries[0].msg).toContain("storeWrites 2 [top: bonsai/main/signed-in-tabs 2x]");
     });
 
-    it("warns once per 60s window when a single tweak store writes at a storm rate", () => {
-        for (let i = 0; i < STORE_STORM_COUNT + 5; i++) {
-            perf.storeWrite("noisy-tweak", "state");
-        }
-        const warns = getDebugBuffer().filter((e) => e.src === "perf" && e.level === "warn");
-        expect(warns).toHaveLength(1);
-        expect(warns[0].msg).toContain('high store write rate: store "state"');
-        expect(warns[0].tags).toEqual({ tweak: "noisy-tweak" });
+    it("counts frequent logical changes without warning about disk writes", () => {
+        for (let i = 0; i < 60; i++) perf.storeWrite("TangiRay", "state");
+        expect(perf.snapshot()).toMatchObject({ storeWrites: 60, sessionWrites: 0 });
+        expect(perf.flushSummary(true)).toContain("storeWrites 60 [top: TangiRay/state 60x]");
+        expect(getDebugBuffer().filter((e) => e.level === "warn")).toHaveLength(0);
     });
 
     it("warns once per 60s window on large store writes", () => {

@@ -103,6 +103,24 @@ await runMv3(async ({ ctx, extId, PORT, ORIGIN, check }) => {
     const result = await page.title();
     check("hook tier intercepts (onResponseBody via sandbox)", result === "DONE:MV3", result);
 
+    // the page hook is parsed once per frame: it's a MAIN-world content script, and nothing loads a
+    // second copy (bridge.js used to add <script src="hook.js"> to every frame: 260 KiB parsed twice)
+    {
+        const framed = await ctx.newPage();
+        const cdp = await ctx.newCDPSession(framed);
+        const hookParses: string[] = [];
+        cdp.on("Debugger.scriptParsed", (ev: any) => {
+            if (/\/hook\.js$/.test(ev.url)) hookParses.push(String(ev.executionContextId));
+        });
+        await cdp.send("Debugger.enable");
+        await framed.goto(`${ORIGIN}/framed`, { waitUntil: "load" });
+        await framed.waitForTimeout(1500);
+        const frames = framed.frames().length;
+        check("the page hook is parsed once per frame (top and iframe)", frames === 2 && hookParses.length === frames && new Set(hookParses).size === frames, JSON.stringify({ frames, hookParses }));
+        await cdp.detach().catch(() => {});
+        await framed.close();
+    }
+
     // offscreen document + sandbox actually created
     const swHasOffscreen = await mgr.evaluate(() => new Promise<any>((r) => chrome.runtime.sendMessage({ type: "folderSyncStatus" }, () => r(chrome.runtime.lastError ? null : true))));
     void swHasOffscreen;
@@ -711,28 +729,30 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
     );
     check("getHookBundle served from the session analyze cache (no sandbox round-trip)", cacheHit);
 
-    // ---- MV3 badge: isolated onPage code saved while a page is open isn't
-    // injected into it, so it doesn't count until it runs (the next load);
-    // one that fails there turns the badge red ----
+    // ---- MV3 badge: isolated onPage code saved while a page is open starts
+    // there without a reload and counts once it ran; turned off and on, it
+    // runs again in the same document; one that fails turns the badge red ----
     {
         const bp = await ctx.newPage();
         await bp.goto(`${ORIGIN}/page-badge`);
         const tabId: number | undefined = await warm.evaluate((u: string) => new Promise((r) => chrome.tabs.query({}, (all) => r(all.find((t) => t.url === u)?.id))), `${ORIGIN}/page-badge`);
         const ids = (): Promise<string[]> => warm.evaluate((tabId: number | undefined) => new Promise((r) => chrome.runtime.sendMessage({ type: "activeScripts", tabId }, r)), tabId);
         const save = (id: string, folder: string, code: string, file?: string) => saveTweak(warmSend, id, folder, code, file ? { file } : {});
-        await save("s_badgeiso", "Badge iso", `import { tweak } from "tangitweak"; tweak.onPage({ url: "*://*:*/page-badge*", when: "document_start" }, () => { document.documentElement.dataset.badgeIso = "1"; });`);
-        await settle(warmSend);
-        const before = await ids();
-        const injected = await bp.evaluate(() => document.documentElement.dataset.badgeIso);
-        check("badge: a document_start onPage script saved while the page is open isn't counted (not injected there)", !before.includes("s_badgeiso") && !injected, JSON.stringify({ before, injected }));
-        await bp.reload();
-        await bp.waitForFunction(() => document.documentElement.dataset.badgeIso === "1", null, { timeout: 15000 }).catch(() => {});
+        await save("s_badgeiso", "Badge iso", `import { tweak } from "tangitweak"; tweak.onPage({ url: "*://*:*/page-badge*", when: "document_start" }, (ctx) => { const el = document.documentElement; el.dataset.badgeIso = String(Number(el.dataset.badgeIso || 0) + 1); ctx.signal.addEventListener("abort", () => { el.dataset.badgeIsoOff = String(Number(el.dataset.badgeIsoOff || 0) + 1); }); });`);
+        const hotRan = await bp.waitForFunction(() => document.documentElement.dataset.badgeIso === "1", null, { timeout: 15000 }).then(() => true, () => false);
         let after: string[] = [];
         for (let i = 0; i < 25 && !after.includes("s_badgeiso"); i++) {
             await warm.waitForTimeout(200);
             after = await ids();
         }
-        check("badge: it counts once it ran on the page (the next load)", after.includes("s_badgeiso"), JSON.stringify(after));
+        check("onPage: a script saved while the page is open starts there without a reload, and counts", hotRan && after.includes("s_badgeiso"), JSON.stringify({ hotRan, after }));
+        await warmSend({ type: "setEnabled", id: "s_badgeiso", enabled: false });
+        const stoppedRun = await bp.waitForFunction(() => document.documentElement.dataset.badgeIsoOff === "1", null, { timeout: 15000 }).then(() => true, () => false);
+        await warmSend({ type: "setEnabled", id: "s_badgeiso", enabled: true });
+        const rerun = await bp.waitForFunction(() => document.documentElement.dataset.badgeIso === "2", null, { timeout: 15000 }).then(() => true, () => false);
+        const tab = await warm.evaluate((tabId: number | undefined) => new Promise((r) => chrome.runtime.sendMessage({ type: "tabStatus", tabId }, r)), tabId);
+        check("onPage: turned off it stops; turned on again it runs in the same document, no reload asked", stoppedRun && rerun && tab === "ok", JSON.stringify({ stoppedRun, rerun, tab, d: await bp.evaluate(() => ({ ...document.documentElement.dataset })) }));
+        await bp.reload();
         await save("s_badgebad", "Badge bad", `import { tweak } from "tangitweak"; tweak.onPage("*://*:*/page-badge*", () => { throw new Error("badge-boom"); });`);
         let look: any = null;
         // (its user script registers in the background: reload until it ran)

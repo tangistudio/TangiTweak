@@ -4,7 +4,9 @@ import type { ScriptHealthInput } from "../../shared/scriptHealth";
 import type { ScriptRole } from "../../shared/tweakBundle";
 import type { Script } from "../../background/engine/scriptStore";
 import type { DataFile } from "../../background/engine/dataFiles";
-import { explorerTree, folderRowId, idRange, targetFolder, topLevelRows, type TreeRow } from "../explorerTree";
+import { baseName, explorerTree, folderRowId, idRange, targetFolder, topLevelRows, type TreeRow } from "../explorerTree";
+import { matchName, speedSearchRows, type SpeedSearch } from "../speedSearch";
+import { scriptFileName } from "../../shared/scriptName";
 
 /** the settings.json virtual row (always first in the Explorer) */
 export const SETTINGS_ID = "__settings__";
@@ -72,6 +74,8 @@ export const explorer = proxy({
     openStores: ref(new Set<string>()) as ReadonlySet<string>,
     /** the section's header chevron */
     sectionOpen: true,
+    /** the speed search: what was typed in the tree ("" = not searching) */
+    filter: "",
     editing: null as Editing | null,
     menu: null as { x: number; y: number; items: MenuItem[] } | null,
 });
@@ -107,8 +111,25 @@ export const everyFolder = (): string[] => allFolders([...explorer.folders], [..
 export const treeRows = (all = false): TreeRow[] =>
     explorerTree({ scripts: explorer.scripts.map((s) => ({ id: s.id, name: s.meta.name })), dataFiles: [...explorer.dataFiles], folders: [...explorer.folders], collapsed: explorer.collapsed, all });
 
-/** the rows shown (not the contents of collapsed folders) */
-export const visibleRows = (): TreeRow[] => treeRows();
+/** the rows shown (not the contents of collapsed folders; while searching, the matches and their folders) */
+export const visibleRows = (): TreeRow[] => (explorer.filter ? speedSearch().rows : treeRows());
+
+/** the name a row shows: a script's with its extension */
+export const rowLabel = (r: TreeRow): string => (r.kind === "script" ? baseName(scriptFileName(r.path)) : r.name);
+
+export const SETTINGS_LABEL = "settings.json";
+
+let searched: { key: unknown[]; result: SpeedSearch } | null = null;
+/** the speed search's rows and matches (for the current query) */
+export function speedSearch(): SpeedSearch {
+    const key = [explorer.scripts, explorer.dataFiles, explorer.folders, explorer.filter];
+    if (searched && searched.key.every((k, i) => k === key[i])) return searched.result;
+    const result = speedSearchRows(treeRows(true), rowLabel, explorer.filter);
+    const settings = matchName(SETTINGS_LABEL, explorer.filter);
+    if (settings) result.hits.set(SETTINGS_ID, settings);
+    searched = { key, result };
+    return result;
+}
 
 /** a row by id, shown or inside a collapsed folder */
 export const treeRow = (id: string | null): TreeRow | undefined => (id ? treeRows(true).find((r) => r.id === id) : undefined);
@@ -132,8 +153,14 @@ const tweakDataRowIds = (root: string): string[] => {
     return [...files.map((d) => d.id), ...(stores.length ? [tweakStoresId(root), ...(explorer.openStores.has(root) ? stores.map((d) => d.id) : [])] : [])];
 };
 
-/** the rows' ids, settings.json first, each expanded tweak folder's data files right after it */
-export const explorerIds = (): string[] => [SETTINGS_ID, ...tweakDataRowIds(""), ...visibleRows().flatMap((r) => [r.id, ...(r.kind === "folder" && r.expanded ? tweakDataRowIds(r.path + "/") : [])])];
+/** the rows' ids, settings.json first, each expanded tweak folder's data files right after it (none while searching) */
+export const explorerIds = (): string[] => {
+    if (explorer.filter) {
+        const { rows, hits } = speedSearch();
+        return [...(hits.has(SETTINGS_ID) ? [SETTINGS_ID] : []), ...rows.map((r) => r.id)];
+    }
+    return [SETTINGS_ID, ...tweakDataRowIds(""), ...visibleRows().flatMap((r) => [r.id, ...(r.kind === "folder" && r.expanded ? tweakDataRowIds(r.path + "/") : [])])];
+};
 
 export function setStoresOpen(root: string, open: boolean): void {
     if (open === explorer.openStores.has(root)) return;
@@ -151,8 +178,39 @@ export function revealTweakData(path: string): void {
     if (isTweakStorePath(d.root, path)) setStoresOpen(d.root, true);
 }
 
-/** the ids a multi-selection can hold (settings.json and data folder files aren't selectable items) */
-export const selectableIds = (): string[] => visibleRows().map((r) => r.id);
+/** the ids a multi-selection can hold (settings.json and data folder files aren't selectable items; while searching, only matches: not the folders around them) */
+export const selectableIds = (): string[] => {
+    const rows = visibleRows();
+    if (!explorer.filter) return rows.map((r) => r.id);
+    const { hits } = speedSearch();
+    return rows.filter((r) => hits.has(r.id)).map((r) => r.id);
+};
+
+// ---- speed search ----
+/** search for `query` ("" ends it): the cursor stays on a match, else goes to the first one */
+export function setFilter(query: string): void {
+    if (!query) return endFilter();
+    explorer.filter = query;
+    const ids = explorerIds();
+    const { hits } = speedSearch();
+    const cur = cursorId();
+    if (cur && hits.has(cur) && ids.includes(cur)) return;
+    const first = ids.find((id) => hits.has(id));
+    if (first) {
+        clearSel();
+        moveFocus(first);
+    }
+}
+
+/** stop searching: the whole tree again, open down to the cursor row */
+export function endFilter(): void {
+    if (!explorer.filter) return;
+    explorer.filter = "";
+    const cur = cursorId();
+    const row = treeRow(cur);
+    if (row) revealInExplorer(row.path);
+    if (cur) moveFocus(cur);
+}
 
 /** the row the cursor is on */
 export const cursorId = (): string | null => explorer.focusedId ?? explorer.selectedId;
@@ -257,6 +315,7 @@ export function startRename(id: string, refocusList = false): void {
  */
 export function startCreate(kind: NewKind, folder = targetFolder(treeRow(cursorId()))): void {
     if (explorer.editing) return;
+    endFilter();
     explorer.sectionOpen = true;
     if (folder) revealInExplorer(folder + "/");
     explorer.editing = { mode: "create", kind, folder };

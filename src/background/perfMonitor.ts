@@ -5,8 +5,7 @@
  * - Tracks steady-state activity in a 60-second rolling window and emits one
  *   compact `DEBUG [perf]` summary when meaningful work occurred (flushed on
  *   activity and by the loop watch's tick).
- * - Flags noisy tweaks writing to a store at high frequency (`>= STORE_STORM_COUNT`
- *   in 60s) so poorly written scripts stand out in diagnostics.
+ * - Counts logical store changes in the summary, separately from snapshot size and time.
  * - `startLoopWatch`: a 1 s tick that measures how long the event loop was
  *   blocked and names long-running busy work (busy.ts).
  */
@@ -15,7 +14,6 @@ import { busyNow } from "./engine/busy";
 
 export const SLOW_OP_MS = 100;
 export const SUMMARY_WINDOW_MS = 60_000;
-export const STORE_STORM_COUNT = 30;
 export const LARGE_STORE_BYTES = 256 * 1024;
 export const LOG_SPAM_WINDOW_MS = 10_000;
 export const LOG_SPAM_COUNT = 150;
@@ -50,7 +48,6 @@ interface WindowStats {
     webRequests: number;
     storeWrites: number;
     storeCounts: Map<string, number>;
-    stormWarned: Set<string>;
     largeStoreWarned: Set<string>;
     logBurst: Map<string, { start: number; count: number }>;
     logSpamWarned: Set<string>;
@@ -78,7 +75,6 @@ function emptyWindow(now: number): WindowStats {
         webRequests: 0,
         storeWrites: 0,
         storeCounts: new Map(),
-        stormWarned: new Set(),
         largeStoreWarned: new Set(),
         logBurst: new Map(),
         logSpamWarned: new Set(),
@@ -243,12 +239,7 @@ export const perf = {
     storeWrite(scriptName: string, storeName: string, bytes?: number): void {
         win.storeWrites++;
         const key = `${scriptName}/${storeName}`;
-        const n = (win.storeCounts.get(key) ?? 0) + 1;
-        win.storeCounts.set(key, n);
-        if (n >= STORE_STORM_COUNT && !win.stormWarned.has(key)) {
-            win.stormWarned.add(key);
-            logger("perf", { tweak: scriptName }).warn(`high store write rate: store "${storeName}" wrote ${n}x in <60s`);
-        }
+        win.storeCounts.set(key, (win.storeCounts.get(key) ?? 0) + 1);
         if (typeof bytes === "number" && bytes >= LARGE_STORE_BYTES && !win.largeStoreWarned.has(key)) {
             win.largeStoreWarned.add(key);
             logger("perf", { tweak: scriptName }).warn(`large store write: store "${storeName}" is ${Math.round(bytes / 1024)} KB`);

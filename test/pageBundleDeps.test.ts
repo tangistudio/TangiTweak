@@ -42,3 +42,43 @@ describe("page bundles stay compiler-free", () => {
             expect(BANNED.filter((b) => deps.has(b)).map((b) => `${b} ← ${deps.get(b)}`)).toEqual([]);
         });
 });
+
+/** the local (relative) source files reachable from `entry` */
+function localFiles(entry: string): string[] {
+    const seen = new Set<string>(), todo = [entry];
+    while (todo.length) {
+        const file = todo.pop()!;
+        if (seen.has(file)) continue;
+        seen.add(file);
+        for (const m of readFileSync(file, "utf8").matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)["'](\.[^"']+)["']/g)) {
+            const f = resolve(file, m[1]);
+            if (f) todo.push(f);
+        }
+    }
+    return [...seen];
+}
+
+/**
+ * hook.js (~260 KB) runs in every frame of every tab: once, as the manifest's MAIN-world
+ * content script. bridge.js also added `<script src="hook.js">` to each frame (a fallback for
+ * browsers without MAIN-world content scripts, which no supported one is), so every frame
+ * parsed it twice, and listing it as web-accessible let any site detect the extension.
+ */
+describe("the page hook loads once per frame", () => {
+    const manifest = JSON.parse(readFileSync(path.join(root, "manifest.json"), "utf8"));
+
+    it("is a MAIN-world content script in every frame", () => {
+        const hook = manifest.content_scripts.find((c: any) => c.js.includes("hook.js"));
+        expect(hook).toMatchObject({ world: "MAIN", all_frames: true, run_at: "document_start" });
+    });
+
+    it("isn't web-accessible (nothing loads it by URL)", () => {
+        const war = manifest.web_accessible_resources.flatMap((w: any) => w.resources);
+        expect(war).not.toContain("hook.js");
+    });
+
+    it("bridge.js doesn't inject a second copy", () => {
+        const loads = localFiles(path.join(root, "src/hook/bridge.ts")).filter((f) => /getURL\(\s*["'`]hook\.js/.test(readFileSync(f, "utf8")));
+        expect(loads.map((f) => path.relative(root, f))).toEqual([]);
+    });
+});

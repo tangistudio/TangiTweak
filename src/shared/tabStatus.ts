@@ -4,7 +4,7 @@
  * reload), and the old copy is cut off: nothing runs there until the tab
  * reloads. Shown on the toolbar badge and explained in the popup.
  */
-export type TabStatus = "ok" | "reload" | "no-access";
+export type TabStatus = "ok" | "reload" | "reload-tweak" | "no-access";
 
 // pages the browser never lets extensions into: nothing to fix there
 const CLOSED = /^https:\/\/(chromewebstore\.google\.com|chrome\.google\.com\/webstore|addons\.mozilla\.org|microsoftedge\.microsoft\.com\/addons)(\/|$)/i;
@@ -33,6 +33,10 @@ export async function tabStatus(
 }
 
 export const TAB_NOTICE: Record<Exclude<TabStatus, "ok">, { lines: string[]; action: string }> = {
+    "reload-tweak": {
+        lines: ["A tweak needs this tab to reload.", "The browser couldn't start its updated page code in this document."],
+        action: "Reload tab",
+    },
     reload: {
         lines: ["TangiTweak isn't running on this tab.", "It was open before TangiTweak was installed or updated.", "Reload the tab to turn it on."],
         action: "Reload tab",

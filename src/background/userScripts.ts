@@ -477,6 +477,19 @@ export async function runIsoScriptsInTab(tabId: number): Promise<void> {
     }
 }
 
+/** Bootstrap just the missing runtime in an already open document. Its launcher is idempotent. */
+export async function startIsoInFrame(s: string, target: chrome.scripting.InjectionTarget): Promise<boolean> {
+    await syncing;
+    const script = wanted.iso.find((x) => x.id === s);
+    if (!script) return true; // disabled again while waiting
+    const us = api();
+    if (!us?.execute || (await userScriptsStatus()) !== "ok") return false;
+    const perWorld = typeof us.getWorldConfigurations === "function";
+    await ensureWorlds(us, perWorld, [s]);
+    await us.execute({ target, world: "USER_SCRIPT", ...(perWorld ? { worldId: s } : {}), injectImmediately: true, js: [{ code: `${preludeFor(script)}\n${await runtimeSource()}` }] });
+    return true;
+}
+
 /** user-script worlds can draw toast panes in the page (Chrome 135+: `execute`) */
 export function canRunPanes(): boolean {
     return typeof api()?.execute === "function";

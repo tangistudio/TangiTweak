@@ -22,7 +22,7 @@
  * one script's overlay in a frame of its own: the same grant as a page's
  * overlay, for whichever script the Editor names, at a URL it picks.
  */
-import { onBridgeConnect, type BridgeLink } from "./bridgePorts";
+import { bridgeLinks, onBridgeConnect, type BridgeLink } from "./bridgePorts";
 import { serveFrameKeyClaims, serveFrameKeyOffers } from "./frameKeys";
 import { endpointPair, portEndpoint, type Endpoint, type IsoInit, type OverlayInit, type WireOps } from "../../shared/wire";
 import { isRpcCall, isRpcResult, NOT_RUNNING, type RpcCall, type RpcResult } from "../../shared/rpc";
@@ -34,7 +34,7 @@ import { shippedLibIds, type ShippedLib } from "../../shared/scriptImports";
 import { tabScopeOfPage } from "../../shared/storeOps";
 import { fetchFor, pageFetchFor, storeOwner } from "./stores";
 import { reactChunkSource } from "../reactChunk";
-import { runPaneWorld } from "../userScripts";
+import { runPaneWorld, startIsoInFrame } from "../userScripts";
 import { packBytes, unpackBytes } from "../../shared/bytesPack";
 import { pages, pagesReady } from "./pages";
 import { addBypass, addBypassRule } from "./bypass";
@@ -200,7 +200,7 @@ function linksChanged(): void {
 }
 
 /** `find()`, now or once a link comes up within LINK_WAIT_MS */
-function whenLinked<T>(find: () => T | undefined): Promise<T | undefined> {
+function whenLinked<T>(find: () => T | undefined, timeout = LINK_WAIT_MS): Promise<T | undefined> {
     const now = find();
     if (now) return Promise.resolve(now);
     return new Promise((resolve) => {
@@ -214,7 +214,7 @@ function whenLinked<T>(find: () => T | undefined): Promise<T | undefined> {
             clearTimeout(timer);
             resolve(v);
         };
-        const timer = setTimeout(() => done(undefined), LINK_WAIT_MS);
+        const timer = setTimeout(() => done(undefined), timeout);
         linkWaiters.add(check);
     });
 }
@@ -306,6 +306,24 @@ export function serveLink(link: BridgeLink): void {
     grants.set(link, mine);
     serveFrameKeyOffers(link.ep, link.tabId, link.frameId);
     serveFrameKeyClaims(link);
+    link.ep.handle("iso.ensure", async ({ scriptIds, url }) => {
+        if (!sameOrigin(url, link.port.sender?.url) || !Array.isArray(scriptIds)) return {};
+        const runs = await deps.isoRuns?.(url, link.frameId === 0);
+        if (!runs || link.ep.closed) return {};
+        await Promise.all([...new Set(scriptIds)].filter((id) => runs.has(id)).map(async (id) => {
+            // Give an already-installed launcher a chance to answer the wake before sending any code.
+            const bound = () => {
+                const iso = isoLinks.get(isoKey(link.tabId, link.frameId, id));
+                return iso && sameDoc(iso.port, link.port) ? iso : undefined;
+            };
+            if (await whenLinked(bound, 200) || link.ep.closed) return;
+            const doc = docOf(link.port);
+            const target = doc ? { tabId: link.tabId, documentIds: [doc] } : { tabId: link.tabId, frameIds: [link.frameId] };
+            const started = await startIsoInFrame(id, target).catch(() => false);
+            if (!started && !bound() && !link.ep.closed) (link.isoNeedsReload ??= new Set()).add(id);
+        }));
+        return {};
+    });
     link.ep.onClose(() => {
         for (const g of mine.values()) g.store?.close("the bridge went away");
         for (const g of panes.values()) g.store?.close("the bridge went away");
@@ -556,6 +574,7 @@ export function serveIsoLink(link: IsoLink): void {
                 const key = isoKey(tabId, frameId, s);
                 const old = isoLinks.get(key);
                 isoLinks.set(key, link);
+                for (const bridge of bridgeLinks(tabId)) if (bridge.frameId === frameId && sameDoc(bridge.port, link.port)) bridge.isoNeedsReload?.delete(s);
                 if (old && old !== link) old.ep.close("replaced by a new link");
                 linksChanged();
             }

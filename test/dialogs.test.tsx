@@ -579,7 +579,12 @@ describe("settings store", () => {
         expect(ready.state).toBe("running (v1.2) on 127.0.0.1:8080");
         expect(ready.detail.split("\n")[0]).toBe("Scripts: one");
         expect(ready).toMatchObject({ installCommand: "", retry: false, trust: true });
-        expect(helperView({ state: "idle", extensionId: "" } as any).retry).toBe(false);
+        const idle = helperView({ state: "idle", extensionId: "abc" });
+        expect(idle.state).toContain("not needed");
+        expect(idle.installCommand).toContain("abc");
+        expect(idle.detail).toContain(idle.installCommand);
+        expect(idle.detail).toContain("Optional");
+        expect(idle.retry).toBe(false);
         const perm = helperView({ state: "permission", extensionId: "abc" } as any);
         expect(perm).toMatchObject({ state: "needs your permission", grant: true, retry: false, installCommand: "" });
         expect(perm.detail).toContain("Click Allow");

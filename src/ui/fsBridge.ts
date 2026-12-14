@@ -10,7 +10,7 @@
  * (user gesture), the permission re-grant, and the status plumbing.
  */
 
-import { describeHandle, loadSavedHandle, clearSavedHandle, saveHandle } from "../shared/folderSync";
+import { describeHandle, loadSavedHandle, clearSavedHandle, saveHandle, type FolderSyncStatus } from "../shared/folderSync";
 import { scriptFileName } from "../shared/scriptName";
 
 export function isSupported(): boolean {
@@ -27,10 +27,9 @@ export function setCachedActive(v: boolean): void {
     cachedActive = v;
 }
 
-export async function queryStatus(): Promise<{ active: boolean; path: string }> {
-    return new Promise((resolve) => {
-        chrome.runtime.sendMessage({ type: "folderSyncStatus" }, (r: any) => resolve(r || { active: false, path: "" }));
-    });
+/** No reply means the background is restarting, not that the folder was disconnected. */
+export function queryStatus(): Promise<FolderSyncStatus | undefined> {
+    return sendRaw({ type: "folderSyncStatus" });
 }
 
 export function sendRaw(msg: any): Promise<any> {
@@ -121,10 +120,8 @@ export function cancelPick(): void {
     void sendRaw({ type: "folderSyncCancel", token: pick.token });
 }
 
-export function stopSync(): Promise<void> {
-    return sendRaw({ type: "folderSyncStop" }).then(() => {
-        void clearSavedHandle();
-    });
+export async function stopSync(): Promise<void> {
+    await sendRaw({ type: "folderSyncStop" }); // the background clears the saved handle before replying
 }
 
 /** Injective file name: sanitized display name + .ts */
@@ -137,23 +134,6 @@ export function matchesFile(scriptName: string, fileName: string): boolean {
     return fileNameFor("", scriptName) === fileName;
 }
 
-
-/**
- * Try to reconnect the saved dedicated folder silently (background).
- * Returns "synced" | "prompt" (needs a permission click) | "none".
- */
-export async function autoReconnect(): Promise<"synced" | "prompt" | "none"> {
-    const handle = await loadSavedHandle();
-    if (!handle) return "none";
-    try {
-        const perm = await handle.queryPermission({ mode: "readwrite" });
-        if (perm !== "granted") return "prompt";
-        const r = await sendRaw({ type: "folderSyncStart" });
-        return !!(r && r.ok) ? "synced" : "none";
-    } catch {
-        return "prompt";
-    }
-}
 
 /** User-gesture path: re-grant permission, then hand to the background. */
 export async function reconnectClicked(): Promise<boolean> {

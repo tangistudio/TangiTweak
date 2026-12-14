@@ -219,7 +219,7 @@ async function rulesOnTheNetwork(ctx: any, mgr: any, send: (m: any) => Promise<a
     // poll briefly until Tab A's per-tab session rule is live, then navigate both tabs cleanly
     // (by time, not tries: the overlay has to run first, slower with suites side by side)
     let urlA = "";
-    for (const end = Date.now() + 10_000; Date.now() < end; ) {
+    for (const end = Date.now() + 20_000; Date.now() < end; ) {
         await tabA.waitForTimeout(150);
         await tabA.goto(`${origin}/rules-page`, { waitUntil: "domcontentloaded" });
         urlA = tabA.url();

@@ -306,8 +306,14 @@ import { createToastPaneHost, viewportSurfaceCss } from "./surfaceHost";
         paneHost.setShadowPanes(window === top && resp.shadowPanes === true);
         syncOverlays(window === top ? resp.overlays || [] : [], hot);
         // content scripts can't eval: isolated code runs in user-script worlds; this frame only relays the overlay's calls
+        const previous = isoScripts;
         isoScripts = new Set(((resp.isoHandlers || []) as { scriptId: string }[]).map((h) => h.scriptId));
         isoOff = typeof resp.isoOff === "string" ? resp.isoOff : null;
+        if (hot && !isoOff) {
+            wakeIso();
+            const added = [...isoScripts].filter((s) => !previous.has(s));
+            if (added.length) void l2up("iso.ensure").then((ep) => ep.call("iso.ensure", { scriptIds: added, url: location.href })).catch(() => {});
+        }
     }
 
     /** the scripts whose onPage code runs in this frame (in chrome.userScripts worlds) */
@@ -522,13 +528,13 @@ import { createToastPaneHost, viewportSurfaceCss } from "./surfaceHost";
     /** onPage code whose link to the extension closed (the service worker restarted) loads again: a save reaches it only over that link */
     function wakeIso(): void {
         try {
-            window.postMessage({ source: MAIN_SOURCE, kind: "iso.wake" }, "/");
+            window.postMessage({ source: MAIN_SOURCE, kind: "iso.wake", scriptIds: [...isoScripts] }, "/");
         } catch {}
     }
 
     /** scripts changed: refresh hook status (onSite refires in the MAIN world, onPage in its user-script world) */
     function onBundleUpdate(): void {
-        frameSync.applyBundleUpdate(() => wakeIso());
+        frameSync.applyBundleUpdate();
     }
 
     // a page in the back/forward cache gets no updates: back from it, it takes what changed meanwhile
@@ -1149,18 +1155,6 @@ import { createToastPaneHost, viewportSurfaceCss } from "./surfaceHost";
         return false;
     });
 
-    // initial: inject the hook + register dom handlers
-    function injectHook(): void {
-        if (document.querySelector("script[data-res-override-hook]")) return;
-        // the hook runs as a MAIN-world content script already; this src copy
-        // covers a browser that ignores `world: "MAIN"` (it stops when hooked)
-        const script = document.createElement("script");
-        script.src = chrome.runtime.getURL("hook.js");
-        script.setAttribute("data-res-override-hook", "1");
-        (document.head || document.documentElement).appendChild(script);
-        script.addEventListener("load", () => script.remove());
-    }
-
     async function init(): Promise<void> {
         dlog("debug", "bridge ready", { href: location.href, readyState: document.readyState });
         // tell any invalidated bridge/isolated runtime from before an extension reload to stand down cleanly
@@ -1168,8 +1162,9 @@ import { createToastPaneHost, viewportSurfaceCss } from "./surfaceHost";
             window.postMessage({ source: MAIN_SOURCE, kind: "bridgeHello", bridgeId }, "/");
         } catch {}
         // let the hook check which onSite units it actually lacks and ask via `units?`
-        // (avoids blindly re-pushing all units to revived tabs that already hold them)
-        frameSync.primeEarlyBundle(injectHook);
+        // (avoids blindly re-pushing all units to revived tabs that already hold them).
+        // The hook itself is the manifest's MAIN-world content script (an open tab's: background bootstrapTab).
+        frameSync.primeEarlyBundle();
     }
 
     void init();

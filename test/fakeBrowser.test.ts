@@ -16,6 +16,8 @@ const ORIGIN = "http://site.test";
 /** a test site: pages are small HTML documents that mark the page's own world; /api/* answers JSON */
 const web: FakeBrowserOptions["web"] = ({ url }) => {
     if (url.pathname.startsWith("/api/")) return { headers: { "content-type": "application/json" }, body: JSON.stringify({ from: "server", path: url.pathname }) };
+    // a page with one same-origin iframe
+    if (url.pathname === "/framed") return { headers: { "content-type": "text/html" }, body: '<!doctype html><title>framed</title><iframe src="/framed-child"></iframe>' };
     return { headers: { "content-type": "text/html" }, body: `<!doctype html><html><head><title>Shop</title><script>window.__pageMark = "page"</script></head><body><h1>${url.pathname}</h1></body></html>` };
 };
 
@@ -136,5 +138,43 @@ describe("fake browser: page code (user scripts)", () => {
         await new Promise((r) => setTimeout(r, 100));
         expect(dataset(tab).siteV).toBeUndefined();
         expect((await send({ type: "userScriptsStatus" }))?.status).toBe("no-permission");
+    });
+});
+
+describe("fake browser: the page hook", () => {
+    it("runs once per frame (top and iframe); a page can't load it, only what the manifest exposes", async () => {
+        const { b } = await launch();
+        let hookLoads = 0;
+        const file = b.file.bind(b);
+        (b as any).file = (p: string) => (/(^|\/)hook\.js$/.test(p.split(/[?#]/)[0]) && hookLoads++, file(p));
+        const tab = await b.openTab(`${ORIGIN}/framed`);
+        await waitFor(() => tab.docs.length, (n) => n === 2);
+        await new Promise((r) => setTimeout(r, 200));
+        expect({ frames: tab.docs.length, hookLoads }).toEqual({ frames: 2, hookLoads: 2 });
+        const load = (path: string) => tab.window.fetch(`${b.origin}/${path}`).then((r: any) => r.status, () => "blocked");
+        expect(await load("hook.js")).toBe("blocked");
+        expect(await load("overlay.js")).toBe(200);
+        expect(b.errors).toEqual([]);
+    });
+});
+
+describe("fake browser: onPage switched off and on", () => {
+    it("starts in an open page without a reload; off it stops, on it runs again in the same document", async () => {
+        const { b, send, idle } = await launch({ userScripts: "on" });
+        const tab = await b.openTab(`${ORIGIN}/badge`);
+        tab.eval(`window.__sameDocument = true`);
+        await saveTweak(send, "s_iso", "iso", `import { tweak } from "tangitweak"; tweak.onPage({ url: "${ORIGIN}/badge*", when: "document_start" }, (ctx) => { const el = document.documentElement; el.dataset.iso = String(Number(el.dataset.iso || 0) + 1); ctx.signal.addEventListener("abort", () => { el.dataset.isoOff = String(Number(el.dataset.isoOff || 0) + 1); }); });`);
+        await idle();
+        expect((await waitFor(() => dataset(tab), (d) => d.iso === "1")).iso).toBe("1");
+        let active: string[] = [];
+        for (const end = Date.now() + 5000; Date.now() < end && !active.includes("s_iso"); await new Promise((r) => setTimeout(r, 20))) active = await send({ type: "activeScripts", tabId: tab.id });
+        expect(active).toContain("s_iso");
+        await send({ type: "setEnabled", id: "s_iso", enabled: false });
+        expect((await waitFor(() => dataset(tab), (d) => d.isoOff === "1")).isoOff).toBe("1");
+        await send({ type: "setEnabled", id: "s_iso", enabled: true });
+        expect((await waitFor(() => dataset(tab), (d) => d.iso === "2")).iso).toBe("2");
+        expect(await send({ type: "tabStatus", tabId: tab.id })).toBe("ok");
+        expect(tab.eval(`window.__sameDocument`)).toBe(true);
+        expect(b.errors).toEqual([]);
     });
 });

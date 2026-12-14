@@ -123,3 +123,89 @@ describe("busy icon", () => {
         expect(log.filter((l) => l === "show0")).toHaveLength(1);
     });
 });
+
+describe("toolbar icon view", () => {
+    /** a fake action that records what each icon (global or per tab) shows: "default", "warn", "busy", "busy+warn" */
+    async function setup(session: number[] = []) {
+        const icons = new Map<string, string>();
+        const drawn: string[] = [];
+        class Ctx {
+            ops: string[] = [];
+            globalAlpha = 1;
+            drawImage() {}
+            beginPath() {}
+            arc() {
+                this.ops.push("busy");
+            }
+            moveTo() {
+                this.ops.push("warn");
+            }
+            lineTo() {}
+            closePath() {}
+            fill() {}
+            stroke() {}
+            fillRect() {}
+            getImageData() {
+                return { look: [...new Set(this.ops)].sort().join("+") };
+            }
+        }
+        vi.stubGlobal("OffscreenCanvas", class { getContext = () => new Ctx(); });
+        vi.stubGlobal("createImageBitmap", async () => ({}));
+        vi.stubGlobal("fetch", async () => ({ blob: async () => new Blob() }));
+        const stored: Record<string, unknown> = { ttIconTabs: session };
+        vi.stubGlobal("chrome", {
+            runtime: { getManifest: () => ({ action: { default_icon: { 16: "i16.png" } } }), getURL: (p: string) => p, lastError: undefined },
+            storage: { session: { get: (_k: string, cb: (r: object) => void) => cb(stored), set: (o: object) => Object.assign(stored, o) } },
+            action: {
+                setTitle() {},
+                setIcon(d: { tabId?: number; path?: unknown; imageData?: Record<number, { look: string }> }) {
+                    const look = d.path ? "default" : d.imageData![16].look;
+                    icons.set(d.tabId === undefined ? "global" : `tab${d.tabId}`, look);
+                    drawn.push(`${d.tabId ?? "global"}:${look}`);
+                },
+            },
+        });
+        const { actionIconView } = await import("../src/background/busyIcon");
+        const flush = () => new Promise((r) => setTimeout(r, 0));
+        return { view: actionIconView(), icons, drawn, stored, flush };
+    }
+    afterEach(() => vi.unstubAllGlobals());
+
+    it("draws the triangle globally for global notices and on a tab for its own; a tab keeps following the spinner", async () => {
+        const { view, icons, drawn, stored, flush } = await setup();
+        expect(view.canDraw).toBe(true);
+        // a tab without a notice of its own keeps the global icon (no icon of its own)
+        view.setWarn(7, false);
+        expect(drawn).toEqual([]);
+        view.setWarn(undefined, true);
+        await flush();
+        expect(icons.get("global")).toBe("warn");
+        view.setWarn(5, true);
+        await flush();
+        expect(icons.get("tab5")).toBe("warn");
+        expect(stored.ttIconTabs).toEqual([5]);
+        // busy: the spinner on both, the triangles stay
+        view.show(0);
+        await flush();
+        expect([icons.get("global"), icons.get("tab5")]).toEqual(["busy+warn", "busy+warn"]);
+        view.hide();
+        view.setWarn(undefined, false);
+        view.setWarn(5, false);
+        await flush();
+        expect([icons.get("global"), icons.get("tab5")]).toEqual(["default", "default"]);
+        // the tab's icon still follows the spinner
+        view.show(1);
+        await flush();
+        expect(icons.get("tab5")).toBe("busy");
+        view.hide();
+        view.forget(5);
+        expect(stored.ttIconTabs).toEqual([]);
+    });
+
+    it("after a service-worker restart, clears a tab's triangle the browser kept", async () => {
+        const { view, icons, flush } = await setup([9]);
+        view.setWarn(9, false);
+        await flush();
+        expect(icons.get("tab9")).toBe("default");
+    });
+});
