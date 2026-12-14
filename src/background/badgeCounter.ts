@@ -62,9 +62,6 @@ export interface ToolbarLook {
     warn: boolean;
 }
 
-/** at most this many scripts with problems are named in the tooltip */
-const MAX_PROBLEM_LINES = 5;
-
 /**
  * The toolbar button for a tab: the badge (the active scripts' count, colored
  * by their problems; a dot for toasts waiting elsewhere), whether the icon
@@ -75,8 +72,7 @@ export function toolbarLook(i: ToolbarInput): ToolbarLook {
     const mark = (p: ScriptProblem | undefined) => (p === "error" ? "✖" : p === "warning" ? "⚠" : "•");
     const issues = [...i.notices.map((n) => `⚠ ${n}`)];
     const sorted = [...i.scriptProblems].sort((a, b) => (a.problem === b.problem ? 0 : a.problem === "error" ? -1 : 1));
-    for (const p of sorted.slice(0, MAX_PROBLEM_LINES)) issues.push(`${mark(p.problem)} ${p.name} has ${p.problem === "error" ? "errors" : "warnings"}`);
-    if (sorted.length > MAX_PROBLEM_LINES) issues.push(`  …and ${sorted.length - MAX_PROBLEM_LINES} more`);
+    for (const p of sorted) issues.push(`${mark(p.problem)} ${p.name} has ${p.problem === "error" ? "errors" : "warnings"}`);
     if (sorted.length) issues.push("  See Problems in the Editor.");
     const n = i.notices.length + sorted.length;
     const sections: string[] = [];

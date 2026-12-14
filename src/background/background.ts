@@ -395,8 +395,13 @@ function saveBadge(): void {
     }, 300);
 }
 
+/** the scripts whose saved code doesn't compile (their stored `error`) */
+const compileErrorIds = () => cachedScripts.filter((s) => s.error).map((s) => s.id).sort().join("\n");
 async function refreshCache(): Promise<void> {
+    const before = compileErrorIds();
     cachedScripts = await listScripts();
+    // a compile error (or its fix) is a problem the toolbar button lists
+    if (compileErrorIds() !== before) void updateAllTabs(false);
 }
 onScriptsChanged(() => void refreshCache());
 void refreshStaleMeta().catch((e) => dlogLevel("bg", "warn", `refreshing stored script meta failed: ${e?.message || e}`));
@@ -507,6 +512,7 @@ async function updateTabBadge(tabId: number, url: string | undefined): Promise<v
     await badgeRestored;
     const ids = url && /^https?:/i.test(url) ? badge.ids(tabId) : [];
     const problems = await getScriptProblems();
+    for (const s of cachedScripts) if (s.error) problems.set(s.id, "error");
     const nameOf = (id: string) => cachedScripts.find((s) => s.id === id)?.meta.name;
     const names = ids.map((id) => nameOf(id) || id);
     // the tab's own notice first (its fix is a reload); user scripts off and folder sync hold on every tab

@@ -158,6 +158,17 @@ describe("fake browser: the page hook", () => {
     });
 });
 
+describe("fake browser: the toolbar button", () => {
+    it("its tooltip names a tweak whose code doesn't compile", async () => {
+        const { b, send, idle } = await launch();
+        const tab = await b.openTab(`${ORIGIN}/shop`);
+        await saveTweak(send, "s_broken", "Broken", "const = ;");
+        await idle();
+        const title = await waitFor(() => b.badge.get(tab.id)?.title ?? "", (t) => t.includes("Broken"));
+        expect(title).toContain("✖ Broken/index has errors");
+    });
+});
+
 describe("fake browser: onPage switched off and on", () => {
     it("starts in an open page without a reload; off it stops, on it runs again in the same document", async () => {
         const { b, send, idle } = await launch({ userScripts: "on" });

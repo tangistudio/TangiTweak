@@ -142,12 +142,12 @@ describe("toolbar look", () => {
         ]);
     });
 
-    it("names at most five scripts with problems", () => {
+    it("names every script with problems", () => {
         const scriptProblems = Array.from({ length: 7 }, (_, k) => ({ name: `s${k}`, problem: "warning" as const }));
         const title = toolbarLook({ ...none, scriptProblems }).title;
         expect(title).toContain("TangiTweak — 7 issues");
-        expect(title).toContain("⚠ s4 has warnings\n  …and 2 more");
-        expect(title).not.toContain("s5");
+        expect(title).toContain("⚠ s4 has warnings\n⚠ s5 has warnings\n⚠ s6 has warnings");
+        expect(title).not.toContain("more");
     });
 
     it("warns about a paused folder, not an idle watcher or an intentionally disconnected folder", () => {
