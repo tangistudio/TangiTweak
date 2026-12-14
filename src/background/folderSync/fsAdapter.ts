@@ -101,12 +101,24 @@ export async function readDiskContent(fileName: string, root: any): Promise<stri
     return await f.text();
 }
 
+/**
+ * The entry isn't there (or isn't the kind asked for): what a caller may
+ * take as "no such file". Anything else (no permission, a read that failed)
+ * says nothing about the file, and must not be taken as its deletion.
+ */
+export const isMissing = (e: unknown): boolean => {
+    const name = (e as any)?.name;
+    return name === "NotFoundError" || name === "TypeMismatchError";
+};
+
+/** the file's signature, or null when it isn't there; other failures throw */
 export async function statFileIn(fileName: string, root: any): Promise<FileSig | null> {
     try {
         const f = await (await fileHandleAt(fileName, false, root)).getFile();
         return { lastModified: f.lastModified, size: f.size };
-    } catch {
-        return null;
+    } catch (e) {
+        if (isMissing(e)) return null;
+        throw e;
     }
 }
 

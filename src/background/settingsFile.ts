@@ -26,9 +26,11 @@ import {
 import { DEFAULT_TEXT_TYPES } from "../shared/bodyKind";
 import { DATA_FOLDER_KEY, dataFolderName, dataFolderProblem } from "../shared/tweakData";
 import { setDataFolder } from "./tweakDataFiles";
+import { localRead } from "./engine/dataFiles";
 
+// settings.json is rendered from these and written to the synced folder: a failed read must not render the defaults
 function storageGet(keys: string[]): Promise<Record<string, any>> {
-    return new Promise((r) => chrome.storage.local.get(keys, (d) => r(d || {})));
+    return localRead(keys);
 }
 
 function storageSet(items: Record<string, any>): Promise<void> {

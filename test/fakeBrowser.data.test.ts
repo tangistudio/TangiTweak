@@ -32,6 +32,151 @@ async function storeFile(send: (m: unknown) => Promise<any>, path = STORE_FILE):
     return f ? JSON.parse(f.text) : null;
 }
 
+/** the extension syncs the fake browser's origin-private folder (what the Editor's folder picker hands the worker) */
+async function syncFolder(b: FakeBrowser, send: (m: unknown) => Promise<any>): Promise<void> {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const req = b.idb.open("resoverride", 1);
+        req.onupgradeneeded = () => req.result.createObjectStore("handles");
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+    await new Promise((resolve, reject) => {
+        const tx = db.transaction("handles", "readwrite");
+        tx.objectStore("handles").put(b.fs.rootHandle(), "scriptFolder");
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    expect(await send({ type: "folderSyncAdopt", fresh: true })).toEqual({ ok: true });
+}
+
+/** a file in the synced folder (null: it isn't there) */
+async function disk(b: FakeBrowser, path: string): Promise<string | null> {
+    const parts = path.split("/");
+    try {
+        let dir: any = b.fs.rootHandle();
+        for (const p of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(p);
+        return await (await (await dir.getFileHandle(parts[parts.length - 1])).getFile()).text();
+    } catch {
+        return null;
+    }
+}
+
+/** another program writes a file in the synced folder */
+async function writeDisk(b: FakeBrowser, path: string, text: string): Promise<void> {
+    const parts = path.split("/");
+    let dir: any = b.fs.rootHandle();
+    for (const p of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(p, { create: true });
+    const w = await (await dir.getFileHandle(parts[parts.length - 1], { create: true })).createWritable();
+    await w.write(text);
+    await w.close();
+}
+
+/** chrome.storage.local reads of `key` fail the next `times` times (as when Chrome's storage backend is busy or broken) */
+function failLocalReads(b: FakeBrowser, key: string, times: number): () => void {
+    const area = b.storage.local;
+    const get = area.get.bind(area);
+    let left = times;
+    area.get = (keys?: unknown) => {
+        const wanted = keys == null ? [key] : Array.isArray(keys) ? keys : [keys];
+        if (left > 0 && wanted.includes(key)) {
+            left--;
+            throw new Error("IO error: simulated read failure");
+        }
+        return get(keys);
+    };
+    return () => void (area.get = get);
+}
+
+/** polls `read` until `ok` (or `ms` pass); returns the last value */
+async function waitFor<T>(read: () => Promise<T> | T, ok: (v: T) => boolean, ms = 5000): Promise<T> {
+    const end = Date.now() + ms;
+    let v = await read();
+    while (!ok(v) && Date.now() < end) {
+        await new Promise((r) => setTimeout(r, 25));
+        v = await read();
+    }
+    return v;
+}
+
+describe("fake browser: a read that fails is not an empty answer", () => {
+    it("a save while the script list can't be read fails, and the other tweaks (and their files) stay", async () => {
+        const { b, send, idle } = await launch();
+        await saveTweak(send, "a", "alpha", "// alpha");
+        await saveTweak(send, "b", "beta", "// beta");
+        await idle();
+        await syncFolder(b, send);
+        await idle(400);
+        expect(await disk(b, "beta/index.ts")).toBe("// beta");
+
+        const restore = failLocalReads(b, "resScripts", 100);
+        const saved = await send({ type: "saveScript", id: "a", name: "alpha/index", code: "// alpha 2", base: "// alpha" });
+        restore();
+        expect(saved.error).toMatch(/read failed/);
+        await idle(400);
+        expect((await send({ type: "listScripts" })).map((s: any) => s.meta.name).sort()).toEqual(["alpha/index", "beta/index"]);
+        expect(await disk(b, "beta/index.ts")).toBe("// beta");
+        expect(await disk(b, "beta/.tweak/settings.json")).not.toBeNull();
+
+        // a read that fails once is tried again: the save goes through
+        failLocalReads(b, "resScripts", 1);
+        expect((await send({ type: "saveScript", id: "a", name: "alpha/index", code: "// alpha 2", base: "// alpha" })).code).toBe("// alpha 2");
+        await idle(400);
+        expect(await disk(b, "alpha/index.ts")).toBe("// alpha 2");
+        expect(await disk(b, "beta/index.ts")).toBe("// beta");
+    });
+
+    it("a data folder file that can't be read is applied once it can be, not skipped", async () => {
+        const { b, send, idle } = await launch();
+        await saveTweak(send, "a", "alpha", "// alpha");
+        await idle();
+        await syncFolder(b, send);
+        await idle(400);
+        const path = "alpha/.tweak/settings.json";
+        const handle: any = Object.getPrototypeOf(await (await (await b.fs.rootHandle().getDirectoryHandle("alpha")).getDirectoryHandle(".tweak")).getFileHandle("settings.json"));
+        const getFile = handle.getFile;
+        let failures = 0;
+        handle.getFile = async function (this: any) {
+            if (failures < 2 && this.path.join("/") === path) {
+                failures++;
+                throw new DOMException("simulated read failure", "NotReadableError");
+            }
+            return getFile.call(this);
+        };
+        try {
+            await writeDisk(b, path, JSON.stringify({ enabled: false }));
+            const enabled = await waitFor(async () => (await send({ type: "listScripts" })).find((s: any) => s.id === "a").enabled, (on) => on === false, 8000);
+            expect(failures).toBe(2);
+            expect(enabled).toBe(false);
+        } finally {
+            handle.getFile = getFile;
+        }
+    });
+});
+
+describe("fake browser: folder sync writes only what changed", () => {
+    it("saving one tweak's data file in the Editor leaves another tweak's unseen disk edit alone", async () => {
+        const { b, send, idle } = await launch();
+        await saveTweak(send, "a", "alpha", "// alpha");
+        await saveTweak(send, "b", "beta", "// beta");
+        await idle();
+        await syncFolder(b, send);
+        await idle(400);
+        // another profile turns beta off in the folder; this one hasn't read it yet
+        const proto: any = Object.getPrototypeOf(b.fs);
+        const changed = proto.changed;
+        proto.changed = function () {};
+        try {
+            await writeDisk(b, "beta/.tweak/settings.json", JSON.stringify({ enabled: false }));
+            expect(await send({ type: "applyTweakDataFile", path: "alpha/.tweak/settings.json", text: JSON.stringify({ enabled: false }) })).toEqual({});
+        } finally {
+            proto.changed = changed;
+        }
+        expect(JSON.parse((await disk(b, "beta/.tweak/settings.json"))!)).toEqual({ enabled: false });
+        expect(JSON.parse((await disk(b, "alpha/.tweak/settings.json"))!)).toEqual({ enabled: false });
+    });
+});
+
 describe("fake browser: saved stores", () => {
     it("a saved store is there after the worker restarts", async () => {
         const { b, send, idle } = await launch();

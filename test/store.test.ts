@@ -469,6 +469,45 @@ describe("tweak.globalStore across compiled instances", () => {
     });
 });
 
+describe("a tweak whose saved stores can't be read", () => {
+    it("refuses every change until they can, never saves `initial` over them, and its tabs catch up", async () => {
+        let broken = true;
+        const ownerLogs: string[] = [];
+        const t = setup({ log: (_s, msg) => void ownerLogs.push(msg) });
+        t.storage.set("s1", { "$store:prefs": { theme: "dark", n: 42 } });
+        const storageAll = t.deps.storageAll;
+        t.deps.storageAll = async (s) => {
+            if (broken) throw new Error("IndexedDB: simulated failure");
+            return storageAll(s);
+        };
+        const A = t.hub("a");
+        const prefs = A.hub.store("s1", "prefs", { theme: "light" } as { theme: string; n?: number });
+        await expect(t.owner.init(["s1"])).rejects.toMatchObject({ name: "StoreUnavailableError" });
+        prefs.theme = "blue";
+        await settle();
+        // nothing was written over what's stored
+        expect(t.storage.get("s1")).toEqual({ "$store:prefs": { theme: "dark", n: 42 } });
+        expect(ownerLogs.filter((l) => /couldn't read the saved state/.test(l))).toHaveLength(1);
+        for (let i = 0; i < 100 && !t.logs.length; i++) await new Promise((r) => setTimeout(r, 20));
+        expect(t.logs.filter((l) => /not synced yet/.test(l))).toHaveLength(1);
+        broken = false;
+        // the tab's re-sync reads them now: the stored data, with its own change on top
+        const seen = await (async () => {
+            for (let i = 0; i < 100 && prefs.n !== 42; i++) await new Promise((r) => setTimeout(r, 50));
+            return { ...prefs };
+        })();
+        expect(seen).toEqual({ theme: "blue", n: 42 });
+        await new Promise((r) => setTimeout(r, 20));
+        expect(t.owner.get("s1", "prefs")!.data).toEqual({ theme: "blue", n: 42 });
+    });
+
+    it("a session copy that can't be read falls back to the saved values", async () => {
+        const t = setup({ sessionGet: async () => Promise.reject(new Error("snapshots: simulated failure")) });
+        t.storage.set("s1", { "$store:prefs": { theme: "dark" } });
+        expect((await t.owner.init(["s1"])).s1.prefs).toEqual({ rev: 0, data: { theme: "dark" } });
+    });
+});
+
 describe("tweak.globalStore { sync: false }: kept per browser profile", () => {
     const scripts = [{ id: "s1", name: "b/index" }];
 

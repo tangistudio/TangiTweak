@@ -207,7 +207,12 @@ function applySettingsSwitch(f: TweakDataFile): boolean {
 async function loadSettingsModel(): Promise<string | undefined> {
     if (!editor) return;
     const monaco = (window as any).monaco;
-    const { text } = await send({ type: "getSettingsJson" });
+    const res = await send({ type: "getSettingsJson" });
+    if (typeof res?.text !== "string") {
+        if (res?.error) status(`couldn't read the settings: ${res.error}`, "error");
+        return settingsModel?.getValue();
+    }
+    const text: string = res.text;
     if (!settingsModel) {
         settingsModel = monaco.editor.createModel(text, "json", monaco.Uri.parse("file:///" + SETTINGS_FILE));
         setBaseline(settingsModel, text);
@@ -228,8 +233,13 @@ async function loadSettingsModel(): Promise<string | undefined> {
 async function loadTweakData(): Promise<void> {
     if (!editor) return;
     const monaco = (window as any).monaco;
-    const { files } = (await send({ type: "getTweakDataFiles" })) ?? {};
-    tweakData = files ?? [];
+    const res = (await send({ type: "getTweakDataFiles" })) ?? {};
+    // not read (storage busy): the files shown stay, rather than look deleted
+    if (!Array.isArray(res.files)) {
+        if (res.error) status(`couldn't read the tweaks' saved data: ${res.error}`, "error");
+        return;
+    }
+    tweakData = res.files;
     tweakDataLoaded = true;
     explorer.tweakData = ref(tweakData.map(({ path, root }) => ({ path, root })));
     for (const f of tweakData) {
@@ -372,9 +382,12 @@ async function refreshWorkspace(version: number): Promise<void> {
     const [listed, data, dirs] = await Promise.all([send<typeof scripts>({ type: "listScripts" }), send({ type: "listDataFiles" }), send({ type: "listFolders" })]);
     // A newer save may have folded switch overrides into its source records since this read started.
     if (version !== refreshVersion) return latestRefresh;
+    // not read (storage busy): what's shown stays, rather than look deleted
+    const failed = [listed, data, dirs].find((r: any) => !Array.isArray(r));
+    if (failed) return void status(`couldn't read the scripts: ${(failed as any)?.error ?? "no answer"}`, "error");
     scripts = listed.map((s) => withScriptSwitch(s, scriptSwitches));
-    dataFiles = data || [];
-    folders = dirs || [];
+    dataFiles = data;
+    folders = dirs;
     // deleted elsewhere while edited here (in any tab): keep the file and its
     // model so the unsaved text isn't lost; saving offers to recreate it
     const kept = keepUnsaved(prev, prevData, scripts, dataFiles, (id) => modelDirty(models.get(id) ?? dataModels.get(id)), unsavedDeleted);
@@ -1937,10 +1950,15 @@ const importsWarning = (names: { name: string; code: string; data?: boolean }[])
 };
 /** Export…: pick what goes into the zip, then download it */
 async function exportBundle(): Promise<void> {
-    const { text } = selectedId === SETTINGS_ID && dirty && settingsModel ? { text: settingsModel.getValue() } : await send({ type: "getSettingsJson" });
+    const res = selectedId === SETTINGS_ID && dirty && settingsModel ? { text: settingsModel.getValue() } : await send({ type: "getSettingsJson" });
+    // a zip missing what couldn't be read would look complete
+    if (typeof res?.text !== "string") return status(`export failed: couldn't read the settings${res?.error ? ` (${res.error})` : ""}`, "error");
+    const text: string = res.text;
     const dataFiles: { path: string; text: string }[] = (await send({ type: "listDataFiles" })) || [];
     const folders: string[] = (await send({ type: "listFolders" })) || [];
-    const { files: tweakFiles = [] }: { files?: typeof tweakData } = (await send({ type: "getTweakDataFiles" }).catch(() => ({}))) || {};
+    const tweakRes = (await send({ type: "getTweakDataFiles" }).catch((e) => ({ error: String(e?.message || e) }))) || {};
+    if (!Array.isArray(tweakRes.files)) return status(`export failed: couldn't read the tweaks' saved data${tweakRes.error ? ` (${tweakRes.error})` : ""}`, "error");
+    const tweakFiles: typeof tweakData = tweakRes.files;
     const list = [
         ...scripts.map((s) => ({ name: s.meta.name, code: s.code, data: false })),
         ...dataFiles.map((d) => ({ name: d.path, code: d.text, data: true })),

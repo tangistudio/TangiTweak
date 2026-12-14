@@ -8,6 +8,8 @@
  */
 import { listDataFiles, listFolders, listScripts, loadAllParamValues, loadScriptLayers, onScriptsChanged, setEnabled, setParamValue, setScriptLayer, type Script } from "./engine/scriptStore";
 import { storeOwner } from "./engine/stores";
+import { StoreRefusedError } from "./engine/storeOwner";
+import { localRead } from "./engine/dataFiles";
 import { bundleOf, dataReader, entryName } from "../shared/tweakBundle";
 import { STORE_ID } from "../shared/tweakApi";
 import {
@@ -71,7 +73,8 @@ export async function tweakTargets(): Promise<TweakTarget[]> {
 }
 
 export async function getDataFolder(): Promise<string> {
-    const d = await new Promise<Record<string, any>>((r) => chrome.storage.local.get([DATA_FOLDER_KEY], (x) => r(x || {})));
+    // where every tweak's data files are: a failed read must not mean the default folder
+    const d = await localRead([DATA_FOLDER_KEY]);
     return dataFolderName(d[DATA_FOLDER_KEY]);
 }
 
@@ -136,7 +139,9 @@ export async function isLocalStoreFile(path: string): Promise<boolean> {
 
 /**
  * Apply a data folder file's text (null: it was deleted — the setting or
- * store goes back to its default). Nothing applies when it's invalid.
+ * store goes back to its default). Nothing applies when it's invalid: that
+ * answers `{ error }`. Storage that can't be read or written throws (the
+ * file isn't wrong, and applying it again later works).
  */
 export async function applyTweakDataFile(path: string, text: string | null): Promise<{ error?: string }> {
     const [df, targets] = await Promise.all([getDataFolder(), tweakTargets()]);
@@ -145,16 +150,35 @@ export async function applyTweakDataFile(path: string, text: string | null): Pro
     if (!where || !target) return { error: `${path} isn't in a tweak's ${df} folder` };
     if ("error" in where) return { error: where.error };
     const { script } = target;
+    const invalid = (e: any) => ({ error: String(e?.message ?? e).split("\n")[0] });
+    if ("settings" in where) {
+        const [layers, values] = await Promise.all([loadScriptLayers(), loadAllParamValues()]);
+        let plan: ReturnType<typeof planTweakSettings>;
+        try {
+            plan = planTweakSettings(text ?? "{}", { enabled: script.enabled, layer: layers[script.id], defs: script.paramDefs, values: values[script.id] });
+        } catch (e) {
+            return invalid(e);
+        }
+        for (const [k, v] of Object.entries(plan.params)) await setParamValue(script.id, k, v);
+        if (plan.layer !== undefined) await setScriptLayer(script.id, plan.layer ?? undefined);
+        if (plan.enabled !== undefined) await setEnabled(script.id, plan.enabled);
+        return {};
+    }
+    if (text === null) {
+        await storeOwner.deleteStore(script.id, where.store);
+        return {};
+    }
+    let data: Record<string, any>;
     try {
-        if ("settings" in where) {
-            const plan = planTweakSettings(text ?? "{}", { enabled: script.enabled, layer: (await loadScriptLayers())[script.id], defs: script.paramDefs, values: (await loadAllParamValues())[script.id] });
-            for (const [k, v] of Object.entries(plan.params)) await setParamValue(script.id, k, v);
-            if (plan.layer !== undefined) await setScriptLayer(script.id, plan.layer ?? undefined);
-            if (plan.enabled !== undefined) await setEnabled(script.id, plan.enabled);
-        } else if (text === null) await storeOwner.deleteStore(script.id, where.store);
-        else await storeOwner.replace(script.id, where.store, parseStoreFile(text));
-    } catch (e: any) {
-        return { error: String(e?.message ?? e).split("\n")[0] };
+        data = parseStoreFile(text);
+    } catch (e) {
+        return invalid(e);
+    }
+    try {
+        await storeOwner.replace(script.id, where.store, data);
+    } catch (e) {
+        if (e instanceof StoreRefusedError) return invalid(e);
+        throw e;
     }
     return {};
 }

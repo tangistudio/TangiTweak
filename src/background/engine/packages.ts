@@ -41,7 +41,7 @@ import {
     saveScriptsBatch,
     type Script,
 } from "./scriptStore";
-import type { DataFile } from "./dataFiles";
+import { localRead, type DataFile } from "./dataFiles";
 
 /** what an install / update page sends: the crawled files */
 export interface FetchedPackage {
@@ -91,11 +91,18 @@ export interface Analysis {
 }
 
 function storageGet(key: string): Promise<any> {
-    return new Promise((resolve) => chrome.storage.local.get(key, (d) => (void chrome.runtime.lastError, resolve(d?.[key]))));
+    // the record is read, changed and written back: a failed read must not look like "no packages"
+    return localRead(key).then((d) => d[key]);
 }
 
 function storageSet(items: Record<string, any>): Promise<void> {
-    return new Promise((resolve) => chrome.storage.local.set(items, () => (void chrome.runtime.lastError, resolve())));
+    return new Promise((resolve, reject) =>
+        chrome.storage.local.set(items, () => {
+            const err = chrome.runtime.lastError;
+            if (err) reject(new Error(`saving the installed packages failed: ${err.message}`));
+            else resolve();
+        })
+    );
 }
 
 export async function listPackages(): Promise<Record<string, InstalledPackage>> {

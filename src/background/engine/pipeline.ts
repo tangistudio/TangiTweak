@@ -768,6 +768,8 @@ export function createPipeline(
     });
 
     chrome.runtime.onMessage.addListener((msg: any, sender, sendResponse) => {
+        // storage that can't be read answers an error: the page says so, rather than wait or take it for "nothing stored"
+        const fail = (e: any) => sendResponse({ error: String(e?.message || e) });
         if (msg && msg.type === "listScripts") {
             listScripts().then(async (scripts) => {
                 // scripts saved before params existed have no stored
@@ -802,7 +804,7 @@ export function createPipeline(
                         };
                     })
                 );
-            });
+            }).catch(fail);
             return true;
         }
         // the install page's package downloads: where each URL stands (starting the downloads it needs)
@@ -846,11 +848,11 @@ export function createPipeline(
         // data files and folders (the Editor's explorer); changes notify like
         // script changes (chrome.storage resDataFiles / resFolders)
         if (msg && msg.type === "listDataFiles") {
-            listDataFiles().then((files) => sendResponse(files));
+            listDataFiles().then((files) => sendResponse(files), fail);
             return true;
         }
         if (msg && msg.type === "listFolders") {
-            listFolders().then((folders) => sendResponse(folders));
+            listFolders().then((folders) => sendResponse(folders), fail);
             return true;
         }
         if (msg && msg.type === "saveDataFile") {
@@ -874,7 +876,7 @@ export function createPipeline(
             return true;
         }
         if (msg && msg.type === "deleteDataFile") {
-            deleteDataFile(msg.id).then(() => sendResponse({}));
+            deleteDataFile(msg.id).then(() => sendResponse({}), fail);
             return true;
         }
         if (msg && (msg.type === "createFolder" || msg.type === "renameFolder" || msg.type === "deleteFolder")) {
@@ -885,7 +887,7 @@ export function createPipeline(
             return true;
         }
         if (msg && msg.type === "deleteScript") {
-            deleteScript(msg.id).then(() => sendResponse({}));
+            deleteScript(msg.id).then(() => sendResponse({}), fail);
             return true;
         }
         // the Editor's Import…: everything picked, as one change
@@ -1032,7 +1034,7 @@ export function createPipeline(
             return false;
         }
         if (msg && msg.type === "scriptStorageGet") {
-            scriptStorageGet(msg.scriptId, msg.key).then((value: any) => sendResponse({ value }));
+            scriptStorageGet(msg.scriptId, msg.key).then((value: any) => sendResponse({ value }), fail);
             return true;
         }
         if (msg && msg.type === "getScriptParams") {
@@ -1052,7 +1054,7 @@ export function createPipeline(
                     values: resolveParamValues(defs, await getParamValues(s.id)),
                     name: s.meta.name,
                 });
-            })();
+            })().catch(fail);
             return true;
         }
         if (msg && msg.type === "netStack") {
@@ -1067,7 +1069,7 @@ export function createPipeline(
                 await ensureDataFiles();
                 const l = (await scriptLayersOf(scripts)).get(s.id)!;
                 sendResponse({ layer: l.user, auto: autoLayerLabel(s.meta.routes || [], l.pkg) });
-            })();
+            })().catch(fail);
             return true;
         }
         if (msg && msg.type === "setScriptLayer") {
@@ -1079,7 +1081,7 @@ export function createPipeline(
                     log(`[${s.meta.name}] layer = ${layer ?? "automatic"}`, { scriptId: s.id });
                 }
                 sendResponse({});
-            })();
+            })().catch(fail);
             return true;
         }
         if (msg && msg.type === "setScriptParam") {
@@ -1091,7 +1093,7 @@ export function createPipeline(
                     log(`[${s.meta.name}] param ${msg.key} = ${JSON.stringify(msg.value)}`, { scriptId: s.id });
                 }
                 sendResponse({});
-            })();
+            })().catch(fail);
             return true;
         }
         if (msg && msg.type === "scriptParamSet") {
@@ -1099,7 +1101,7 @@ export function createPipeline(
             return true;
         }
         if (msg && msg.type === "scriptStorageSet") {
-            scriptStorageSet(msg.scriptId, msg.key, msg.value).then(() => sendResponse({}));
+            scriptStorageSet(msg.scriptId, msg.key, msg.value).then(() => sendResponse({}), fail);
             return true;
         }
         // page strategy (page fetch/XHR) — bodies recorded for the Network tab
@@ -1159,6 +1161,8 @@ export function createPipeline(
         await rulesApplied.catch(() => {});
     }
     /** single-flight coalesced reload: concurrent triggers share one pass and run at most one trailing pass */
+    let reloadRetryMs = 0;
+    let reloadRetry: ReturnType<typeof setTimeout> | undefined;
     function reload(switches?: ScriptSwitches): Promise<void> {
         if (switches) Object.assign(pendingSwitches, switches);
         else {
@@ -1173,7 +1177,16 @@ export function createPipeline(
                 try {
                     while (reloadDirty) {
                         reloadDirty = false;
-                        await reloadNow(reloadSeq);
+                        try {
+                            await reloadNow(reloadSeq);
+                            reloadRetryMs = 0;
+                        } catch (e: any) {
+                            // what runs stays as it was (nothing read is taken as empty): the reload runs again a bit later
+                            reloadRetryMs = Math.min(Math.max(reloadRetryMs * 2, 1000), 60_000);
+                            logger("pipeline").warn(`reload failed — trying again in ${Math.round(reloadRetryMs / 1000)} s`, { error: e });
+                            clearTimeout(reloadRetry);
+                            reloadRetry = setTimeout(() => void reload(), reloadRetryMs);
+                        }
                     }
                 } finally {
                     reloadInFlight = null;
@@ -1544,6 +1557,7 @@ export function createPipeline(
         pageStrategy,
         cdp,
         dispose() {
+            clearTimeout(reloadRetry);
             off();
             offBundleModes();
             offStores();

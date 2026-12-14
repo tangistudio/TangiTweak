@@ -45,6 +45,8 @@ export const packagesApi = {
 /** the stored texts of a package's files, by package path */
 export async function installedTexts(pkg: InstalledPackage): Promise<Record<string, string>> {
     const [scripts, data] = await Promise.all([send<{ id: string; code: string }[]>({ type: "listScripts" }), send<{ id: string; text: string }[]>({ type: "listDataFiles" })]);
+    // a diff against files that couldn't be read would show every file as new
+    for (const r of [scripts, data] as any[]) if (r && !Array.isArray(r)) throw new Error(r.error ?? "the installed files couldn't be read");
     const byId = new Map<string, string>();
     for (const s of scripts || []) byId.set(s.id, s.code);
     for (const d of data || []) byId.set(d.id, d.text);

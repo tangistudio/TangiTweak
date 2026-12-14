@@ -30,6 +30,30 @@ const LOCAL_KEY = STORE_KEY_PREFIX;
 const SESSION_PREFIX = STORAGE_KEYS.SESSION_STORES_PREFIX;
 const RING = 256;
 const page = (p: unknown): string | undefined => (typeof p === "string" && p ? p : undefined);
+/** how often a script's saved state is read before its stores are unavailable */
+const LOAD_TRIES = 3;
+/** a read that failed answers the ops for this long; the next one reads again */
+const LOAD_RETRY_AFTER_MS = 1000;
+
+/** a store refused a value (not JSON, over the size limit, a page that ended): the caller's input, not a failure */
+export class StoreRefusedError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "StoreRefusedError";
+    }
+}
+
+/**
+ * A script's saved store state couldn't be read: its stores refuse every
+ * operation (nothing is answered from, or written over, state that wasn't
+ * read) until a later operation reads it.
+ */
+export class StoreUnavailableError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "StoreUnavailableError";
+    }
+}
 
 export interface OwnerStoreInfo {
     name: string;
@@ -128,8 +152,23 @@ interface ScriptState {
     local: Set<string>;
     /** the last session write failed (warned once until one succeeds) */
     sessionFailed?: boolean;
+    /** the saved state couldn't be read (logged once until a read works) */
+    loadFailed?: boolean;
+    /** when the last read of the saved state failed */
+    failedAt?: number;
     chain: Promise<unknown>;
     loaded: Promise<void> | null;
+}
+
+/** what a script's saved state holds, read before any of it is used */
+interface SavedState {
+    stores: Map<string, Entry>;
+    /** `{ sync: false }` store names */
+    local: Set<string>;
+    /** session copies of pages that ended: removed with the next session write */
+    dead: string[];
+    /** read from a v1 session snapshot: written again as v2 */
+    legacy: boolean;
 }
 
 export class StoreOwner {
@@ -168,8 +207,9 @@ export class StoreOwner {
             this.broadcast.delete(ep);
             for (const st of this.scripts.values()) for (const e of st.stores.values()) e.subs.delete(ep);
         });
-        ep.on("store.declare", (a, s) => s && void this.run(s, () => (a.scope === "page" || a.scope === "tab" ? this.declarePage(s, a.name, a.initial) : this.declare(s, a.name, a.initial, a.persist, a.sync))));
-        ep.on("store.set", (a, s) => s && void this.run(s, () => this.set(ep, s, a.name, a.op, a.ops, page(a.page))));
+        // a push the owner can't take now (the tweak's saved state unreadable): the replica's re-sync sends it again
+        ep.on("store.declare", (a, s) => s && void this.run(s, () => (a.scope === "page" || a.scope === "tab" ? this.declarePage(s, a.name, a.initial) : this.declare(s, a.name, a.initial, a.persist, a.sync))).catch(() => {}));
+        ep.on("store.set", (a, s) => s && void this.run(s, () => this.set(ep, s, a.name, a.op, a.ops, page(a.page))).catch(() => {}));
         ep.handle("store.sub", (a, s) => {
             if (!s) throw new Error("store.sub: no script");
             return this.run(s, () => this.sub(ep, s, a.name, a.rev, page(a.page)));
@@ -351,13 +391,13 @@ export class StoreOwner {
     /** replace a store's entire JSON object from the UI or Import…, broadcasting live patches and persisting */
     replace(scriptId: string, name: string, nextData: unknown, pg?: string): Promise<StoreSnapshot> {
         return this.run(scriptId, async () => {
-            if (!name) throw new Error("store name is required");
-            if (!isPlainObject(nextData)) throw new Error("store value must be a JSON object ({ … })");
+            if (!name) throw new StoreRefusedError("store name is required");
+            if (!isPlainObject(nextData)) throw new StoreRefusedError("store value must be a JSON object ({ … })");
             const bad = badValue(nextData);
-            if (bad) throw new Error(bad);
+            if (bad) throw new StoreRefusedError(bad);
             const bytes = jsonBytes(nextData);
-            if (bytes > this.cap) throw new Error(`store is ${overLimit(nextData, this.cap)}`);
-            if (pg && !this.alive(pg)) throw new Error("that tab's page is no longer open");
+            if (bytes > this.cap) throw new StoreRefusedError(`store is ${overLimit(nextData, this.cap)}`);
+            if (pg && !this.alive(pg)) throw new StoreRefusedError("that tab's page is no longer open");
             const e = this.entry(scriptId, name, pg);
             const cur: Record<string, any> = isPlainObject(e.data) ? e.data : {};
             const ops: StoreOp[] = [];
@@ -367,7 +407,7 @@ export class StoreOwner {
             for (const [k, v] of Object.entries(nextData)) {
                 if (v === undefined) continue;
                 const badK = badPath([k]);
-                if (badK) throw new Error(badK);
+                if (badK) throw new StoreRefusedError(badK);
                 if (!jsonEqual(cur[k], v)) ops.push(["set", [k], cloneJson(v)]);
             }
             if (!isPlainObject(e.data)) e.data = {};
@@ -394,7 +434,7 @@ export class StoreOwner {
     reset(scriptId: string, name: string, pg?: string): Promise<StoreSnapshot> {
         const st = this.state(scriptId);
         const tpl = pg ? st.templates.get(name) : st.globalTemplates.get(name);
-        if (!tpl) return Promise.reject(new Error("this script hasn't declared initial defaults for that store yet"));
+        if (!tpl) return Promise.reject(new StoreRefusedError("this script hasn't declared initial defaults for that store yet"));
         return this.replace(scriptId, name, cloneJson(tpl), pg);
     }
 
@@ -516,80 +556,134 @@ export class StoreOwner {
 
     private run<T>(s: string, fn: () => T | Promise<T>): Promise<T> {
         const st = this.state(s);
-        st.loaded ??= this.load(s, st);
-        const next = st.chain.then(() => st.loaded).then(fn);
+        const next = st.chain.then(() => this.loaded(s, st)).then(fn);
         st.chain = next.catch(() => {});
         return next;
     }
 
-    /** rehydrate: the session copy (same revs), else the persisted fields at rev 0 */
-    private async load(s: string, st: ScriptState): Promise<void> {
-        try {
-            await this.deps.ready?.();
-            const sess = await this.deps.sessionGet?.(SESSION_PREFIX + s);
-            if (sess && typeof sess === "object") {
-                if (sess.v === 2 && Array.isArray(sess.keys)) {
-                    for (const n of Array.isArray(sess.local) ? sess.local : []) if (typeof n === "string") st.local.add(n);
-                    const aliveKeys: string[] = [];
-                    const deadKeys: string[] = [];
-                    for (const key of sess.keys) {
-                        if (typeof key !== "string") continue;
-                        const pg = splitStoreKey(key).page;
-                        if (pg && !this.alive(pg)) deadKeys.push(key);
-                        else aliveKeys.push(key);
-                    }
-                    if (aliveKeys.length) {
-                        const storageKeys = aliveKeys.map((k) => sessionEntryKey(s, k));
-                        let fetched: Record<string, any> = {};
-                        if (this.deps.sessionGetMany) {
-                            fetched = (await this.deps.sessionGetMany(storageKeys)) ?? {};
-                        } else if (this.deps.sessionGet) {
-                            const entries = await Promise.all(storageKeys.map(async (k) => [k, await this.deps.sessionGet!(k)] as const));
-                            for (const [k, v] of entries) fetched[k] = v;
-                        }
-                        const loaded: [string, Entry][] = [];
-                        for (let i = 0; i < aliveKeys.length; i++) {
-                            const key = aliveKeys[i];
-                            const v = fetched[storageKeys[i]];
-                            const pg = splitStoreKey(key).page;
-                            if (v && typeof v.rev === "number" && !st.stores.has(key)) {
-                                const e: Entry = { rev: v.rev, data: v.data ?? {}, persist: pg ? undefined : v.persist, ring: [], subs: new Set(), opsSinceMeasure: 0 };
-                                st.stores.set(key, e);
-                                loaded.push([key, e]);
-                            }
-                        }
-                        if (this.logging && loaded.length) {
-                            const batches = await this.deps.sessionLogGet!(loaded.map(([k]) => sessionLogPrefix(s, k)));
-                            loaded.forEach(([, e], i) => replayLog(e, batches?.[i] ?? []));
-                        }
-                    }
-                    if (deadKeys.length) {
-                        for (const k of deadKeys) st.removedSession.add(k);
-                        st.sessionManifestDirty = true;
-                        this.scheduleSession(s);
-                    }
-                    return;
-                }
-                // Legacy v1 single-blob snapshot — migrate to v2 on next write
-                for (const [key, v] of Object.entries<any>(sess)) {
-                    const pg = splitStoreKey(key).page;
-                    if (pg && !this.alive(pg)) continue;
-                    if (v && typeof v.rev === "number" && !st.stores.has(key)) {
-                        st.stores.set(key, { rev: v.rev, data: v.data ?? {}, persist: pg ? undefined : v.persist, ring: [], subs: new Set(), opsSinceMeasure: 0 });
-                        st.dirtySession.add(key);
-                    }
-                }
-                st.sessionManifestDirty = true;
-                return;
-            }
-            const all = (await this.deps.storageAll(s)) ?? {};
-            for (const n of Array.isArray(all[LOCAL_KEY]) ? all[LOCAL_KEY] : []) if (typeof n === "string") st.local.add(n);
-            for (const [k, v] of Object.entries(all))
-                if (k.startsWith(STORE_KEY_PREFIX) && isPlainObject(v) && !st.stores.has(k.slice(STORE_KEY_PREFIX.length)))
-                    st.stores.set(k.slice(STORE_KEY_PREFIX.length), { rev: 0, data: v, persist: undefined, ring: [], subs: new Set(), opsSinceMeasure: 0 });
-        } catch (e: any) {
-            this.deps.log?.(s, `stores: couldn't load the saved state: ${e?.message || e}`, "warn");
+    /**
+     * The script's saved state, read once. A read that failed is the answer
+     * for a moment (the ops queued behind it fail at once, rather than each
+     * waiting through its retries); the first op after that reads again.
+     */
+    private loaded(s: string, st: ScriptState): Promise<void> {
+        if (!st.loaded || (st.failedAt !== undefined && Date.now() - st.failedAt >= LOAD_RETRY_AFTER_MS)) {
+            const p = this.loadWithRetries(s, st);
+            st.loaded = p;
+            st.failedAt = undefined;
+            p.catch(() => {
+                if (st.loaded === p) st.failedAt = Date.now();
+            });
         }
+        return st.loaded;
+    }
+
+    private async loadWithRetries(s: string, st: ScriptState): Promise<void> {
+        await this.deps.ready?.();
+        for (let attempt = 1; ; attempt++) {
+            try {
+                this.apply(s, st, await this.readSaved(s));
+                if (st.loadFailed) this.deps.log?.(s, "stores: the saved state could be read again", "info");
+                st.loadFailed = false;
+                return;
+            } catch (e: any) {
+                if (attempt < LOAD_TRIES) {
+                    await new Promise((r) => setTimeout(r, 100 * 4 ** (attempt - 1)));
+                    continue;
+                }
+                const msg = String(e?.message || e);
+                // stores that start from `initial` here would save it over what's stored: they refuse, until a read works
+                if (!st.loadFailed) this.deps.log?.(s, `stores: couldn't read the saved state (${msg}); they're unavailable until it can be read, and nothing is written meanwhile`, "error");
+                st.loadFailed = true;
+                throw new StoreUnavailableError(`the tweak's saved stores couldn't be read: ${msg}`);
+            }
+        }
+    }
+
+    /** put what {@link readSaved} read into the script's state (stores made since stay) */
+    private apply(s: string, st: ScriptState, got: SavedState): void {
+        for (const n of got.local) st.local.add(n);
+        for (const [key, e] of got.stores) {
+            if (st.stores.has(key)) continue;
+            st.stores.set(key, e);
+            if (got.legacy) st.dirtySession.add(key);
+        }
+        if (got.dead.length || got.legacy) {
+            for (const k of got.dead) st.removedSession.add(k);
+            st.sessionManifestDirty = true;
+            this.scheduleSession(s);
+        }
+    }
+
+    /**
+     * Rehydrate: the session copy (same revs), else the persisted fields at
+     * rev 0. A session copy that can't be read falls back to the persisted
+     * fields; persisted fields that can't be read throw.
+     */
+    private async readSaved(s: string): Promise<SavedState> {
+        try {
+            const sess = await this.readSession(s);
+            if (sess) return sess;
+        } catch (e: any) {
+            this.deps.log?.(s, `stores: couldn't read the copy kept for a background restart (${e?.message || e}) — using the saved values`, "warn");
+        }
+        const all = (await this.deps.storageAll(s)) ?? {};
+        const got: SavedState = { stores: new Map(), local: new Set(), dead: [], legacy: false };
+        for (const n of Array.isArray(all[LOCAL_KEY]) ? all[LOCAL_KEY] : []) if (typeof n === "string") got.local.add(n);
+        for (const [k, v] of Object.entries(all))
+            if (k.startsWith(STORE_KEY_PREFIX) && k !== LOCAL_KEY && isPlainObject(v)) got.stores.set(k.slice(STORE_KEY_PREFIX.length), { rev: 0, data: v, persist: undefined, ring: [], subs: new Set(), opsSinceMeasure: 0 });
+        return got;
+    }
+
+    /** the session copy, or null when there's none */
+    private async readSession(s: string): Promise<SavedState | null> {
+        const sess = await this.deps.sessionGet?.(SESSION_PREFIX + s);
+        if (!sess || typeof sess !== "object") return null;
+        const got: SavedState = { stores: new Map(), local: new Set(), dead: [], legacy: false };
+        if (sess.v === 2 && Array.isArray(sess.keys)) {
+            for (const n of Array.isArray(sess.local) ? sess.local : []) if (typeof n === "string") got.local.add(n);
+            const aliveKeys: string[] = [];
+            for (const key of sess.keys) {
+                if (typeof key !== "string") continue;
+                const pg = splitStoreKey(key).page;
+                if (pg && !this.alive(pg)) got.dead.push(key);
+                else aliveKeys.push(key);
+            }
+            if (aliveKeys.length) {
+                const storageKeys = aliveKeys.map((k) => sessionEntryKey(s, k));
+                let fetched: Record<string, any> = {};
+                if (this.deps.sessionGetMany) {
+                    fetched = (await this.deps.sessionGetMany(storageKeys)) ?? {};
+                } else if (this.deps.sessionGet) {
+                    const entries = await Promise.all(storageKeys.map(async (k) => [k, await this.deps.sessionGet!(k)] as const));
+                    for (const [k, v] of entries) fetched[k] = v;
+                }
+                const loaded: [string, Entry][] = [];
+                for (let i = 0; i < aliveKeys.length; i++) {
+                    const key = aliveKeys[i];
+                    const v = fetched[storageKeys[i]];
+                    const pg = splitStoreKey(key).page;
+                    if (v && typeof v.rev === "number") {
+                        const e: Entry = { rev: v.rev, data: v.data ?? {}, persist: pg ? undefined : v.persist, ring: [], subs: new Set(), opsSinceMeasure: 0 };
+                        got.stores.set(key, e);
+                        loaded.push([key, e]);
+                    }
+                }
+                if (this.logging && loaded.length) {
+                    const batches = await this.deps.sessionLogGet!(loaded.map(([k]) => sessionLogPrefix(s, k)));
+                    loaded.forEach(([, e], i) => replayLog(e, batches?.[i] ?? []));
+                }
+            }
+            return got;
+        }
+        // Legacy v1 single-blob snapshot — migrate to v2 on next write
+        got.legacy = true;
+        for (const [key, v] of Object.entries<any>(sess)) {
+            const pg = splitStoreKey(key).page;
+            if (pg && !this.alive(pg)) continue;
+            if (v && typeof v.rev === "number") got.stores.set(key, { rev: v.rev, data: v.data ?? {}, persist: pg ? undefined : v.persist, ring: [], subs: new Set(), opsSinceMeasure: 0 });
+        }
+        return got;
     }
 
     private alive(page: string): boolean {

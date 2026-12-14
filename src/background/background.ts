@@ -101,43 +101,42 @@ storeOwner.onChange((scriptId, name, page, bytes) => {
     if (s && !s.enabled && bytes !== undefined) perf.storeWriteWhileOff(s.meta.name || scriptId, name, page);
 });
 const folderSyncReady = folderSync.initFromStorage();
+/** answers a message with `work`'s result, or `{ error }` when it throws (storage unreadable: the page says so instead of waiting) */
+const answer = <T,>(work: Promise<T>, sendResponse: (r: any) => void): true => {
+    work.then(sendResponse, (e) => sendResponse({ error: String(e?.message || e) }));
+    return true;
+};
 chrome.runtime.onMessage.addListener((msg: any, _s, sendResponse) => {
-    if (msg && msg.type === "getSettingsJson") {
-        getSettingsText().then((text) => sendResponse({ text }));
-        return true;
-    }
+    if (msg && msg.type === "getSettingsJson") return answer(getSettingsText().then((text) => ({ text })), sendResponse);
     if (msg && msg.type === "applySettingsJson") {
-        applySettingsText(msg.text).then(async (r) => {
-            if (!r.error) await folderSync.exportSettingsFrom();
-            sendResponse(r);
-        });
-        return true;
+        return answer(
+            applySettingsText(msg.text).then(async (r) => {
+                if (!r.error) await folderSync.exportSettingsFrom();
+                return r;
+            }),
+            sendResponse
+        );
     }
-    if (msg && msg.type === "applySettingsDoc") {
-        applySettingsDoc(msg.doc).then(sendResponse);
-        return true;
-    }
-    if (msg && msg.type === "getTweakDataFiles") {
-        tweakDataFiles().then((files) => sendResponse({ files }));
-        return true;
-    }
+    if (msg && msg.type === "applySettingsDoc") return answer(applySettingsDoc(msg.doc), sendResponse);
+    if (msg && msg.type === "getTweakDataFiles") return answer(tweakDataFiles().then((files) => ({ files })), sendResponse);
     if (msg && msg.type === "applyTweakDataFile") {
-        applyTweakDataFile(msg.path, typeof msg.text === "string" ? msg.text : null).then(async (r) => {
-            if (!r.error) await folderSync.exportTweakData();
-            sendResponse(r);
-        });
-        return true;
+        return answer(
+            applyTweakDataFile(msg.path, typeof msg.text === "string" ? msg.text : null).then(async (r) => {
+                if (!r.error) await folderSync.exportTweakDataFile(msg.path);
+                return r;
+            }),
+            sendResponse
+        );
     }
-    if (msg && msg.type === "getDataFolder") {
-        getDataFolder().then((name) => sendResponse({ name }));
-        return true;
-    }
+    if (msg && msg.type === "getDataFolder") return answer(getDataFolder().then((name) => ({ name })), sendResponse);
     if (msg && msg.type === "setDataFolder") {
-        setDataFolder(msg.name).then(async (r) => {
-            if (!r.error) await folderSync.exportSettingsFrom();
-            sendResponse(r);
-        });
-        return true;
+        return answer(
+            setDataFolder(msg.name).then(async (r) => {
+                if (!r.error) await folderSync.exportSettingsFrom();
+                return r;
+            }),
+            sendResponse
+        );
     }
     if (msg && msg.type === "folderSyncAdopt") {
         // handle was stored to IndexedDB by the sender (handles can't cross

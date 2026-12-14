@@ -10,7 +10,7 @@ import { ensurePackages, packageUrlsIn, prunePackages } from "./packageImports";
 import { logger } from "../../shared/debugLog";
 import { broadcastToUi, clearScriptErrors, clearScriptTypeErrors, log } from "./logs";
 import { findParamDef, getParamAtPath, isValidParamValue, resolveParamValues, setParamAtPath, type ParamTree } from "../../shared/scriptDef";
-import { DATA_FILES_KEY, FOLDERS_KEY, MAX_DATA_FILE, localGet, setDataFilesSnapshot, type DataFile } from "./dataFiles";
+import { DATA_FILES_KEY, FOLDERS_KEY, MAX_DATA_FILE, localRead, setDataFilesSnapshot, type DataFile } from "./dataFiles";
 import { allFolders, ancestorFolders, isInFolder, movedPath, stackingOrder } from "../../shared/folders";
 import { dataFilePathProblem, folderPathProblem, scriptNameProblem, scriptFileKey } from "../../shared/scriptName";
 import { perf } from "../perfMonitor";
@@ -41,8 +41,8 @@ const META_VERSION_KEY = STORAGE_KEYS.META_VERSION;
  * This also handles explicit enables on save/import, deletions and re-use of an id. */
 async function storageGet(keys: string | string[]): Promise<Record<string, any>> {
     const wanted = typeof keys === "string" ? [keys] : keys;
-    if (!wanted.includes(STORE_KEY)) return localGet(keys);
-    const obj = await localGet([...wanted, SCRIPT_ENABLED_KEY]);
+    if (!wanted.includes(STORE_KEY)) return localRead(keys);
+    const obj = await localRead([...wanted, SCRIPT_ENABLED_KEY]);
     const switches: ScriptSwitches = obj[SCRIPT_ENABLED_KEY] ?? {};
     const byId: Record<string, Script> = obj[STORE_KEY] ?? {};
     for (const id of Object.keys(switches)) if (byId[id]) byId[id] = withScriptSwitch(byId[id], switches);
@@ -85,9 +85,9 @@ try {
 function readSources(): Promise<ScriptList> {
     if (listCache) return listCache;
     const t0 = Date.now();
-    const stored = localGet([...LIST_KEYS, SCRIPT_ENABLED_KEY]);
-    switchCache = stored.then((obj) => obj[SCRIPT_ENABLED_KEY] ?? {});
-    listCache = stored.then((obj) => {
+    const stored = localRead([...LIST_KEYS, SCRIPT_ENABLED_KEY]);
+    const switches = (switchCache = stored.then((obj) => obj[SCRIPT_ENABLED_KEY] ?? {}));
+    const list = (listCache = stored.then((obj) => {
         const byId: Record<string, Script> = obj[STORE_KEY] || {};
         const order: string[] = obj[ORDER_KEY] || Object.keys(byId);
         const list = stackingOrder(
@@ -97,13 +97,26 @@ function readSources(): Promise<ScriptList> {
         );
         perf.listScripts(Date.now() - t0, list.length);
         return { list, byId };
+    }));
+    // a failed read isn't kept: the next call reads again
+    switches.catch(() => {});
+    list.catch(() => {
+        if (listCache === list) listCache = null;
+        if (switchCache === switches) switchCache = null;
     });
-    return listCache;
+    return list;
 }
 
 async function readList(): Promise<ScriptList & { switches: ScriptSwitches }> {
     const sources = readSources();
-    const switches = switchCache ??= localGet(SCRIPT_ENABLED_KEY).then((obj) => obj[SCRIPT_ENABLED_KEY] ?? {});
+    let switches = switchCache;
+    if (!switches) {
+        const read = (switchCache = localRead(SCRIPT_ENABLED_KEY).then((obj) => obj[SCRIPT_ENABLED_KEY] ?? {}));
+        read.catch(() => {
+            if (switchCache === read) switchCache = null;
+        });
+        switches = read;
+    }
     return { ...await sources, switches: await switches };
 }
 

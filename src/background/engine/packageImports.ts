@@ -59,7 +59,7 @@ import {
     type StoredTypings,
 } from "../../shared/packageImports";
 import { bareImportUrls, dataReader, dependenciesOf } from "../../shared/tweakBundle";
-import { dataFilesSnapshot, localGet } from "./dataFiles";
+import { dataFilesSnapshot, localRead } from "./dataFiles";
 
 const TIMEOUT_MS = 15000;
 const MAX_FILE = 5 * 1024 * 1024;
@@ -119,7 +119,7 @@ function rebuildSnapshot(): void {
 }
 
 function storageGet(keys: string[]): Promise<Record<string, any>> {
-    return localGet(keys);
+    return localRead(keys);
 }
 
 function storageSet(items: Record<string, any>): Promise<void> {
@@ -133,10 +133,10 @@ function storageSet(items: Record<string, any>): Promise<void> {
     );
 }
 
-/** read the store into the snapshot (once per context; `force` re-reads) */
+/** read the store into the snapshot (once per context; `force` re-reads; a failed read is tried again next time) */
 export function loadPackages(force = false): Promise<void> {
-    if (!loaded || force)
-        loaded = storageGet([PACKAGE_MODULES_KEY, PACKAGE_TYPINGS_KEY]).then((d) => {
+    if (!loaded || force) {
+        const read = storageGet([PACKAGE_MODULES_KEY, PACKAGE_TYPINGS_KEY]).then((d) => {
             const m = d[PACKAGE_MODULES_KEY];
             state = { aliases: m?.aliases || {}, modules: m?.modules || {} };
             const old = m && m.v !== RESOLVER_FORMAT;
@@ -148,6 +148,12 @@ export function loadPackages(force = false): Promise<void> {
             rebuildSnapshot();
             if (old) return storageSet({ [PACKAGE_MODULES_KEY]: storedState() });
         });
+        loaded = read;
+        // without the stored modules, the next download's write would drop them all
+        read.catch(() => {
+            if (loaded === read) loaded = null;
+        });
+    }
     return loaded;
 }
 

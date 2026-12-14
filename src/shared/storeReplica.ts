@@ -53,6 +53,9 @@ interface Replica {
     declareGen: number;
     syncing: boolean;
     syncTok: number;
+    /** the next re-sync after one the owner couldn't answer yet (its saved state unreadable), in ms */
+    retryMs?: number;
+    retryTimer?: ReturnType<typeof setTimeout>;
     unsub: () => void;
 }
 
@@ -142,6 +145,7 @@ export class ReplicaHub {
         for (const [k, rep] of this.reps)
             if (!keep.has(rep.s)) {
                 rep.unsub();
+                clearTimeout(rep.retryTimer);
                 this.reps.delete(k);
             }
         for (const s of [...this.primed.keys()]) if (!keep.has(s)) this.primed.delete(s);
@@ -323,6 +327,7 @@ export class ReplicaHub {
         for (const [k, rep] of this.reps)
             if (rep.s === s && rep.page === page) {
                 rep.unsub();
+                clearTimeout(rep.retryTimer);
                 rep.syncTok++;
                 this.reps.delete(k);
             }
@@ -400,10 +405,12 @@ export class ReplicaHub {
         const gen = rep.declareGen;
         const tok = ++rep.syncTok;
         rep.syncing = true;
+        clearTimeout(rep.retryTimer);
         ep.call("store.sub", { name: rep.name, ...(rep.rev >= 0 ? { rev: rep.rev } : {}), ...pageOf(rep) }, rep.s).then(
             (res) => {
                 if (tok !== rep.syncTok || this.reps.get(keyOf(rep.s, rep.name, rep.page)) !== rep) return;
                 rep.syncing = false;
+                rep.retryMs = undefined;
                 if (res.data !== undefined) {
                     rep.data = res.data;
                     rep.bytes = undefined;
@@ -418,7 +425,20 @@ export class ReplicaHub {
             (e) => {
                 if (tok !== rep.syncTok) return;
                 rep.syncing = false;
-                if (e?.name !== "DisconnectedError") this.opts.log?.(rep.s, `store "${rep.name}": sync failed: ${e?.message || e}`, "warn");
+                if (e?.name === "DisconnectedError") return;
+                // the owner couldn't read the tweak's saved state yet: ask again (its changes here wait, and go once it answers)
+                if (e?.name === "StoreUnavailableError" || e?.name === "TimeoutError") {
+                    if (rep.retryMs === undefined) this.opts.log?.(rep.s, `store "${rep.name}": not synced yet (${e?.message || e}) — trying again`, "warn");
+                    rep.retryMs = Math.min((rep.retryMs ?? 500) * 2, 30_000);
+                    rep.retryTimer = setTimeout(() => {
+                        if (this.reps.get(keyOf(rep.s, rep.name, rep.page)) === rep) {
+                            this.declare(rep);
+                            this.resync(rep, true);
+                        }
+                    }, rep.retryMs);
+                    return;
+                }
+                this.opts.log?.(rep.s, `store "${rep.name}": sync failed: ${e?.message || e}`, "warn");
             }
         );
     }

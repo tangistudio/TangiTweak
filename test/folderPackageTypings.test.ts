@@ -50,16 +50,17 @@ function fakeDir(name: string): Dir {
         async getDirectoryHandle(n: string, o?: any): Promise<Dir> {
             const e = entries.get(n);
             if (e?.kind === "directory") return e.dir;
-            if (e || !o?.create) throw new Error("nf");
+            if (e) throw Object.assign(new Error("is a file"), { name: "TypeMismatchError" });
+            if (!o?.create) throw Object.assign(new Error("nf"), { name: "NotFoundError" });
             const sub = fakeDir(n);
             entries.set(n, { kind: "directory", dir: sub });
             return sub;
         },
         async getFileHandle(n: string, o?: any) {
             let e = entries.get(n);
-            if (e?.kind === "directory") throw new Error("is a directory");
+            if (e?.kind === "directory") throw Object.assign(new Error("is a directory"), { name: "TypeMismatchError" });
             if (!e) {
-                if (!o?.create) throw new Error("nf");
+                if (!o?.create) throw Object.assign(new Error("nf"), { name: "NotFoundError" });
                 entries.set(n, (e = { kind: "file", text: "", t: clock++ }));
             }
             const file = () => entries.get(n) as Extract<Entry, { kind: "file" }>;

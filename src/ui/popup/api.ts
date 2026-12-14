@@ -102,7 +102,12 @@ let noticeTab: chrome.tabs.Tab | undefined;
 
 export const chromePopupApi: PopupApi = {
     // sendWake: the first message may race the SW's wake-up
-    listScripts: async () => (await sendWake<ScriptInfo[]>({ type: "listScripts" })) || [],
+    listScripts: async () => {
+        const r = await sendWake<ScriptInfo[] | { error?: string }>({ type: "listScripts" });
+        // an error (storage unreadable) isn't an empty list
+        if (r && !Array.isArray(r)) throw new Error(r.error ?? "the scripts couldn't be read");
+        return r || [];
+    },
     activeOnTab: async () => {
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
         if (tab?.id === undefined) return [];

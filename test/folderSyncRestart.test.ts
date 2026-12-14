@@ -18,6 +18,8 @@ const store: Record<string, any> = {};
 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const files = new Map<string, { text: string; t: number }>();
+/** what the File System Access API throws for an entry that isn't there */
+const notFound = () => Object.assign(new Error("nf"), { name: "NotFoundError" });
 let clock = 1;
 /** runs as the folder is listed */
 let onList: (() => void) | null = null;
@@ -28,13 +30,17 @@ const dir = {
     },
     async getFileHandle(name: string, o?: any) {
         if (!files.has(name)) {
-            if (!o?.create) throw new Error("nf");
+            if (!o?.create) throw notFound();
             files.set(name, { text: "", t: clock++ });
         }
         return {
             getFile: async () => ({ lastModified: files.get(name)!.t, size: files.get(name)!.text.length, text: async () => files.get(name)!.text }),
             createWritable: async () => ({ write: async (t: string) => files.set(name, { text: t, t: clock++ }), close: async () => {} }),
         };
+    },
+    // a flat folder: no subfolders
+    async getDirectoryHandle(): Promise<never> {
+        throw notFound();
     },
     async removeEntry(n: string) {
         files.delete(n);

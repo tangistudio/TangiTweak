@@ -34,7 +34,7 @@ import {
 } from "./engine/scriptStore";
 import { progressReporter, type ProgressReporter } from "./engine/progress";
 import { beginBusy, whileBusy } from "./engine/busy";
-import type { DataFile } from "./engine/dataFiles";
+import { localRead, type DataFile } from "./engine/dataFiles";
 import { getSettingsText, applySettingsText, settingsTextParses } from "./settingsFile";
 import { applyTweakDataFile, getDataFolder, invalidateTweakTargets, isLocalStoreFile, tweakDataFiles, tweakSettingsFiles, tweakTargets, type TweakDataFile, type TweakTarget } from "./tweakDataFiles";
 import { perf } from "./perfMonitor";
@@ -61,6 +61,7 @@ import {
     fileHandleAt as fsFileHandleAt,
     folderExistsIn,
     isDataFile,
+    isMissing,
     isScriptFile,
     isSyncedFile,
     parentDir as fsParentDir,
@@ -255,7 +256,8 @@ async function loadPersistedState(): Promise<{
 } | null> {
     const area = storageLocal();
     if (!area) return null;
-    const obj: any = await new Promise((r) => area.get([KNOWN_KEY, DATA_SIGS_KEY], r));
+    // without it a resume has no merge base: a failed read must stop the resume, not start over
+    const obj: any = await localRead([KNOWN_KEY, DATA_SIGS_KEY]);
     const st = obj?.[KNOWN_KEY];
     if (!st || typeof st !== "object") return null;
     const files = st.files && typeof st.files === "object" ? st.files : {};
@@ -295,12 +297,13 @@ async function readText(fileName: string): Promise<string> {
     return readDiskContent(fileName);
 }
 
-/** the file's text, or null when it doesn't exist (any more) */
+/** the file's text, or null when it doesn't exist (any more); a read that fails otherwise throws */
 async function readTextOrNull(fileName: string): Promise<string | null> {
     try {
         return await readText(fileName);
-    } catch {
-        return null;
+    } catch (e) {
+        if (isMissing(e)) return null;
+        throw e;
     }
 }
 
@@ -324,7 +327,8 @@ async function writeFile(fileName: string, content: string, track = true): Promi
         return false;
     }
     if (track && isSyncedFile(fileName)) {
-        const sig = await statFile(fileName);
+        // a stat that fails leaves the file unknown: the next poll reads it back, finds our text and lets it be
+        const sig = await statFile(fileName).catch(() => null);
         if (sig) known.set(fileName, sig);
         for (const f of ancestorFolders(fileName)) known.set(f + "/", FOLDER_SIG);
         echoTracker.note(fileName, content);
@@ -337,12 +341,14 @@ const echoTracker = createEchoTracker();
 const rewrite = new Set<string>();
 const isStaleEcho = (file: string, hash: string): boolean => echoTracker.isStaleEcho(file, hash);
 
-/** remove a script or data file */
+/** remove a script or data file; a removal that fails (other than "already gone") throws and the file stays known */
 async function removeFile(fileName: string): Promise<void> {
     try {
         await (await parentDir(fileName)).removeEntry(baseName(fileName));
         signal(writeKind);
-    } catch {}
+    } catch (e) {
+        if (!isMissing(e)) throw e;
+    }
     known.delete(fileName);
 }
 
@@ -744,8 +750,9 @@ async function reconcileToDisk(): Promise<void> {
     let wrote = false;
     for (const [id, rec] of [...owned]) {
         if (ids.has(id)) continue;
-        owned.delete(id);
+        // forgotten only once its file is handled: a removal that fails (no access) is tried again
         await removeIfUnchanged(rec, "its script was deleted");
+        owned.delete(id);
         wrote = true;
     }
     const claimed = new Map<string, Script>();
@@ -765,8 +772,8 @@ async function reconcileToDisk(): Promise<void> {
     const dataIds = new Set(dataFiles.map((d) => d.id));
     for (const [id, rec] of [...ownedData]) {
         if (dataIds.has(id)) continue;
-        ownedData.delete(id);
         await removeIfUnchanged(rec, "its data file was deleted");
+        ownedData.delete(id);
         wrote = true;
     }
     for (const d of dataFiles) if (await writeOut(ownedData, d.id, d.path, d.text, "data file", d.path)) wrote = true;
@@ -1072,8 +1079,9 @@ async function statSettingsFile(): Promise<FileSig | null> {
     try {
         const f = await (await dirHandle.getFileHandle(SETTINGS_FILE)).getFile();
         return { lastModified: f.lastModified, size: f.size };
-    } catch {
-        return null;
+    } catch (e) {
+        if (isMissing(e)) return null;
+        throw e;
     }
 }
 
@@ -1081,8 +1089,9 @@ async function readSettingsFile(): Promise<{ text: string; sig: FileSig } | null
     try {
         const f = await (await dirHandle.getFileHandle(SETTINGS_FILE)).getFile();
         return { text: await f.text(), sig: { lastModified: f.lastModified, size: f.size } };
-    } catch {
-        return null;
+    } catch (e) {
+        if (isMissing(e)) return null;
+        throw e;
     }
 }
 
@@ -1098,31 +1107,34 @@ let dataTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingDataScripts: Set<string> | "all" | null = null;
 let applyingDiskData = false;
 
-/** the settings.json and stores/*.json files in each bundle's data folder on disk */
+/**
+ * the settings.json and stores/*.json files in each bundle's data folder on disk. A folder or
+ * file that isn't there is left out; any other failure throws (left out, its files would look
+ * deleted, and a deleted data file resets what it holds)
+ */
 async function scanDataFolders(roots: readonly string[]): Promise<Map<string, FileSig>> {
     const out = new Map<string, FileSig>();
+    const orMissing = <T,>(p: Promise<T>): Promise<T | null> => p.catch((e) => {
+        if (isMissing(e)) return null;
+        throw e;
+    });
     await runPool([...roots], SCAN_CONCURRENCY, async (root) => {
-        let dir: any;
-        try {
-            dir = await parentDir(`${root}${dataFolder}/x`);
-        } catch {
-            return;
-        }
+        const dir: any = await orMissing(parentDir(`${root}${dataFolder}/x`));
+        if (!dir) return;
         const add = async (path: string, fh: any) => {
-            try {
-                const f = await fh.getFile();
-                out.set(path, { lastModified: f.lastModified, size: f.size });
-            } catch {}
+            const f = await orMissing<File>(fh.getFile());
+            if (f) out.set(path, { lastModified: f.lastModified, size: f.size });
         };
         await Promise.all([
-            dir.getFileHandle(TWEAK_SETTINGS_FILE).then((fh: any) => add(`${root}${dataFolder}/${TWEAK_SETTINGS_FILE}`, fh), () => {}),
-            dir.getDirectoryHandle(STORES_DIR).then(async (sd: any) => {
+            orMissing(dir.getFileHandle(TWEAK_SETTINGS_FILE)).then((fh: any) => fh && add(`${root}${dataFolder}/${TWEAK_SETTINGS_FILE}`, fh)),
+            orMissing(dir.getDirectoryHandle(STORES_DIR)).then(async (sd: any) => {
+                if (!sd) return;
                 const tasks: Promise<void>[] = [];
                 for await (const e of sd.values()) {
                     if (e.kind === "file" && e.name.endsWith(".json")) tasks.push(add(`${root}${dataFolder}/${STORES_DIR}/${e.name}`, e));
                 }
                 await Promise.all(tasks);
-            }, () => {}),
+            }),
         ]);
     });
     return out;
@@ -1184,9 +1196,8 @@ async function pollTweakData(paths?: readonly string[]): Promise<boolean> {
     try {
         for (const [path, sig] of seen) {
             if (sameSig(dataSigs.get(path), sig)) continue;
-            dataSigs.set(path, sig);
-            dataHashes.delete(path);
-            sigsChanged = true;
+            // the signature is noted once the file is read and applied (or found invalid): a read or an
+            // apply that fails (no access, storage busy) throws, and the next poll tries the file again
             const text = await readTextOrNull(path);
             if (text === null) continue;
             const target = targetFor(path);
@@ -1199,12 +1210,18 @@ async function pollTweakData(paths?: readonly string[]): Promise<boolean> {
                 }
             }
             if (current && current.has(path) && sameData(text, current.get(path)!)) {
+                dataSigs.set(path, sig);
+                sigsChanged = true;
                 dataBroken.delete(path);
                 dataHashes.set(path, contentHash(current.get(path)!));
                 continue;
             }
             if (!endBusy) endBusy = beginBusy("folderSync:pollTweakData");
-            if (await applyDiskData(path, text)) {
+            const ok = await applyDiskData(path, text);
+            dataSigs.set(path, sig);
+            dataHashes.delete(path);
+            sigsChanged = true;
+            if (ok) {
                 applied = true;
                 if (target) appliedRoots.add(target.root);
             }
@@ -1216,11 +1233,7 @@ async function pollTweakData(paths?: readonly string[]): Promise<boolean> {
             // A tweak deleted in the extension whose files are still on disk: the export removes its data
             // files once the reconcile runs. Forgotten here (as an external delete's are), they'd stay.
             if (!targetFor(path) && deletedHereStillOnDisk(path, (liveIds ??= new Set((await listScripts()).map((x) => x.id))))) continue;
-            dataSigs.delete(path);
-            dataHashes.delete(path);
-            dataBroken.delete(path);
-            sigsChanged = true;
-            // its tweak is gone or moved: nothing to reset
+            // its tweak is gone or moved: nothing to reset. Forgotten once applied (a failed apply is tried again)
             const target = targetFor(path);
             if (target) {
                 if (!endBusy) endBusy = beginBusy("folderSync:pollTweakData");
@@ -1229,13 +1242,17 @@ async function pollTweakData(paths?: readonly string[]): Promise<boolean> {
                     appliedRoots.add(target.root);
                 }
             }
+            dataSigs.delete(path);
+            dataHashes.delete(path);
+            dataBroken.delete(path);
+            sigsChanged = true;
         }
         if (applied) {
             // re-read targets after applyDiskData so settings.json renders the newly applied state, not the pre-apply snapshot
             const fresh = appliedRoots.size ? (await tweakTargets()).filter((t) => appliedRoots.has(t.root)) : undefined;
             // the disk holds what was applied (its reconcile was skipped): turning it back must still write
             if (exportedSettings) for (const f of (await tweakSettingsFiles(fresh)).files) exportedSettings.set(f.root, f);
-            await writingAs("receiving", () => exportTweakDataNow(false, fresh?.length ? fresh : undefined));
+            await writingAs("receiving", () => exportTweakDataNow(undefined, fresh?.length ? fresh : undefined));
         }
         if (sigsChanged || applied) await persistState();
         return sigsChanged || applied;
@@ -1261,12 +1278,17 @@ function sameData(disk: string | null, text: string): boolean {
     }
 }
 
-/** Write one rendered file, leaving unseen disk edits to the poller. True when a file was written. */
+/** Write one rendered file, leaving unseen disk edits to the poller (unless `force`: the user saved this file). True when a file was written. */
 async function writeTweakDataFile(path: string, text: string, force = false): Promise<boolean> {
     const hash = contentHash(text);
     if (!force && (dataHashes.get(path) === hash || dataBroken.has(path))) return false;
     // Take the signature and the content from one snapshot: don't overwrite another profile's newer file.
-    const file = await fileHandleAt(path).then((h: any) => h.getFile()).catch(() => null);
+    const file = await fileHandleAt(path)
+        .then((h: any) => h.getFile())
+        .catch((e: unknown) => {
+            if (isMissing(e)) return null;
+            throw e;
+        });
     const sig: FileSig | null = file && { lastModified: file.lastModified, size: file.size };
     const tracked = dataSigs.get(path);
     if (!force && (sig || tracked) && !sameSig(sig, tracked)) return false;
@@ -1289,7 +1311,12 @@ async function writeTweakDataFile(path: string, text: string, force = false): Pr
     return wrote;
 }
 
-async function exportTweakDataNow(force = false, only?: TweakTarget[]): Promise<void> {
+/**
+ * storage → the data folders of `only` (every tweak's without). `forced`:
+ * files the user saved or deleted in the Editor, written (or removed) over
+ * what the disk has; every other file keeps an edit the poller hasn't seen.
+ */
+async function exportTweakDataNow(forced: ReadonlySet<string> = new Set(), only?: TweakTarget[]): Promise<void> {
     if (!dirHandle) return;
     const t0 = Date.now();
     try {
@@ -1297,14 +1324,14 @@ async function exportTweakDataNow(force = false, only?: TweakTarget[]): Promise<
         const scopeRoots = only ? only.map((t) => `${t.root}${dataFolder}/`) : null;
         const inScope = (p: string) => !scopeRoots || scopeRoots.some((r) => p.startsWith(r));
         await runPool([...want], SUPPORT_CONCURRENCY, async ([path, text]) => {
-            await writeTweakDataFile(path, text, force);
+            await writeTweakDataFile(path, text, forced.has(path));
         });
         const dirs = new Set<string>();
         for (const [path, tracked] of [...dataSigs]) {
             if (!inScope(path) || want.has(path)) continue;
             // a store made `{ sync: false }` keeps its file: profiles still syncing it would take its removal as a reset
             if (await isLocalStoreFile(path)) continue;
-            if (sameSig(await statFile(path), tracked)) await removeFile(path);
+            if (forced.has(path) || sameSig(await statFile(path), tracked)) await removeFile(path);
             dataSigs.delete(path);
             dataHashes.delete(path);
             dataBroken.delete(path);
@@ -1324,10 +1351,20 @@ async function exportTweakDataNow(force = false, only?: TweakTarget[]): Promise<
     }
 }
 
-/** a data folder file was saved in the Editor: write the data folders now */
-export function exportTweakData(): Promise<void> {
+/**
+ * A data folder file was saved (or deleted) in the Editor: write its tweak's
+ * data folder now, that file over whatever the disk has. Other tweaks' files
+ * aren't touched: one may hold another profile's edit the poller hasn't read.
+ */
+export function exportTweakDataFile(path: string): Promise<void> {
     markSyncActive();
-    return serial(() => whileBusy(() => exportTweakDataNow(true), "folderSync:exportTweakData"));
+    return serial(() =>
+        whileBusy(async () => {
+            if (!dirHandle) return;
+            const targets = (await tweakTargets()).filter((t) => path.startsWith(`${t.root}${dataFolder}/`));
+            if (targets.length) await exportTweakDataNow(new Set([path]), targets);
+        }, "folderSync:exportTweakData")
+    );
 }
 
 function scheduleDataExport(scriptId?: string): void {
@@ -1349,7 +1386,7 @@ function scheduleDataExport(scriptId?: string): void {
                 return;
             }
             const targets = (await tweakTargets()).filter((t) => pending.has(t.script.id));
-            if (targets.length) await exportTweakDataNow(false, targets);
+            if (targets.length) await exportTweakDataNow(undefined, targets);
         });
     }, 500);
 }
@@ -1465,18 +1502,32 @@ async function exportChangedTweakData(): Promise<void> {
         return old.path !== f.path || old.scriptId !== f.scriptId || old.text !== f.text;
     }).map(([r]) => r));
     if (!roots.size) return;
-    await exportTweakDataNow(false, (await tweakTargets()).filter((t) => roots.has(t.root)));
+    await exportTweakDataNow(undefined, (await tweakTargets()).filter((t) => roots.has(t.root)));
 }
 
 /** Debounce switches together, including while a previous folder operation holds the queue. A full edit wins. */
 let pendingReconcile: ScriptSwitches | "all" | null = null;
 let reconcileQueued = false;
+/** the wait before a reconcile that failed (storage or the folder unreadable) runs again, in ms */
+let reconcileRetryMs = 0;
 
 async function runPendingReconcile(): Promise<void> {
     reconcileQueued = false;
     const changes = pendingReconcile;
     pendingReconcile = null;
     if (!dirHandle || !changes) return;
+    try {
+        await reconcileNow(changes);
+        reconcileRetryMs = 0;
+    } catch (e: any) {
+        // nothing it couldn't read is taken as gone: the whole reconcile runs again a bit later
+        reconcileRetryMs = Math.min(Math.max(reconcileRetryMs * 2, 1000), 60_000);
+        syncLog().warn(`Folder sync: writing changes to "${displayPath}" failed (${e?.message || e}) — trying again in ${Math.round(reconcileRetryMs / 1000)} s`);
+        scheduleReconcile(undefined, reconcileRetryMs);
+    }
+}
+
+async function reconcileNow(changes: ScriptSwitches | "all"): Promise<void> {
     if (changes !== "all" && exportedSettings) {
         const t0 = Date.now();
         let count = 0;
@@ -1500,7 +1551,7 @@ async function runPendingReconcile(): Promise<void> {
     await exportSettings();
 }
 
-function scheduleReconcile(switches?: ScriptSwitches): void {
+function scheduleReconcile(switches?: ScriptSwitches, delayMs = 300): void {
     if (!dirHandle || (applyingDiskData && !switches)) return;
     markSyncActive();
     pendingReconcile = switches && pendingReconcile !== "all" ? { ...pendingReconcile, ...switches } : "all";
@@ -1510,7 +1561,7 @@ function scheduleReconcile(switches?: ScriptSwitches): void {
         reconcileTimer = null;
         reconcileQueued = true;
         void serial(() => whileBusy(runPendingReconcile, "folderSync:reconcile"));
-    }, 300);
+    }, delayMs);
 }
 
 /** Test seam: run pending storage → disk work and one poll now. */
@@ -1537,14 +1588,16 @@ async function pollSettings(): Promise<boolean> {
     if (sameSig(settingsSig, sig)) return false;
     const f = await readSettingsFile();
     if (!f) return false;
-    settingsSig = f.sig;
+    // noted once read and applied (or found invalid): a storage read that fails throws and the next poll tries again
     if (sameData(f.text, await getSettingsText())) {
+        settingsSig = f.sig;
         settingsBroken = false;
         await persistState();
         return true;
     }
     await whileBusy(async () => {
         const { error } = await applySettingsText(f.text);
+        settingsSig = f.sig;
         if (error) {
             syncLog({ file: SETTINGS_FILE }).warn(`Folder sync: ${SETTINGS_FILE} has an error and was not applied: ${error}`);
             return;
@@ -1591,8 +1644,15 @@ async function pollFiles(): Promise<Map<string, FileSig> | undefined> {
         }
         events = computeEvents(known, seen);
     }
+    // the scan becomes what's known only once its changes applied: a pass that fails (storage busy) is tried again
+    const before = known;
     known = seen;
-    await applyEvents(events);
+    try {
+        await applyEvents(events);
+    } catch (e) {
+        known = before;
+        throw e;
+    }
     const changed = !!(events.changed.length || events.added.length || events.removed.length);
     if (changed) await persistState();
     return changed ? undefined : seen;
@@ -1613,19 +1673,36 @@ async function pollNow(): Promise<void> {
         const dataChanged = await pollTweakData();
         const tData = Date.now() - td0;
         lastPollError = "";
+        pollRetryMs = 0;
         if (settingsChanged || !cleanSeen || dataChanged) quietPolls = 0;
         else quietPolls++;
         perf.poll(Date.now() - t0, { settings: tSettings, files: tFiles, tweakData: tData, fileCount: known.size });
     } catch (e: any) {
-        if (e?.name === "NotAllowedError" || e?.name === "SecurityError") {
-            pause(`Folder sync paused: lost access to "${displayPath}" — open the Editor and click the folder button to re-grant`);
-        } else {
-            const msg = String(e?.message || e);
-            // the same failure repeats every poll; report it once
-            if (msg !== lastPollError) syncLog().warn(`Folder sync: scanning "${displayPath}" failed: ${msg}`);
-            lastPollError = msg;
-        }
+        pollFailed(e, "scanning");
     }
+}
+
+/** the wait before a poll that failed runs again (the watcher reports a change once), in ms */
+let pollRetryMs = 0;
+let pollRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** a poll or watcher batch failed: lost access pauses; anything else (a read that failed) is logged once and polled again */
+function pollFailed(e: any, what: string): void {
+    if (e?.name === "NotAllowedError" || e?.name === "SecurityError") {
+        pause(`Folder sync paused: lost access to "${displayPath}" — open the Editor and click the folder button to re-grant`);
+        return;
+    }
+    const msg = String(e?.message || e);
+    // the same failure repeats every poll; report it once
+    if (msg !== lastPollError) syncLog().warn(`Folder sync: ${what} "${displayPath}" failed: ${msg}`);
+    lastPollError = msg;
+    // what it couldn't read is neither applied nor taken as gone: poll again (the watcher won't report it twice)
+    if (observerMode === "none" || pollRetryTimer) return;
+    pollRetryMs = Math.min(Math.max(pollRetryMs * 2, 1000), 60_000);
+    pollRetryTimer = setTimeout(() => {
+        pollRetryTimer = null;
+        void pollOnce();
+    }, pollRetryMs);
 }
 
 // ---- FileSystemObserver (Chrome 133+): OS-level watching with zero idle polling ----
@@ -1726,6 +1803,7 @@ async function processObserverBatch(): Promise<void> {
                 return;
             }
             const changed: string[] = [];
+            const before = new Map(known);
             for (const { path, sig } of entries) {
                 if (sig && !sameSig(known.get(path), sig)) {
                     known.set(path, sig);
@@ -1734,7 +1812,17 @@ async function processObserverBatch(): Promise<void> {
             }
             if (changed.length) {
                 anyExternal = true;
-                await applyEvents({ changed, added: [], removed: [] });
+                try {
+                    await applyEvents({ changed, added: [], removed: [] });
+                } catch (e) {
+                    // not applied: the next poll sees these files changed again
+                    for (const path of changed) {
+                        const was = before.get(path);
+                        if (was) known.set(path, was);
+                        else known.delete(path);
+                    }
+                    throw e;
+                }
                 await persistState();
             }
             tFiles = Date.now() - tf0;
@@ -1753,15 +1841,10 @@ async function processObserverBatch(): Promise<void> {
             tData = Date.now() - td0;
         }
         lastPollError = "";
+        pollRetryMs = 0;
         if (anyExternal) perf.poll(Date.now() - t0, { settings: tSettings, files: tFiles, tweakData: tData, fileCount: modifiedFiles.length || known.size });
     } catch (e: any) {
-        if (e?.name === "NotAllowedError" || e?.name === "SecurityError") {
-            pause(`Folder sync paused: lost access to "${displayPath}" — open the Editor and click the folder button to re-grant`);
-        } else {
-            const msg = String(e?.message || e);
-            if (msg !== lastPollError) syncLog().warn(`Folder sync: watching "${displayPath}" failed: ${msg}`);
-            lastPollError = msg;
-        }
+        pollFailed(e, "watching");
     }
 }
 
@@ -2109,6 +2192,9 @@ export function halt(): void {
     if (dataTimer) clearTimeout(dataTimer);
     dataTimer = null;
     pendingDataScripts = null;
+    if (pollRetryTimer) clearTimeout(pollRetryTimer);
+    pollRetryTimer = null;
+    pollRetryMs = 0;
     stopKeepAlive();
 }
 
@@ -2143,8 +2229,8 @@ export function getStatus(): FolderSyncStatus {
     return { active: !!dirHandle, path: displayPath, paused: !dirHandle && paused, activity: dirHandle ? activity : "idle" };
 }
 
-/** On background start: reconnect silently if the grant is still valid. */
-export function initFromStorage(): Promise<void> {
+/** On background start: reconnect silently if the grant is still valid. Storage that can't be read yet is tried again a few times. */
+export function initFromStorage(attempt = 0): Promise<void> {
     return serial(async () => {
         const handle = await loadSavedHandle();
         if (!handle) return;
@@ -2157,6 +2243,7 @@ export function initFromStorage(): Promise<void> {
             await whileBusy(() => startWork(handle, {}), "folderSync:start");
         } catch (e: any) {
             pause(`Folder sync could not resume "${displayPath}": ${e?.message || e}`);
+            if (e?.name === "StorageUnavailableError" && attempt < 5) setTimeout(() => void (!dirHandle && initFromStorage(attempt + 1)), 2000 * 2 ** attempt);
         }
     });
 }

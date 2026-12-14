@@ -41,7 +41,7 @@ export function setDataFilesSnapshot(byId: { [id: string]: DataFile }): void {
     loaded = true;
 }
 
-/** chrome.storage.local.get by callback or promise, whichever the API (or a test's mock) answers with */
+/** chrome.storage.local.get by callback or promise, whichever the API (or a test's mock) answers with; a failed read answers {} (for reads whose absence is harmless) */
 export function localGet(keys: string | string[] | null): Promise<Record<string, any>> {
     if (!(globalThis as any).chrome?.storage?.local) return Promise.resolve({});
     return new Promise((resolve) => {
@@ -57,9 +57,55 @@ export function localGet(keys: string | string[] | null): Promise<Record<string,
     });
 }
 
+/** chrome.storage.local couldn't be read: nothing is known about what it holds (not the same as nothing stored) */
+export class StorageUnavailableError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "StorageUnavailableError";
+    }
+}
+
+function localGetOnce(keys: string | string[] | null): Promise<Record<string, any>> {
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (d: any, error?: unknown) => {
+            if (settled) return;
+            settled = true;
+            const err = error ?? chrome.runtime?.lastError;
+            if (err || !d || typeof d !== "object") reject(new StorageUnavailableError(`chrome.storage.local read failed: ${(err as any)?.message ?? err ?? "no answer"}`));
+            else resolve(d);
+        };
+        try {
+            const ret: any = chrome.storage.local.get(keys as any, (d: any) => finish(d));
+            if (ret && typeof ret.then === "function") void ret.then((d: any) => finish(d), (e: unknown) => finish(undefined, e ?? "rejected"));
+        } catch (e) {
+            finish(undefined, e);
+        }
+    });
+}
+
+/**
+ * chrome.storage.local.get for a read whose result decides what to write or
+ * delete: a failed read (retried twice) rejects with a
+ * {@link StorageUnavailableError} instead of answering {} — an empty answer
+ * would look like "nothing stored", and the write after it would drop what
+ * is.
+ */
+export async function localRead(keys: string | string[] | null): Promise<Record<string, any>> {
+    if (!(globalThis as any).chrome?.storage?.local) return {};
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return await localGetOnce(keys);
+        } catch (e) {
+            if (attempt >= 2) throw e;
+            await new Promise((r) => setTimeout(r, 50 * 4 ** attempt));
+        }
+    }
+}
+
 /** read the store into the snapshot */
 export async function loadDataFiles(): Promise<DataFileSource[]> {
-    const got = await localGet([DATA_FILES_KEY]);
+    const got = await localRead([DATA_FILES_KEY]);
     setDataFilesSnapshot(got[DATA_FILES_KEY] || {});
     return snapshot;
 }
