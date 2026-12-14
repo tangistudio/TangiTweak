@@ -762,7 +762,13 @@ export function commitWorkspace(change: WorkspaceChange): Promise<Script[]> {
         // downloads go before the write queue (a switch doesn't wait on the network)
         const known = (await readList()).byId;
         const manifests = data.filter((d) => /(^|\/)package\.json$/i.test(d.path));
-        if (scripts.length || manifests.length) await ensurePackages(scripts.map((p) => ({ name: p.name ?? known[p.id]?.meta.name ?? "Untitled script", code: p.code })), { retry: true, ...(manifests.length ? { data: manifests.map(({ path, text }) => ({ path, text })) } : {}) });
+        // a package.json's dependencies are imported by its bundle: the scripts in its folder, stored or in the change
+        const importing = new Map(scripts.map((p) => [p.id, { name: p.name ?? known[p.id]?.meta.name ?? "Untitled script", code: p.code }]));
+        for (const m of manifests) {
+            const root = m.path.slice(0, -"package.json".length).toLowerCase();
+            for (const s of Object.values(known)) if (!importing.has(s.id) && s.meta.name.toLowerCase().startsWith(root)) importing.set(s.id, { name: s.meta.name, code: s.code });
+        }
+        if (importing.size || manifests.length) await ensurePackages([...importing.values()], { retry: true, ...(manifests.length ? { data: manifests.map(({ path, text }) => ({ path, text })) } : {}) });
         return oneStoreWrite(() => commitWorkspaceNow(change));
     }, "scriptStore:commit");
 }
