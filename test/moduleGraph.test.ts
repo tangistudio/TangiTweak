@@ -238,7 +238,6 @@ describe("compileHost analyze cache priming & partial analyze", () => {
             packagesSig: () => "",
         }));
         vi.doMock("../src/background/engine/stores", () => ({
-            SW_EPOCH: "e1",
             storeOwner: {
                 init: async () => ({}),
                 subscribe: () => () => {},
@@ -354,7 +353,6 @@ describe("compileHost analyze cache priming & partial analyze", () => {
             packagesSig: () => "",
         }));
         vi.doMock("../src/background/engine/stores", () => ({
-            SW_EPOCH: "e1",
             storeOwner: { init: async () => ({}), subscribe: () => () => {} },
         }));
         vi.doMock("../src/background/engine/logs", () => ({ log: () => {} }));

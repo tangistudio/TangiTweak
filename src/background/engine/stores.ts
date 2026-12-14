@@ -13,7 +13,8 @@ import { localGet } from "./dataFiles";
 import * as snapshots from "./snapshots";
 import { getScriptStoreWarnings, log, retainScriptStoreWarnings, setScriptStoreWarnings } from "./logs";
 import { watchStoreSizes } from "./storeWarnings";
-import { scriptStorageAll, scriptStorageKeys, scriptStorageSet, scriptStorageDelete, getScript, listScripts } from "./scriptStore";
+import { scriptStorageAll, scriptStorageKeys, scriptStorageSet, scriptStorageDelete } from "./tweakStorage";
+import { getScript, listScripts } from "./scriptLookup";
 import { backgroundFetch } from "./ttFetch";
 import { ensureDataFiles } from "./dataFiles";
 import { bundleOf, dataReader } from "../../shared/tweakBundle";
@@ -33,7 +34,6 @@ let storeCapRead: Promise<void> | undefined;
 const readStoreCap = (): Promise<void> => (storeCapRead ??= localGet(STORE_CAP_KEY).then((d) => setStoreCap(d[STORE_CAP_KEY])));
 
 export const storeOwner = new StoreOwner({
-    // lambdas: scriptStore is part of an import cycle
     storageAll: (s) => scriptStorageAll(s),
     storageKeys: (s) => scriptStorageKeys(s),
     storageSet: (s, k, v) => scriptStorageSet(s, k, v, true),
@@ -195,9 +195,6 @@ export async function prepareStores(scriptIds: string[]): Promise<void> {
 }
 
 // ---- the L1 link to the sandbox ----
-
-/** a random id per background start: the sandbox re-syncs its stores when it changes */
-export const SW_EPOCH = Math.random().toString(36).slice(2, 10);
 
 const l1 = new Endpoint((msg) => sandboxLink().wire(msg));
 storeOwner.attach(l1, { all: true });

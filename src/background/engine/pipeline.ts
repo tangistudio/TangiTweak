@@ -13,19 +13,24 @@ import { IS_FIREFOX, onHelperActiveChange, helperActive, strategyUnavailable } f
 import type { HeaderChanges } from "./strategies/types";
 import type { Script } from "./scriptStore";
 import {
-    listScripts, getScript, onScriptsChanged, saveScript, saveScriptChecked, deleteScript, setEnabled, newId, scriptStorageGet, scriptStorageSet, loadAllParamValues, getParamValues, setParamValue, setParamFromCode, loadScriptLayers, setScriptLayer,
-    listDataFiles, getDataFile, saveDataFile, saveDataFileChecked, deleteDataFile, listFolders, createFolder, renameFolder, deleteFolder,
+    listScripts,
+    getScript,
+    onScriptsChanged,
+    scriptStorageGet,
+    scriptStorageSet,
+    loadAllParamValues,
+    getParamValues,
+    setParamValue,
+    setParamFromCode,
+    setScriptLayer,
 } from "./scriptStore";
 import { dataFilesSnapshot, ensureDataFiles, loadDataFiles } from "./dataFiles";
-import { analyzePackage, applyPending, checkPackages, dismissPending, forgetPackage, installPackage, listPackages, offerPackage, rollbackPackage, setAutoUpdate, upgradePackage } from "./packages";
-import { resolveWorkspaceIcons } from "../../shared/packageModel";
-import { bundleOf, dataReader, scriptRoles } from "../../shared/tweakBundle";
-import { layerOf } from "../../shared/packageMetadata";
-import { loadPackages, packagesSig, packagesSnapshot, requestPackages } from "./packageImports";
+import { scriptRoles } from "../../shared/tweakBundle";
+import { loadPackages, packagesSig, packagesSnapshot } from "./packageImports";
 import { dlog, dlogLevel, logger, senderTags } from "../../shared/debugLog";
 import { isThenable, moduleSideEffectProblems, rulesProblems, siteProblems, toastEveryProblems } from "../../shared/compile";
 import "../../shared/transpile";
-import { log, noteRan, getScriptErrors, getScriptTypeErrors, getScriptRuleErrors, getScriptRouteWarnings, getScriptStoreWarnings, setScriptRouteWarnings, bodyObservedSince, bodySkipSince, noteBodySkip } from "./logs";
+import { log, noteRan, setScriptRouteWarnings, bodyObservedSince, bodySkipSince, noteBodySkip } from "./logs";
 import { bypassed } from "./bypass";
 import { prepareStores, storeOwner } from "./stores";
 import { missedLine } from "../../shared/netTypes";
@@ -33,13 +38,12 @@ import { binaryOptedOut, debuggerMissedLine, frameHasHook as pingHook, isLoopbac
 import { perf } from "../perfMonitor";
 import { resolveParamValues } from "../../shared/scriptDef";
 import { autoLayerLabel, isLayer } from "../../shared/route";
-import { effectiveStrategy, indexRoutes, isDebuggerSafeOverlay, isNetKind, isShadowOverlay, isSiteRoute, pageWorld, routeLabel, routeMatches, routeMayMatch, takesBinary, type RouteMeta, type Strategy } from "../../shared/route";
+import { effectiveStrategy, indexRoutes, isDebuggerSafeOverlay, isNetKind, isShadowOverlay, pageWorld, routeLabel, routeMatches, routeMayMatch, takesBinary, type RouteMeta, type Strategy } from "../../shared/route";
 import { originMatchAny } from "../../shared/matcher";
 import { SiteRulesManager } from "./siteRules";
 import { analyzeScripts, type Analyzed } from "../compileHost";
 import { scriptGraph, type ScriptGraph } from "../../shared/moduleGraph";
 import { withScriptSwitch, type ScriptSwitches } from "../../shared/tweakData";
-import { ownsAny } from "./strategies/strategyScripts";
 import { recordNetBody } from "../network";
 import { netRouteRefs, reportSkipped, setSkipRoutes, stackFor } from "./skipped";
 import { correlator } from "./requestCorrelator";
@@ -51,7 +55,9 @@ import { getTextTypes, setTextTypes } from "../../shared/bodyKind";
 import { packBytes, unpackBytes } from "../../shared/bytesPack";
 import type { RequestBody } from "../../shared/requestBody";
 import { bridgeLinks, hasBridgeLink, pushBundleUpdate, type BridgeLink } from "./bridgePorts";
-import { importFiles } from "./importFiles";
+import { serveRoutes } from "../messaging/router";
+import { workspaceRoutes } from "../messaging/workspace";
+import { packageRoutes } from "../messaging/packages";
 import { installPages } from "./pages";
 import { pushIsoUpdate, pushPreviewUpdate, revalidateOverlayLinks, setupOverlayLinks, type IsoRun } from "./overlayLinks";
 import { canRunPanes, onUserScriptsStatus, runSiteUnits, syncUserScripts, userScriptsStatus, type IsoScript } from "../userScripts";
@@ -772,54 +778,11 @@ export function createPipeline(
         },
     });
 
+    // the extension pages' requests about what's stored: the workspace and the installed packages (messaging/*)
+    chrome.runtime.onMessage.addListener(serveRoutes({ ...workspaceRoutes, ...packageRoutes }));
     chrome.runtime.onMessage.addListener((msg: any, sender, sendResponse) => {
         // storage that can't be read answers an error: the page says so, rather than wait or take it for "nothing stored"
         const fail = (e: any) => sendResponse({ error: String(e?.message || e) });
-        if (msg && msg.type === "listScripts") {
-            listScripts().then(async (scripts) => {
-                // scripts saved before params existed have no stored
-                // paramDefs — compile them on the fly so the UI can offer ⚙
-                // (with every script: imported param definitions resolve)
-                const missing = scripts.some((s) => s.paramDefs === undefined);
-                const analyzed = missing ? await analyzeScripts(scripts.map((s) => ({ id: s.id, name: s.meta.name, code: s.code, updatedAt: s.updatedAt })), await loadAllParamValues()) : new Map<string, Analyzed>();
-                const [errors, typeErrors, ruleErrors, routeWarnings, storeWarnings, dataFiles, installedPkgs] = await Promise.all([
-                    getScriptErrors(),
-                    getScriptTypeErrors(),
-                    getScriptRuleErrors(),
-                    getScriptRouteWarnings(),
-                    getScriptStoreWarnings(),
-                    listDataFiles(),
-                    listPackages(),
-                ]);
-                const roles = scriptRoles(scripts, dataFiles);
-                const { scriptIcons } = resolveWorkspaceIcons(scripts, dataFiles, installedPkgs);
-                sendResponse(
-                    scripts.map((s) => {
-                        const iconUrl = scriptIcons.get(s.id);
-                        return {
-                            ...s,
-                            ...roles.get(s.id)!,
-                            ...(iconUrl ? { iconUrl } : {}),
-                            paramDefs: s.paramDefs === undefined ? analyzed.get(s.id)?.paramDefs || {} : s.paramDefs,
-                            runtimeError: errors.get(s.id) ?? null,
-                            typeErrors: typeErrors.get(s.id) ?? [],
-                            ruleErrors: ruleErrors.get(s.id) ?? [],
-                            routeWarnings: routeWarnings.get(s.id) ?? [],
-                            storeWarnings: storeWarnings.get(s.id) ?? [],
-                        };
-                    })
-                );
-            }).catch(fail);
-            return true;
-        }
-        // the install page's package downloads: where each URL stands (starting the downloads it needs)
-        if (msg && msg.type === "packageStatus") {
-            requestPackages(Array.isArray(msg.urls) ? msg.urls.map(String) : []).then(
-                (statuses) => sendResponse({ statuses }),
-                (e) => sendResponse({ error: String(e?.message ?? e) })
-            );
-            return true;
-        }
         // the Editor's "user scripts are off" banner
         if (msg && msg.type === "userScriptsStatus") {
             void userScriptsStatus(true).then((status) => sendResponse({ status, scripts: userScriptCount, id: chrome.runtime.id }));
@@ -828,82 +791,6 @@ export function createPipeline(
         // the Editor's welcome page: wait until a just-saved script runs before opening its page
         if (msg && msg.type === "settleScripts") {
             void settle().then(() => sendResponse({}), () => sendResponse({}));
-            return true;
-        }
-        if (msg && msg.type === "saveScript") {
-            // the editor sends the text it loaded (`base`): the store checks it in its write queue
-            saveScriptChecked({ id: msg.id || newId(), code: msg.code, name: msg.name, enabled: msg.enabled }, typeof msg.base === "string" && msg.id ? msg.base : undefined)
-                .then((s) => sendResponse(s))
-                .catch((e) => sendResponse({ error: String(e) }));
-            return true;
-        }
-        // data files and folders (the Editor's explorer); changes notify like
-        // script changes (chrome.storage resDataFiles / resFolders)
-        if (msg && msg.type === "listDataFiles") {
-            listDataFiles().then((files) => sendResponse(files), fail);
-            return true;
-        }
-        if (msg && msg.type === "listFolders") {
-            listFolders().then((folders) => sendResponse(folders), fail);
-            return true;
-        }
-        if (msg && msg.type === "saveDataFile") {
-            // as saveScript: `base` is the text the editor loaded, checked in the store's write queue
-            saveDataFileChecked({ id: msg.id, path: msg.path, text: msg.text }, typeof msg.base === "string" && msg.id ? msg.base : undefined)
-                .then((d) => sendResponse(d))
-                .catch((e) => sendResponse({ error: String(e?.message || e) }));
-            return true;
-        }
-        if (msg && msg.type === "renameDataFile") {
-            saveDataFile({ id: msg.id, path: msg.path })
-                .then((d) => sendResponse(d))
-                .catch((e) => sendResponse({ error: String(e?.message || e) }));
-            return true;
-        }
-        if (msg && msg.type === "deleteDataFile") {
-            deleteDataFile(msg.id).then(() => sendResponse({}), fail);
-            return true;
-        }
-        if (msg && (msg.type === "createFolder" || msg.type === "renameFolder" || msg.type === "deleteFolder")) {
-            const op = msg.type === "createFolder" ? createFolder(msg.path) : msg.type === "renameFolder" ? renameFolder(msg.from, msg.to) : deleteFolder(msg.path);
-            (op as Promise<unknown>)
-                .then((r) => sendResponse(r ?? {}))
-                .catch((e) => sendResponse({ error: String(e?.message || e) }));
-            return true;
-        }
-        if (msg && msg.type === "deleteScript") {
-            deleteScript(msg.id).then(() => sendResponse({}), fail);
-            return true;
-        }
-        // the Editor's Import…: everything picked, as one change
-        if (msg && msg.type === "importFiles") {
-            importFiles(msg.files)
-                .then((r) => sendResponse(r))
-                .catch((e) => sendResponse({ error: String(e?.message || e) }));
-            return true;
-        }
-        if (msg && msg.type === "setEnabled") {
-            setEnabled(msg.id, msg.enabled).then(() => sendResponse({}), (e) => sendResponse({ error: String(e.message ?? e) }));
-            return true;
-        }
-        // packages (install page, Explorer): every reply is the result or {error}
-        const pkgOp: Record<string, () => Promise<unknown>> = {
-            listPackages: () => listPackages(),
-            packageAnalyze: () => analyzePackage(msg.fetched, msg.updateOf),
-            packageInstall: () => installPackage(msg.fetched, { enabled: msg.enabled !== false, autoUpdate: msg.autoUpdate !== false }),
-            packageUpgrade: () => upgradePackage(msg.fetched, { packageId: msg.packageId, autoUpdate: msg.autoUpdate !== false }),
-            packageCheck: () => checkPackages(msg.id),
-            packageOffer: () => offerPackage(msg.id, msg.fetched, !!msg.manual),
-            packageApply: () => applyPending(msg.id),
-            packageDismiss: () => dismissPending(msg.id),
-            packageRollback: () => rollbackPackage(msg.id),
-            packageSetAutoUpdate: () => setAutoUpdate(msg.id, !!msg.on),
-            packageForget: () => forgetPackage(msg.id),
-        };
-        if (msg && Object.prototype.hasOwnProperty.call(pkgOp, msg.type)) {
-            pkgOp[msg.type]()
-                .then((r) => sendResponse(r ?? {}))
-                .catch((e) => sendResponse({ error: String(e?.message || e) }));
             return true;
         }
         if (msg && msg.type === "openTab") {

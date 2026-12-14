@@ -36,7 +36,8 @@
  * @module
  */
 
-import { parseSource } from "./packageSource";
+import { isManifestPath, MANIFEST_FILE, parseSource } from "./packageUrl";
+export { isManifestPath, MANIFEST_FILE };
 import { isLayer, LAYER_ORDER, type Layer } from "./route";
 
 /**
@@ -98,13 +99,8 @@ export interface Manifest extends PackageMetadata {
     dependencies: Record<string, string>;
 }
 
-/** The name of a bundle's manifest file. */
-export const MANIFEST_FILE = "package.json";
 /** The pre-0.40 bundle manifest's file name: bundles that have one instead of a {@link MANIFEST_FILE} no longer load and must be rewritten. */
 export const LEGACY_MANIFEST_FILE = "metadata.json";
-
-/** Whether a `/`-separated path is a {@link MANIFEST_FILE}, at the root or in any folder. */
-export const isManifestPath = (path: string): boolean => path === MANIFEST_FILE || path.endsWith("/" + MANIFEST_FILE);
 
 const VERSION_RE = /^v?\d+(\.\d+){0,2}([-+][0-9A-Za-z.-]+)?$/;
 

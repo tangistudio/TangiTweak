@@ -12,6 +12,9 @@
 import { packBytes, unpackBytes } from "../shared/bytesPack";
 import { watchCall } from "../shared/callWatch";
 
+/** a random id per background start: the sandbox re-syncs its stores when it changes */
+export const SW_EPOCH = Math.random().toString(36).slice(2, 10);
+
 export interface SandboxLink {
     /** one call into the sandbox: its result, or a rejection when the call is lost */
     call(payload: any): Promise<any>;

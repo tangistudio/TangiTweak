@@ -18,12 +18,13 @@ import { withData, type DataFileSource } from "../shared/compile";
 import { defaultMeta, type ResMeta } from "../shared/metaParser";
 import type { ParamTree } from "../shared/scriptDef";
 import { dlogLevel, logger } from "../shared/debugLog";
-import { sandboxLink, serveSandbox } from "./sandboxLink";
+import { SW_EPOCH, sandboxLink, serveSandbox } from "./sandboxLink";
+// the background's end of the sandbox's store link: the scripts the sandbox runs use their stores
+import "./engine/stores";
 import type { ScriptRules } from "../shared/rulesProbe";
 import { dataFilesSig, ensureDataFiles, localGet } from "./engine/dataFiles";
 import { createBundleIndex, dataReader, gateCompiled } from "../shared/tweakBundle";
 import { ensurePackages, loadPackages, packagesSig, packagesSnapshot } from "./engine/packageImports";
-import { SW_EPOCH } from "./engine/stores";
 import { log } from "./engine/logs";
 import { scriptGraph } from "../shared/moduleGraph";
 import { STORAGE_KEYS } from "./storageRegistry";

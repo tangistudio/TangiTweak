@@ -218,6 +218,43 @@ copies that release's binaries (checked against its `SHA256SUMS`) instead of
 rebuilding them; run the workflow by hand with **rebuild_helper** to force a
 rebuild.
 
+## The background's parts
+
+Where things happen in `src/background/`, and the rules between the parts:
+
+| Part | What it owns |
+|---|---|
+| `engine/scriptStore.ts` | The workspace: scripts, data files, folders, switches and layers in `chrome.storage.local`, behind one write queue |
+| `engine/tweakStorage.ts` | Each tweak's own saved data (`tweak.storage`, saved stores) in IndexedDB |
+| `engine/storeOwner.ts`, `engine/stores.ts` | The stores' one owner, and its links to the sandbox and the pages |
+| `compileHost.ts` | Compiling and running scripts in the sandbox |
+| `engine/pipeline.ts` | From what's stored to what runs: the strategies, user-script registrations and the tabs' bundles (the reload loop, hot updates) |
+| `messaging/*` | The extension pages' requests about what's stored (`workspace.ts`, `packages.ts`), answered through `router.ts` |
+| `folderSync.ts` | The synced folder ⇄ the workspace |
+
+- **No import cycles.** `test/importCycles.test.ts` fails on one. When a lower
+  part needs something from a higher one, it gets it injected. For example,
+  `stores.ts` looks scripts up through `engine/scriptLookup.ts`, which the
+  script store registers with, because the script store compiles through the
+  sandbox whose store link `stores.ts` serves.
+- **A read that fails isn't an empty answer.** Read what something is decided
+  from with `localRead` (`engine/dataFiles.ts`): it tries three times, then
+  throws. `localGet` (which answers `{}` on a failure) is only for caches and
+  display. A message route that throws answers `{ error }`, and the page keeps
+  what it shows.
+- **Saves check and write in the same place.** A save downloads its packages
+  and compiles outside the write queue. In the queue it reads what's stored
+  again, checks the Editor's `base` (a stored copy that moved on since is a
+  `conflict`) and writes, compiling again only if something it read changed. A
+  change to several files (a package update, an Import) is one storage write
+  (`commitWorkspace`).
+- **What runs follows what's wanted.** The reload computes the wanted state and
+  applies it. A step that fails is tried again with the latest wanted state,
+  with a backoff from 1 s to a minute: a user-script registration, the
+  `rules` strategy's session rules, the reload itself. A hidden tab that
+  missed an update is marked in `chrome.storage.session`, so it catches up
+  when shown, also after a worker restart.
+
 ## Tweak stores
 
 `tweak.globalStore`, `tweak.pageStore` and `tweak.tabStore` have one owner, in
@@ -232,7 +269,7 @@ Where each piece is kept:
 | What | Where | Written |
 |---|---|---|
 | Saved global stores (`"$store:<name>"`) and `tweak.storage` keys | IndexedDB `tangitweak-stores`, one record per `[scriptId, key]` (`storeDb.ts`) | 500 ms after a change, only that record |
-| Live state of every store, so a suspended worker resumes at the same rev | IndexedDB `tangitweak-snapshots` (`snapshots.ts`) | every 1.5 s: the ops since the last save as one batch; a full copy each minute or once the batches reach half the store's size |
+| Live state of every store, so a suspended worker resumes at the same rev | IndexedDB `tangitweak-snapshots` (`snapshots.ts`) | every 1.5 s, and right before each write of the saved stores above: the ops since the last save as one batch; a full copy each minute or once the batches reach half the store's size |
 | Saved global stores, when folder sync is on | `.tweak/stores/<id>.json` in the tweak's data folder (`folderSync.ts`) | the whole file, on sync |
 | `tweak.siteStore` | a proxy in the page's JavaScript world, for the life of the document (`siteStoreHost.ts`) | not saved |
 
@@ -240,7 +277,29 @@ Before this, a tweak's saved stores were one `chrome.storage.local` value
 (`resStore.<id>`). `chrome.storage` can't change part of a value, so saving
 one store rewrote all of them: in Chromium, 95 ms for a 1 MB store and 480 ms
 for a tweak with five 1 MB stores, against under 5 ms for one IndexedDB
-record. Old `resStore.*` values are no longer read, moved or removed.
+record. On the first start, `engine/tweakStorage.ts` copies the keys of each
+old `resStore.*` value that IndexedDB doesn't have yet, keeps the old values,
+and sets `resStoresCopied`; tweak data waits for that copy (and fails, rather
+than look empty, when it can't be made).
+
+The restart copy (`tangitweak-snapshots`) is never older than the saved
+stores: each saved-store write writes the restart copy first, and a restart
+copy that can't be written is removed. Otherwise a worker stopped between the
+two would restart from the older copy, and its next save would write that over
+the newer one. After a restart from the copy, saved stores behind it are saved
+again.
+
+Every copy of a store applies the same ops the same way
+(`src/shared/storeOps.ts` `applyOps`). The writer (`storeView.ts` `jsonWrite`)
+sends what JSON keeps:
+
+- A write past an array's end sends the holes as their own `null` items:
+  `x.list[3] = 1` on `[]` is four sets, `0`, `1` and `2` to `null` and then
+  `3` to `1`. No copy pads by itself.
+- An assigned object is stored as a copy. `x.a = x.b` makes two objects in
+  every copy, the writer's too.
+- When the owner applies a change differently than it was sent, the writer
+  shows what the owner kept.
 
 Size: a store holds at most the **Store size limit** (Settings → Tweak
 data, `storeCap` in settings.json, 1 to 10 MB, default 1). The owner
