@@ -54,6 +54,7 @@ export const STORAGE_KEYS = {
     SESSION_SCRIPT_RULE_ERRORS: "ttScriptRuleErrors",
     SESSION_SCRIPT_ROUTE_WARNINGS: "ttScriptRouteWarnings",
     SESSION_BADGE_TABS: "badgeTabs",
+    SESSION_PAGES_GIVEN: "ttPagesGiven",
 } as const;
 
 export type LocalUsageBucket =
@@ -112,6 +113,7 @@ export const STORAGE_REGISTRY: readonly StorageKeySpec[] = [
     // Session: runtime state
     { area: "session", match: "exact", key: STORAGE_KEYS.SESSION_SNAPSHOTS_MARK, bucket: "sessionOther", retention: "ephemeral", owner: "engine/snapshots" },
     { area: "session", match: "exact", key: STORAGE_KEYS.SESSION_PAGES, bucket: "sessionOther", retention: "ephemeral", owner: "engine/pages" },
+    { area: "session", match: "exact", key: STORAGE_KEYS.SESSION_PAGES_GIVEN, bucket: "sessionOther", retention: "ephemeral", owner: "engine/pipeline" },
     { area: "session", match: "exact", key: STORAGE_KEYS.SESSION_RULES_STATE, bucket: "sessionOther", retention: "ephemeral", owner: "engine/strategies/rulesStrategy" },
     { area: "session", match: "exact", key: STORAGE_KEYS.SESSION_TOAST_QUEUE, bucket: "sessionOther", retention: "ephemeral", owner: "engine/toastCenter" },
     { area: "session", match: "exact", key: STORAGE_KEYS.SESSION_TOAST_SHOWN, bucket: "sessionOther", retention: "ephemeral", owner: "engine/toastCenter" },

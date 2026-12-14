@@ -57,6 +57,7 @@ import { pushIsoUpdate, pushPreviewUpdate, revalidateOverlayLinks, setupOverlayL
 import { canRunPanes, onUserScriptsStatus, runSiteUnits, syncUserScripts, userScriptsStatus, type IsoScript } from "../userScripts";
 import { debuggerFriendly, debuggerOverlaysProblem, debuggerPanesProblem, userScriptsProblem, type UserScriptsStatus } from "../../shared/userScriptsStatus";
 import { contentHash } from "../../shared/folderSync";
+import { STORAGE_KEYS } from "../storageRegistry";
 import { reactChunkSource } from "../reactChunk";
 import { createSchedules } from "./schedules";
 import { sandboxRunner } from "./scheduleRunners";
@@ -1276,6 +1277,27 @@ export function createPipeline(
     const onTabGone = (tabId: number) => void staleTabs.delete(tabId);
     chrome.tabs?.onActivated?.addListener(onTabActivated);
     chrome.tabs?.onRemoved?.addListener(onTabGone);
+    /**
+     * What open pages were last given, kept across service worker restarts: a
+     * change the worker's first reload finds (a tweak turned off by the message
+     * that woke it) reaches them too, as the boot reload pushes nothing.
+     * null: nothing changed (or nothing was given yet this browser session).
+     */
+    async function pagesChangedSinceRestart(next: ReloadSignatures, isBoot: boolean): Promise<{ stopped: boolean } | null> {
+        const area = (globalThis as any).chrome?.storage?.session;
+        if (!area) return null;
+        const KEY = STORAGE_KEYS.SESSION_PAGES_GIVEN;
+        const ids = [...next.pageScripts.keys()];
+        const sig = contentHash(JSON.stringify([next.pageGlobalSig, [...next.pageScripts], [...next.isoSigs]]));
+        let changed: { stopped: boolean } | null = null;
+        if (isBoot) {
+            const last = await new Promise<{ sig?: string; ids?: string[] } | undefined>((r) => area.get(KEY, (d: any) => (void chrome.runtime?.lastError, r(d?.[KEY]))));
+            if (last?.sig && last.sig !== sig) changed = { stopped: (last.ids ?? []).some((id) => !next.pageScripts.has(id)) };
+        }
+        area.set({ [KEY]: { sig, ids } }, () => void chrome.runtime?.lastError);
+        return changed;
+    }
+
     async function reloadNow(seq: number): Promise<void> {
         // every line of this pass carries op=reload#seq, so a report shows what one reload did
         const L = logger("pipeline", { op: `reload#${seq}` });
@@ -1368,6 +1390,7 @@ export function createPipeline(
         const { isBoot, rulesChanged, siteRulesChanged, userScriptsChanged, changedIsoIds, pageFacingChanged, stopped, broadcastAll, allFrames, affectedPatterns } =
             planReloadDiff(prevReload, nextReload);
         prevReload = appliedSignatures = nextReload;
+        const sinceRestart = await pagesChangedSinceRestart(nextReload, isBoot);
 
         L.debug("reload", { total: scripts.length, enabled: scripts.filter((x) => x.enabled).map((x) => x.meta.name) });
         const t2 = performance.now();
@@ -1410,13 +1433,13 @@ export function createPipeline(
 
         // HOT RELOAD: push the new bundle only to tabs/frames whose URL matches the changed scripts
         // (on boot, startup bootstrapping waits for pipeline.ready and fetches fresh bundles).
-        if (pageFacingChanged && !isBoot) {
+        if ((pageFacingChanged && !isBoot) || sinceRestart) {
             pushHotUpdate(
                 scripts.filter((x) => x.enabled).map((x) => ({ s: x.id, codeHash: codeHashes.get(x.id)! })),
-                broadcastAll,
-                allFrames,
+                broadcastAll || !!sinceRestart,
+                allFrames || !!sinceRestart,
                 affectedPatterns,
-                stopped
+                stopped || !!sinceRestart?.stopped
             );
         }
         // The editor previews code even when its tweak is off.

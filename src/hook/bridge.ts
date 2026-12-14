@@ -307,11 +307,14 @@ import { createToastPaneHost, viewportSurfaceCss } from "./surfaceHost";
         syncOverlays(window === top ? resp.overlays || [] : [], hot);
         // content scripts can't eval: isolated code runs in user-script worlds; this frame only relays the overlay's calls
         const previous = isoScripts;
+        const wasOff = isoOff;
         isoScripts = new Set(((resp.isoHandlers || []) as { scriptId: string }[]).map((h) => h.scriptId));
         isoOff = typeof resp.isoOff === "string" ? resp.isoOff : null;
         if (hot && !isoOff) {
-            wakeIso();
-            const added = [...isoScripts].filter((s) => !previous.has(s));
+            // the scripts dropped too: turned off, their code (without a link since the worker restarted) learns it loading again
+            wakeIso([...new Set([...previous, ...isoScripts])]);
+            // user scripts just allowed: none of them runs here yet
+            const added = wasOff ? [...isoScripts] : [...isoScripts].filter((s) => !previous.has(s));
             if (added.length) void l2up("iso.ensure").then((ep) => ep.call("iso.ensure", { scriptIds: added, url: location.href })).catch(() => {});
         }
     }
@@ -526,9 +529,9 @@ import { createToastPaneHost, viewportSurfaceCss } from "./surfaceHost";
     }
 
     /** onPage code whose link to the extension closed (the service worker restarted) loads again: a save reaches it only over that link */
-    function wakeIso(): void {
+    function wakeIso(scriptIds: string[]): void {
         try {
-            window.postMessage({ source: MAIN_SOURCE, kind: "iso.wake", scriptIds: [...isoScripts] }, "/");
+            window.postMessage({ source: MAIN_SOURCE, kind: "iso.wake", scriptIds }, "/");
         } catch {}
     }
 

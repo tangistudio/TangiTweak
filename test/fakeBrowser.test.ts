@@ -177,4 +177,33 @@ describe("fake browser: onPage switched off and on", () => {
         expect(tab.eval(`window.__sameDocument`)).toBe(true);
         expect(b.errors).toEqual([]);
     });
+
+    it("switched off after the worker stopped, it still stops", async () => {
+        const { b, send, idle } = await launch({ userScripts: "on" });
+        await saveTweak(send, "s_iso", "iso", `import { tweak } from "tangitweak"; tweak.onPage({ url: "${ORIGIN}/badge*", when: "document_start" }, (ctx) => { const el = document.documentElement; el.dataset.iso = String(Number(el.dataset.iso || 0) + 1); ctx.signal.addEventListener("abort", () => { el.dataset.isoOff = String(Number(el.dataset.isoOff || 0) + 1); }); });`);
+        await idle();
+        const tab = await b.openTab(`${ORIGIN}/badge`);
+        await waitFor(() => dataset(tab), (d) => d.iso === "1");
+        b.stopWorker();
+        await send({ type: "setEnabled", id: "s_iso", enabled: false });
+        await idle();
+        expect((await waitFor(() => dataset(tab), (d) => d.isoOff === "1")).isoOff).toBe("1");
+        expect(b.errors).toEqual([]);
+    });
+
+    it("user scripts allowed after a page loaded: its onPage code starts there", async () => {
+        const { b, send, idle } = await launch({ userScripts: "no-permission" });
+        await saveTweak(send, "s_iso", "iso", `import { tweak } from "tangitweak"; tweak.onPage({ url: "${ORIGIN}/badge*", when: "document_start" }, () => { const el = document.documentElement; el.dataset.iso = String(Number(el.dataset.iso || 0) + 1); });`);
+        await idle();
+        const tab = await b.openTab(`${ORIGIN}/badge`);
+        await new Promise((r) => setTimeout(r, 100));
+        expect(dataset(tab).iso).toBeUndefined();
+        tab.eval(`window.__sameDocument = true`);
+        b.grantUserScripts();
+        await idle();
+        const d = await waitFor(() => dataset(tab), (d) => d.iso === "1");
+        expect(d.iso).toBe("1");
+        expect(tab.eval(`window.__sameDocument`)).toBe(true);
+        expect(b.errors).toEqual([]);
+    });
 });
