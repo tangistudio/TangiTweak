@@ -1150,15 +1150,17 @@ async function applyDiskData(path: string, text: string | null): Promise<boolean
 }
 
 /**
- * A data file whose tweak is gone from the extension while its scripts are
- * still synced on disk: deleted here, not on disk (an external delete takes
- * the script files; package.json and the data folder may stay)
+ * A data file whose tweak was deleted in the extension while its script files
+ * are still on disk: a file synced for a script that no longer exists, not
+ * removed yet. A file deleted on disk is already forgotten (`owned`), and the
+ * tweak's other files (a multi-file tweak's lib.ts, still a script) say nothing
+ * about where its entry was deleted.
  */
-function deletedHereStillOnDisk(path: string): boolean {
+function deletedHereStillOnDisk(path: string, liveIds: ReadonlySet<string>): boolean {
     const at = path.indexOf(`${dataFolder}/`);
     if (at <= 0) return false;
     const root = path.slice(0, at);
-    for (const k of known.keys()) if (k.startsWith(root) && /\.(m?[jt]sx?|cjs)$/.test(k) && !k.startsWith(`${root}${dataFolder}/`)) return true;
+    for (const [id, rec] of owned) if (!liveIds.has(id) && rec.file.startsWith(root) && !rec.file.startsWith(`${root}${dataFolder}/`)) return true;
     return false;
 }
 
@@ -1178,6 +1180,7 @@ async function pollTweakData(paths?: readonly string[]): Promise<boolean> {
     let applied = false;
     let sigsChanged = false;
     let endBusy: (() => void) | undefined;
+    let liveIds: Set<string> | undefined;
     try {
         for (const [path, sig] of seen) {
             if (sameSig(dataSigs.get(path), sig)) continue;
@@ -1212,7 +1215,7 @@ async function pollTweakData(paths?: readonly string[]): Promise<boolean> {
             if (paths && !targetFor(path)) continue;
             // A tweak deleted in the extension whose files are still on disk: the export removes its data
             // files once the reconcile runs. Forgotten here (as an external delete's are), they'd stay.
-            if (!targetFor(path) && deletedHereStillOnDisk(path)) continue;
+            if (!targetFor(path) && deletedHereStillOnDisk(path, (liveIds ??= new Set((await listScripts()).map((x) => x.id))))) continue;
             dataSigs.delete(path);
             dataHashes.delete(path);
             dataBroken.delete(path);

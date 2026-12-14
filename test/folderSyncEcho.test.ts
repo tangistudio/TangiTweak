@@ -122,6 +122,20 @@ describe("folder sync: received changes are not echoed back", () => {
         await sync.stop();
     });
 
+    it("an external delete of a multi-file tweak's entry keeps its data folder", async () => {
+        put("m/package.json", bundlePkg("m"));
+        put("m/index.ts", `${PARAMS}\nimport { x } from "./lib";\nconsole.log(x);`);
+        put("m/lib.ts", "export const x = 1;");
+        const sync = await setup();
+        expect(files.has("m/.tweak/settings.json")).toBe(true);
+        files.delete("m/index.ts");
+        await settled(sync);
+        expect(await names()).toEqual(["m/lib", "p/index", "w/index"]);
+        expect(files.has("m/.tweak/settings.json")).toBe(true);
+        expect(ops).toEqual([]);
+        await sync.stop();
+    });
+
     it("a tweak deleted here takes its data folder along, also when a poll comes first", async () => {
         const sync = await setup();
         expect(files.has("w/.tweak/settings.json")).toBe(true);
