@@ -41,6 +41,38 @@ beforeEach(() => {
 });
 
 describe("installed packages", () => {
+    it("an update whose storage write fails leaves the old version: its files, data files and record", async () => {
+        const v1 = await fetched(files(entry("*://a.com/*")));
+        const pkg = await pk.installPackage(v1, { enabled: true, autoUpdate: true });
+        const v2 = await fetched({ ...files(entry("*://a.com/*"), "export const tint = (n: number) => n * 2;\n", { version: "1.1.0" }), "cfg.json": '{"n": 2}' });
+        const c = (globalThis as any).chrome;
+        const set = c.storage.local.set;
+        // the disk fills up as the new lib.ts is written
+        c.storage.local.set = (o: any, cb?: any) => {
+            if (!Object.values(o.resScripts ?? {}).some((s: any) => s.code.includes("n * 2"))) return set(o, cb);
+            c.runtime.lastError = { message: "QUOTA_BYTES quota exceeded" };
+            try {
+                cb?.();
+            } finally {
+                c.runtime.lastError = undefined;
+            }
+        };
+        try {
+            await expect(pk.upgradePackage(v2, { packageId: pkg.id, autoUpdate: true })).rejects.toThrow(/quota/);
+        } finally {
+            c.storage.local.set = set;
+        }
+        expect((await ss.listScripts()).find((s) => s.meta.name === "dark/lib")!.code).toBe(LIB);
+        const data = Object.fromEntries((await ss.listDataFiles()).map((d) => [d.path, d.text]));
+        expect(data["dark/cfg.json"]).toBe('{"n": 1}');
+        expect(JSON.parse(data["dark/package.json"]).version).toBe("1.0.0");
+        expect((await pk.listPackages())[pkg.id].metadata.version).toBe("1.0.0");
+        // and it goes through once it can
+        const up = await pk.upgradePackage(v2, { packageId: pkg.id, autoUpdate: true });
+        expect(up.metadata.version).toBe("1.1.0");
+        expect(Object.fromEntries((await ss.listDataFiles()).map((d) => [d.path, d.text]))["dark/cfg.json"]).toBe('{"n": 2}');
+    });
+
     it("installs a package into its folder, then applies a same-powers update by itself", async () => {
         const v1 = await fetched(files(entry("*://a.com/*")));
         const a = await pk.analyzePackage(v1);

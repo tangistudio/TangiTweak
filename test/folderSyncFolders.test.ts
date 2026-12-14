@@ -363,10 +363,38 @@ describe("folder sync: folders and data files", () => {
         });
         expect(r).toEqual({ failed: [] });
         expect(changes).toBe(1);
-        expect(phases()).toEqual(["saving", "compiling", null]);
+        expect(phases()).toEqual(["compiling", null]);
         expect(await folders()).toEqual(["app", "empty"]);
         const a = (await s.listScripts()).find((x) => x.id === "a")!;
         expect(a.error).toBeNull();
         expect(a.paramDefs?.max.default).toBe(7);
+    });
+
+    it("Import leaves out (and reports) an invalid data file or folder, and saves the rest in one write", async () => {
+        await import("../src/shared/transpile");
+        const s = await ss();
+        const { importFiles } = await import("../src/background/engine/importFiles");
+        const set = chrome.storage.local.set;
+        let writes = 0;
+        (chrome.storage.local as any).set = (o: any, cb?: any) => ((writes += "resScripts" in o ? 1 : 0), (set as any)(o, cb));
+        try {
+            const r = await importFiles({
+                folders: ["ok", "bad:name"],
+                dataFiles: [
+                    { path: "ok/v.json", text: "{}" },
+                    { path: "ok/../x.json", text: "{}" },
+                ],
+                scripts: [{ id: "k", name: "ok/index", code: "export const k = 1;" }],
+                deletes: [],
+            });
+            expect(r.failed).toHaveLength(2);
+            expect(r.failed.join("\n")).toMatch(/bad:name/);
+            expect(r.failed.join("\n")).toMatch(/x\.json/);
+        } finally {
+            (chrome.storage.local as any).set = set;
+        }
+        expect(writes).toBe(1);
+        expect((await s.listDataFiles()).map((d) => d.path)).toContain("ok/v.json");
+        expect((await s.listScripts()).map((x) => x.meta.name)).toContain("ok/index");
     });
 });

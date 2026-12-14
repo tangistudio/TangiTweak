@@ -1,4 +1,4 @@
-import { createFolder, deleteDataFile, deleteScript, holdingChanges, saveDataFile, saveScriptsBatch } from "./scriptStore";
+import { commitWorkspace, holdingChanges, newDataFileId } from "./scriptStore";
 import { progressReporter } from "./progress";
 import { whileBusy } from "./busy";
 
@@ -15,36 +15,28 @@ export interface ImportRequest {
 }
 
 /**
- * Import files as one change: folders and data files first, then every
- * script compiled together (against them), then the deletions; the store
- * announces it once, so open tabs only get the finished state. Reports
- * its steps to the Editor. Resolves with what failed (the rest applies).
+ * Import files as one change: folders, data files, scripts (compiled
+ * together, against the data files) and deletions in one storage write, so
+ * a failure part-way leaves none of it; the store announces it once, so
+ * open tabs only get the finished state. Reports its steps to the Editor.
+ * An invalid folder or data file is left out: resolves with those (the
+ * rest applies).
  */
 export async function importFiles(req: ImportRequest): Promise<{ failed: string[] }> {
     return whileBusy(async () => {
         const progress = progressReporter("import");
         const failed: string[] = [];
-        const why = (e: any) => String(e?.message || e);
         try {
             await holdingChanges(async () => {
-                const total = req.folders.length + req.dataFiles.length;
-                let done = 0;
-                for (const f of req.folders) {
-                    progress.step("saving", done++, total);
-                    await createFolder(f).catch((e) => failed.push(why(e)));
-                }
-                for (const d of req.dataFiles) {
-                    progress.step("saving", done++, total);
-                    await saveDataFile(d).catch((e) => failed.push(why(e)));
-                }
-                if (total) progress.step("saving", total, total);
-                if (req.scripts.length) {
-                    progress.step("compiling", 0, req.scripts.length);
-                    await saveScriptsBatch(req.scripts);
-                }
-                for (const f of req.deletes) {
-                    await (f.kind === "script" ? deleteScript(f.id) : deleteDataFile(f.id)).catch((e) => failed.push(`can't delete "${f.path}": ${why(e)}`));
-                }
+                progress.step("compiling", 0, req.scripts.length + req.dataFiles.length);
+                await commitWorkspace({
+                    folders: req.folders,
+                    data: req.dataFiles.map((d) => ({ id: d.id || newDataFileId(), path: d.path, text: d.text })),
+                    scripts: req.scripts,
+                    deleteScripts: req.deletes.filter((f) => f.kind === "script").map((f) => f.id),
+                    deleteData: req.deletes.filter((f) => f.kind === "data").map((f) => f.id),
+                    onInvalid: (why) => failed.push(why),
+                });
             });
         } finally {
             progress.end();

@@ -729,6 +729,166 @@ export function deleteDataFile(id: string): Promise<void> {
     });
 }
 
+/** scripts, data files and a folder changed together (a package's files), and what else is written with them */
+export interface WorkspaceChange {
+    /** (explicit) folders added, empty ones included */
+    folders?: string[];
+    /** data files written: a new id adds one */
+    data?: { id: string; path: string; text: string }[];
+    /** scripts written: a new id adds one */
+    scripts?: ScriptPartial[];
+    deleteScripts?: string[];
+    deleteData?: string[];
+    /** read in the write queue, written with the same storage write: e.g. the package record */
+    extra?: () => Promise<Record<string, any>>;
+    /** given: an invalid data file (path, size, clash) is left out and reported here, instead of failing the change */
+    onInvalid?: (why: string) => void;
+}
+
+/**
+ * Write a {@link WorkspaceChange} as one storage write: every script, data
+ * file, folder and `extra` key lands, or (the write fails) none does. The
+ * scripts and the scripts importing what changed compile against the new
+ * state first. Throws on an invalid data file (path, size, clash) unless
+ * `onInvalid` takes it; an invalid folder is left out (and reported there).
+ */
+export function commitWorkspace(change: WorkspaceChange): Promise<Script[]> {
+    return whileBusy(async () => {
+        const scripts = change.scripts ?? [];
+        const data = change.data ?? [];
+        // downloads go before the write queue (a switch doesn't wait on the network)
+        const known = (await readList()).byId;
+        const manifests = data.filter((d) => /(^|\/)package\.json$/i.test(d.path));
+        if (scripts.length || manifests.length) await ensurePackages(scripts.map((p) => ({ name: p.name ?? known[p.id]?.meta.name ?? "Untitled script", code: p.code })), { retry: true, ...(manifests.length ? { data: manifests.map(({ path, text }) => ({ path, text })) } : {}) });
+        return oneStoreWrite(() => commitWorkspaceNow(change));
+    }, "scriptStore:commit");
+}
+
+async function commitWorkspaceNow(change: WorkspaceChange): Promise<Script[]> {
+    const obj = await storageGet([STORE_KEY, ORDER_KEY, DATA_FILES_KEY, FOLDERS_KEY]);
+    const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
+    let order: string[] = obj[ORDER_KEY] || Object.keys(byId);
+    const files: { [id: string]: DataFile } = obj[DATA_FILES_KEY] || {};
+    const explicit: string[] = obj[FOLDERS_KEY] || [];
+    const before = plain(byId);
+    const keepFolders: string[] = [];
+    // names whose importers compile again: scripts and data files changed, moved or gone
+    const changedScripts: string[] = [];
+    const changedData: string[] = [];
+
+    for (const id of change.deleteScripts ?? []) {
+        const gone = byId[id];
+        if (!gone) continue;
+        delete byId[id];
+        changedScripts.push(gone.meta.name);
+        keepFolders.push(gone.meta.name);
+    }
+    order = order.filter((id) => byId[id]);
+    for (const id of change.deleteData ?? []) {
+        const gone = files[id];
+        if (!gone) continue;
+        delete files[id];
+        changedData.push(gone.path);
+        keepFolders.push(gone.path);
+    }
+
+    const folders = [...explicit];
+    for (const folder of change.folders ?? []) {
+        const problem = folderPathProblem(folder);
+        if (problem) {
+            change.onInvalid?.(`invalid folder name "${folder}": ${problem}`);
+            continue;
+        }
+        const file = [folder, ...ancestorFolders(folder)].find((f) => Object.values(files).some((d) => d.path.toLowerCase() === f.toLowerCase()));
+        if (file) change.onInvalid?.(`"${file}" is a data file`);
+        else if (!folders.some((f) => f.toLowerCase() === folder.toLowerCase())) folders.push(folder);
+    }
+
+    const now = Date.now();
+    for (const d of change.data ?? []) {
+        const prev = files[d.id];
+        const problem = dataFilePathProblem(d.path);
+        const all = allFolders(folders, [...Object.values(byId).map((s) => s.meta.name), ...Object.values(files).filter((x) => x.id !== d.id).map((x) => x.path)]);
+        const why = problem
+            ? `invalid data file path "${d.path}": ${problem}`
+            : d.text.length > MAX_DATA_FILE
+              ? `data file "${d.path}" is too large (${(d.text.length / 1048576).toFixed(1)} MB; at most 5 MB)`
+              : dataFileClash(d.path, files, all, d.id);
+        if (why) {
+            if (!change.onInvalid) throw new Error(why);
+            change.onInvalid(why);
+            continue;
+        }
+        files[d.id] = { id: d.id, path: d.path, text: d.text, savedAt: now };
+        if (!prev || prev.text !== d.text || prev.path !== d.path) changedData.push(d.path);
+        if (prev && prev.path !== d.path) {
+            changedData.push(prev.path);
+            if (folderOf(prev.path) !== folderOf(d.path)) keepFolders.push(prev.path);
+        }
+    }
+
+    const prevById = new Map<string, Script | undefined>();
+    for (const partial of change.scripts ?? []) {
+        const prev = byId[partial.id];
+        prevById.set(partial.id, prev);
+        const name = partial.name ?? prev?.meta.name ?? "Untitled script";
+        byId[partial.id] = {
+            id: partial.id,
+            code: partial.code,
+            enabled: partial.enabled ?? prev?.enabled ?? true,
+            createdAt: prev?.createdAt ?? now,
+            updatedAt: now,
+            error: prev?.error ?? null,
+            meta: prev?.meta ? { ...prev.meta, name } : { name, active: false, routes: [], match: [] },
+            paramDefs: prev?.paramDefs,
+        };
+        if (!order.includes(partial.id)) order.push(partial.id);
+        if (!prev || prev.code !== partial.code || prev.meta.name !== name) {
+            changedScripts.push(name);
+            if (prev && prev.meta.name !== name) changedScripts.push(prev.meta.name);
+        }
+        if (prev && folderOf(prev.meta.name) !== folderOf(name)) keepFolders.push(prev.meta.name);
+    }
+
+    for (const p of keepFolders) {
+        const f = folderOf(p);
+        if (f && !folders.some((x) => x.toLowerCase() === f.toLowerCase())) folders.push(f);
+    }
+
+    const after = plain(byId);
+    const toCompile = new Set<string>(prevById.keys());
+    for (const id of dependantsOf(changedScripts, after)) toCompile.add(id);
+    for (const path of changedData) for (const id of dataDependants(path, after)) toCompile.add(id);
+    await withDataSnapshot(files, async () => {
+        if (toCompile.size) {
+            const compiled = await compileManyForStorage(after, [...toCompile].filter((id) => byId[id]), await loadAllParamValues(), { download: false });
+            for (const id of toCompile) {
+                const s = byId[id];
+                const c = compiled.get(id);
+                if (!s || !c || c.error === SANDBOX_COMPILE_FAILED) continue;
+                byId[id] = { ...s, meta: { ...c.meta, name: s.meta.name }, paramDefs: c.paramDefs ?? s.paramDefs, error: c.error };
+            }
+        }
+        const extra = (await change.extra?.()) ?? {};
+        await storageSet({ ...extra, [STORE_KEY]: byId, [ORDER_KEY]: order, [DATA_FILES_KEY]: files, [FOLDERS_KEY]: folders });
+    });
+
+    for (const id of change.deleteScripts ?? []) {
+        void clearScriptErrors(id);
+        void clearScriptTypeErrors(id);
+    }
+    void prunePackages(plain(byId));
+    for (const [id, prev] of prevById) {
+        const cur = byId[id];
+        if (prev && prev.meta.name !== cur.meta.name) for (const fn of renameListeners) await fn(prev.meta.name, cur.meta.name);
+    }
+    // what changed runs new code (or data) from now on: its earlier runtime errors no longer apply
+    for (const id of toCompile) if (!prevById.has(id) || prevById.get(id)?.code !== byId[id]?.code) void clearScriptErrors(id);
+    for (const id of dependantsOf(changedScripts, before)) if (byId[id]) void clearScriptErrors(id);
+    notify();
+    return (change.scripts ?? []).map((p) => byId[p.id]);
+}
+
 /** add an (empty) folder; its missing parents are implied. Throws on an invalid path or a clash with a data file. */
 export function createFolder(path: string): Promise<void> {
     return oneStoreWrite(async () => {

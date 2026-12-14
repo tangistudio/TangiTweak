@@ -28,18 +28,16 @@ import { log } from "./logs";
 import { whileBusy } from "./busy";
 import { getDataFolder } from "../tweakDataFiles";
 import {
-    createFolder,
-    deleteDataFile,
-    deleteScript,
+    commitWorkspace,
     listDataFiles,
     listFolders,
     listScripts,
     loadAllParamValues,
+    newDataFileId,
     newId,
     onScriptsChanged,
-    saveDataFile,
-    saveScriptsBatch,
     type Script,
+    type WorkspaceChange,
 } from "./scriptStore";
 import { localRead, type DataFile } from "./dataFiles";
 
@@ -409,59 +407,58 @@ async function modifiedNow(pkg: InstalledPackage): Promise<string[]> {
 }
 
 /**
- * Write a version's files: data files, then modules, then the entry
- * (it compiles against what's there), then drop the files it no longer
- * has. Files keep their store ids; a new entry of an installed bundle
- * starts turned on.
+ * A version's files as one workspace change: its data files and scripts
+ * written, the files it no longer has deleted. Files keep their store ids;
+ * a new entry of an installed bundle starts turned on. `files`: the
+ * package record's view of them.
  */
-async function writeFiles(version: Pick<PackageVersion, "entries" | "files">, items: Analysis["items"], folder: string, pkg: InstalledPackage | undefined, enabled: boolean): Promise<Record<string, InstalledFile>> {
-    const { entries, files } = version;
-    if (folder) await createFolder(folder).catch(() => {}); // exists
+async function planFiles(version: Pick<PackageVersion, "entries" | "files">, items: Analysis["items"], folder: string, pkg: InstalledPackage | undefined, enabled: boolean): Promise<{ change: WorkspaceChange; files: Record<string, InstalledFile> }> {
+    const { files } = version;
     const [curScripts, curData] = await Promise.all([listScripts(), listDataFiles()]);
     const scriptByKey = new Map(curScripts.map((s) => [scriptFileKey(s.meta.name), s.id]));
     const dataByPath = new Map(curData.map((d) => [d.path.toLowerCase(), d.id]));
     const out: Record<string, InstalledFile> = {};
+    const change: Required<Pick<WorkspaceChange, "data" | "scripts" | "deleteScripts" | "deleteData">> & WorkspaceChange = { data: [], scripts: [], deleteScripts: [], deleteData: [], ...(folder ? { folders: [folder] } : {}) };
     // `items` leaves out the data folder (see codeFiles)
-    const rels = Object.keys(files)
-        .filter((rel) => items[rel])
-        .sort((a, b) => rank(a) - rank(b));
-    function rank(rel: string) {
-        return entries.includes(rel) ? 2 : items[rel].kind === "data" ? 0 : 1;
-    }
-    const scriptBatch: { rel: string; id: string; name: string; code: string; enabled?: boolean }[] = [];
-    for (const rel of rels) {
+    for (const rel of Object.keys(files).filter((rel) => items[rel])) {
         const { kind, name } = items[rel];
         const text = files[rel];
         const old = priorOf(pkg, version, rel);
         const prev = old && old.kind === kind ? old : undefined;
         if (kind === "data") {
-            const id = (await saveDataFile({ id: prev?.id ?? dataByPath.get(name.toLowerCase()), path: name, text })).id;
+            const id = prev?.id ?? dataByPath.get(name.toLowerCase()) ?? newDataFileId();
+            change.data.push({ id, path: name, text });
             out[rel] = { kind, id, name, hash: await hashText(text) };
         } else {
-            scriptBatch.push({ rel, id: prev?.id ?? scriptByKey.get(scriptFileKey(name)) ?? newId(), name, code: text, ...(prev ? {} : { enabled }) });
-        }
-    }
-    if (scriptBatch.length) {
-        await saveScriptsBatch(scriptBatch.map(({ id, name, code, enabled }) => ({ id, name, code, ...(enabled !== undefined ? { enabled } : {}) })));
-        for (const s of scriptBatch) {
-            out[s.rel] = { kind: "script", id: s.id, name: s.name, hash: await hashText(s.code) };
+            const id = prev?.id ?? scriptByKey.get(scriptFileKey(name)) ?? newId();
+            change.scripts.push({ id, name, code: text, ...(prev ? {} : { enabled }) });
+            out[rel] = { kind: "script", id, name, hash: await hashText(text) };
         }
     }
     if (pkg) {
         const kept = new Set(Object.values(out).map((f) => f.id));
         for (const f of Object.values(pkg.files)) {
             if (kept.has(f.id)) continue;
-            if (f.kind === "data") await deleteDataFile(f.id);
-            else await deleteScript(f.id);
+            if (f.kind === "data") change.deleteData.push(f.id);
+            else change.deleteScripts.push(f.id);
         }
     }
-    return out;
+    return { change, files: out };
+}
+
+/**
+ * Write a version's files and its package record in one storage write:
+ * an update that fails part-way leaves the old version (files and record),
+ * never some files of each.
+ */
+async function commitPackage(change: WorkspaceChange, pkg: InstalledPackage): Promise<void> {
+    await commitWorkspace({ ...change, extra: async () => ({ [PACKAGES_KEY]: { ...(await listPackages()), [pkg.id]: pkg } }) });
 }
 
 export function installPackage(fetched: FetchedPackage, opts: { enabled: boolean; autoUpdate: boolean }): Promise<InstalledPackage> {
     return whileBusy(() => serial(async () => {
         const a = await analyze(fetched);
-        const files = await writeFiles(fetched, a.items, a.folder, undefined, opts.enabled);
+        const { change, files } = await planFiles(fetched, a.items, a.folder, undefined, opts.enabled);
         const now = Date.now();
         const pkg: InstalledPackage = {
             id: newId(),
@@ -476,7 +473,7 @@ export function installPackage(fetched: FetchedPackage, opts: { enabled: boolean
             installedAt: now,
             updatedAt: now,
         };
-        await putPackage(pkg);
+        await commitPackage(change, pkg);
         // not ending in the URL: the Network view would take it for the package's request
         const from = updateSource(pkg);
         log(`[packages] installed "${a.name}"${a.metadata.version ? ` ${a.metadata.version}` : ""}${fetched.source ? ` from ${fetched.source}` : ""}${from ? `${from !== fetched.source ? `, updating from ${from}` : ""} (auto-update ${pkg.autoUpdate ? "on" : "off"})` : ""}`, { scriptId: entryIds(pkg)[0] });
@@ -515,7 +512,7 @@ export function upgradePackage(fetched: FetchedPackage, opts: { packageId?: stri
         const a = await analyze(fetched, target);
         if (a.error) throw new Error(`doesn't compile: ${a.error.split("\n")[0]}`);
         const previous = await snapshot(target);
-        const files = await writeFiles(fetched, a.items, target.folder, target, true);
+        const { change, files } = await planFiles(fetched, a.items, target.folder, target, true);
         const source = fetched.source || target.source;
         const autoUpdate = opts.autoUpdate && !!(source || a.metadata.updateURL);
         const out: InstalledPackage = {
@@ -533,7 +530,7 @@ export function upgradePackage(fetched: FetchedPackage, opts: { packageId?: stri
             lastError: undefined,
             previous,
         };
-        await putPackage(out);
+        await commitPackage(change, out);
         const v = a.metadata.version ? ` ${a.metadata.version}` : "";
         log(`[packages] upgraded "${a.name}" to${v || ` revision ${fetched.revision.slice(0, 8)}`}`, { scriptId: entryIds(out)[0] });
         return out;
@@ -544,7 +541,7 @@ function apply(pkg: InstalledPackage, next: PackageVersion, rollback = false): P
     return whileBusy(async () => {
         const a = await analyze(next, pkg);
         const previous = rollback ? undefined : await snapshot(pkg);
-        const files = await writeFiles(next, a.items, pkg.folder, pkg, true);
+        const { change, files } = await planFiles(next, a.items, pkg.folder, pkg, true);
         const out: InstalledPackage = {
             ...pkg,
             entries: next.entries,
@@ -559,7 +556,7 @@ function apply(pkg: InstalledPackage, next: PackageVersion, rollback = false): P
             previous,
             ...(rollback ? { autoUpdate: false } : {}),
         };
-        await putPackage(out);
+        await commitPackage(change, out);
         const v = a.metadata.version ? ` ${a.metadata.version}` : "";
         log(rollback ? `[packages] rolled "${a.name}" back to${v || " the previous version"} (auto-update is off now)` : `[packages] updated "${a.name}" to${v || ` revision ${next.revision.slice(0, 8)}`}`, { scriptId: entryIds(out)[0] });
         return out;

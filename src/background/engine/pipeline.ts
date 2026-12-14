@@ -1231,6 +1231,9 @@ export function createPipeline(
     // or deleted is the exception: it stops in every tab right away.
     const staleTabs = new Set<number>();
     let lastPushed: { s: string; codeHash: string }[] = [];
+    // tabs shown while a push waited for the tab list: that list may still have them hidden, and their catch-up came first
+    let listing = 0;
+    const shownWhileListing = new Set<number>();
     function pushHotUpdate(
         scripts: { s: string; codeHash: string }[],
         broadcastAll: boolean,
@@ -1246,9 +1249,11 @@ export function createPipeline(
         // a turned-off or deleted tweak stops now in every tab: hidden, its code would keep running (recording, writing
         // stores) until shown. Bridges don't need the tab list for that
         if (stopped) pushBundleUpdate(scripts, affected);
+        listing++;
         chrome.tabs.query({}, (all) => {
             const tabs = all || [];
-            const hidden = stopped ? new Set<number>() : new Set(tabs.filter((t) => t.active === false && t.id !== undefined).map((t) => t.id!));
+            const hidden = stopped ? new Set<number>() : new Set(tabs.filter((t) => t.active === false && t.id !== undefined && !shownWhileListing.has(t.id)).map((t) => t.id!));
+            if (--listing === 0) shownWhileListing.clear();
             for (const id of hidden) staleTabs.add(id);
             if (!stopped) pushBundleUpdate(scripts, (link) => !hidden.has(link.tabId) && affected(link));
             notifyAffectedTabs(
@@ -1260,6 +1265,7 @@ export function createPipeline(
         });
     }
     function catchUpTab(tabId: number): void {
+        if (listing) shownWhileListing.add(tabId);
         if (!staleTabs.delete(tabId)) return;
         pushBundleUpdate(lastPushed, (link) => link.tabId === tabId);
         try {
