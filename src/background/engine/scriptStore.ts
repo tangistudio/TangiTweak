@@ -739,21 +739,14 @@ export function deleteFolder(path: string): Promise<{ scripts: number; dataFiles
 }
 
 // ---- per-script KV storage ----
-// In IndexedDB, one record per key (engine/storeDb); before that's moved over (or
-// where it can't open) the old `resStore.<id>` value in chrome.storage.local.
-const SCRIPT_STORE_PREFIX = STORAGE_KEYS.SCRIPT_STORE_PREFIX;
-
-export async function scriptStorageGet(scriptId: string, key: string): Promise<any> {
-    if ((await storeDb.backend()) === "idb") return storeDb.get(scriptId, key);
-    const obj = await storageGet(SCRIPT_STORE_PREFIX + scriptId);
-    return (obj[SCRIPT_STORE_PREFIX + scriptId] || {})[key];
+// In IndexedDB, one record per key (engine/storeDb).
+export function scriptStorageGet(scriptId: string, key: string): Promise<any> {
+    return storeDb.get(scriptId, key);
 }
 
 /** every key of a script's storage (tweak.storage and the `$store:` persistence) */
-export async function scriptStorageAll(scriptId: string): Promise<Record<string, any>> {
-    if ((await storeDb.backend()) === "idb") return storeDb.getAll(scriptId);
-    const obj = await storageGet(SCRIPT_STORE_PREFIX + scriptId);
-    return obj[SCRIPT_STORE_PREFIX + scriptId] || {};
+export function scriptStorageAll(scriptId: string): Promise<Record<string, any>> {
+    return storeDb.getAll(scriptId);
 }
 
 // the Editor shows saved stores as files in the tweaks' data folder
@@ -765,9 +758,7 @@ function tweakDataChanged(): void {
     }, 250);
 }
 
-// The old single value is changed by read → edit → write: two writes at once (two
-// stores saving, tweak.storage.set during a save) would each drop the other's key.
-// IndexedDB writes go through here too, so a set and a delete of one key keep their order.
+// Writes of one script go one at a time, so a set and a delete of one key keep their order.
 const storageWrites = new Map<string, Promise<unknown>>();
 function oneStorageWrite(scriptId: string, fn: () => Promise<void>): Promise<void> {
     const run = (storageWrites.get(scriptId) ?? Promise.resolve()).then(fn).then(tweakDataChanged);
@@ -790,26 +781,11 @@ export function scriptStorageSet(scriptId: string, key: string, value: any, plai
         if (text === undefined) return scriptStorageDelete(scriptId, key);
         value = JSON.parse(text);
     }
-    return oneStorageWrite(scriptId, async () => {
-        if ((await storeDb.backend()) === "idb") return storeDb.set(scriptId, key, value);
-        const storeKey = SCRIPT_STORE_PREFIX + scriptId;
-        const obj = await storageGet(storeKey);
-        const data = obj[storeKey] || {};
-        data[key] = value;
-        await storageSet({ [storeKey]: data });
-    });
+    return oneStorageWrite(scriptId, () => storeDb.set(scriptId, key, value));
 }
 
 export function scriptStorageDelete(scriptId: string, key: string): Promise<void> {
-    return oneStorageWrite(scriptId, async () => {
-        if ((await storeDb.backend()) === "idb") return storeDb.remove(scriptId, key);
-        const storeKey = SCRIPT_STORE_PREFIX + scriptId;
-        const obj = await storageGet(storeKey);
-        const data = obj[storeKey];
-        if (!data || !(key in data)) return;
-        delete data[key];
-        await storageSet({ [storeKey]: data });
-    });
+    return oneStorageWrite(scriptId, () => storeDb.remove(scriptId, key));
 }
 
 // ---- per-script layer set by the user (popup, Editor, .tweak/settings.json) ----

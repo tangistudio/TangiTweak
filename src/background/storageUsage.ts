@@ -239,17 +239,27 @@ async function engineCaches(): Promise<UsageBucket[]> {
     return rows.map((r) => ({ ...r, kind: "cache", ...(r.bytes >= CACHE_WARN_BYTES ? { warn: true } : {}) }));
 }
 
-/** every tweak's saved keys in IndexedDB, by script id ({} while they're still in chrome.storage.local) */
+/** every tweak's saved keys in IndexedDB, by script id ({} when it can't be read) */
 async function tweakDataAll(): Promise<Record<string, Record<string, any>>> {
     try {
-        return (await storeDb.backend()) === "idb" ? await storeDb.all() : {};
+        return await storeDb.all();
     } catch {
         return {};
     }
 }
 
+/** chrome.storage.local.get that fails when the read does, instead of answering {} */
+function localGetOrThrow(keys: string | string[] | null): Promise<Record<string, any>> {
+    return new Promise((resolve, reject) =>
+        chrome.storage.local.get(keys as any, (d) => {
+            const err = chrome.runtime?.lastError;
+            if (err || !d) reject(new Error(err?.message ?? "chrome.storage.local read failed"));
+            else resolve(d);
+        })
+    );
+}
+
 export async function collectStorageUsage(): Promise<StorageUsageReport> {
-    // first: on the first run it moves resStore.* out of chrome.storage.local
     const tweakData = await tweakDataAll();
     const [localAll, sessionAll, snapshots, localNativeBytes, sessionNativeBytes, scripts, saved, originEst] = await Promise.all([
         localGet(null),
@@ -424,7 +434,7 @@ export async function collectStorageUsage(): Promise<StorageUsageReport> {
     for (const s of scripts) {
         const g = scriptToGroup.get(s.id)!;
         g.codeBytes += approxBytes(scriptsById[s.id] ?? s);
-        const storeVal = tweakData[s.id] ?? localAll[STORAGE_KEYS.SCRIPT_STORE_PREFIX + s.id];
+        const storeVal = tweakData[s.id];
         if (storeVal !== undefined) g.storeDiskBytes += approxBytes(storeVal);
         if (paramsMap[s.id] !== undefined) g.storeDiskBytes += approxBytes(paramsMap[s.id]);
         if (layersMap[s.id] !== undefined) g.storeDiskBytes += approxBytes(layersMap[s.id]);
@@ -597,9 +607,12 @@ export async function cleanupStorage(action: CleanupAction): Promise<StorageUsag
         await clearAnalyzeCache();
         const scripts = await listScripts();
         await prunePackages(scripts.map((s) => ({ name: s.meta.name, code: s.code })));
-        // Drop the saved data of scripts that no longer exist
-        const localAll = await localGet(null);
-        const liveIds = new Set(Object.keys(localAll[STORAGE_KEYS.SCRIPTS] || {}));
+        // Drop the saved data of scripts that no longer exist; a failed read (no
+        // script list) would make every tweak's data look orphaned, so then keep it all
+        const localAll = await localGetOrThrow(null).catch(() => null);
+        const scriptsById = localAll?.[STORAGE_KEYS.SCRIPTS];
+        if (!localAll || !scriptsById || typeof scriptsById !== "object") return collectStorageUsage();
+        const liveIds = new Set(Object.keys(scriptsById));
         const orphans = findOrphanScriptStoreKeys(localAll, liveIds);
         if (orphans.length && (globalThis as any).chrome?.storage?.local?.remove) {
             await new Promise<void>((resolve) => chrome.storage.local.remove(orphans, () => (void chrome.runtime?.lastError, resolve())));

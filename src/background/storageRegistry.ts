@@ -18,9 +18,9 @@ export const STORAGE_KEYS = {
     FOLDERS: "resFolders",
     SCRIPT_ORDER: "resScriptOrder",
     META_VERSION: "resMetaVersion",
-    /** the old home of tweak data, before IndexedDB "tangitweak-stores" (engine/storeDb.ts); moved on first start */
+    /** the old home of tweak data, before IndexedDB "tangitweak-stores" (engine/storeDb.ts); no longer read */
     SCRIPT_STORE_PREFIX: "resStore.",
-    /** 1 once `resStore.*` moved to IndexedDB */
+    /** set by the removed move of `resStore.*` to IndexedDB; no longer read */
     STORES_IN_IDB: "resStoresInIdb",
     PARAMS: "resParams",
     SCRIPT_LAYERS: "resScriptLayers",

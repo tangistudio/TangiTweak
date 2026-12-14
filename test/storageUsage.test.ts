@@ -51,7 +51,7 @@ describe("storageUsage", () => {
     let local: ReturnType<typeof makeArea>;
     let session: ReturnType<typeof makeArea>;
 
-    beforeEach(() => {
+    beforeEach(async () => {
         vi.resetModules();
         (globalThis as any).indexedDB = new IDBFactory();
         const pkgJson = JSON.stringify({
@@ -71,8 +71,6 @@ describe("storageUsage", () => {
                 d2: { id: "d2", path: "alpha/data.json", text: JSON.stringify({ payload: "z".repeat(600) }), savedAt: 1 },
                 d3: { id: "d3", path: "loose.json", text: JSON.stringify({ loose: true }), savedAt: 1 },
             },
-            "resStore.s1": { "$store:prefs": { theme: "dark", items: [1, 2, 3] } },
-            "resStore.deleted-id": { stale: "x".repeat(300) },
             resParams: { s1: { limit: 10 } },
             [PACKAGE_MODULES_KEY]: {
                 aliases: { [dayjsUrl]: `${dayjsUrl}/dayjs.min.js` },
@@ -98,6 +96,9 @@ describe("storageUsage", () => {
             },
             tabs: { query: (_q: any, cb: any) => cb([]) },
         };
+        const storeDb = await import("../src/background/engine/storeDb");
+        await storeDb.set("s1", "$store:prefs", { theme: "dark", items: [1, 2, 3] });
+        await storeDb.set("deleted-id", "stale", "x".repeat(300));
     });
 
     it("collects global and per-tweak storage/memory breakdown with shared package attribution", async () => {
@@ -146,7 +147,7 @@ describe("storageUsage", () => {
     });
 
     it("lists each tweak's stores over 256 KB, biggest first", async () => {
-        local.store["resStore.s1"]["$store:seen"] = { ids: "x".repeat(300 * 1024) };
+        await (await import("../src/background/engine/storeDb")).set("s1", "$store:seen", { ids: "x".repeat(300 * 1024) });
         const { collectStorageUsage } = await import("../src/background/storageUsage");
         const report = await collectStorageUsage();
         const alpha = report.tweaks.find((t) => t.name === "alpha-tweak")!;
@@ -160,12 +161,30 @@ describe("storageUsage", () => {
         const after = await cleanupStorage("caches");
 
         expect(after.counts.orphanStores).toBe(0);
-        // the tweaks' data moved to IndexedDB; the deleted script's is gone there
-        expect(Object.keys(local.store).filter((k) => k.startsWith("resStore."))).toEqual([]);
         const storeDb = await import("../src/background/engine/storeDb");
         expect(Object.keys(await storeDb.all())).toEqual(["s1"]);
         expect(local.store.resAnalyzeCache).toBeUndefined();
         expect(after.tweaks.find((t) => t.name === "alpha-tweak")?.storeDiskBytes).toBeGreaterThan(0);
+    });
+
+    it("cleanupStorage('caches') keeps every tweak's data when the script list can't be read", async () => {
+        const { cleanupStorage } = await import("../src/background/storageUsage");
+        const chromeApi = (globalThis as any).chrome;
+        const get = chromeApi.storage.local.get;
+        let failNext = true;
+        chromeApi.storage.local.get = (keys: any, cb?: (d: any) => void) => {
+            if (keys === null && cb && failNext) {
+                failNext = false;
+                chromeApi.runtime.lastError = { message: "read failed" };
+                cb({});
+                chromeApi.runtime.lastError = undefined;
+                return;
+            }
+            return get(keys, cb);
+        };
+        await cleanupStorage("caches");
+        const storeDb = await import("../src/background/engine/storeDb");
+        expect(Object.keys(await storeDb.all()).sort()).toEqual(["deleted-id", "s1"]);
     });
 
     it("sizes the engine's in-memory caches: each parsed AST node and each wide-char string", async () => {

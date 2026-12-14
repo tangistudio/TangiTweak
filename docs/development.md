@@ -240,10 +240,7 @@ Before this, a tweak's saved stores were one `chrome.storage.local` value
 (`resStore.<id>`). `chrome.storage` can't change part of a value, so saving
 one store rewrote all of them: in Chromium, 95 ms for a 1 MB store and 480 ms
 for a tweak with five 1 MB stores, against under 5 ms for one IndexedDB
-record. The first start after the upgrade copies each `resStore.*` value into
-IndexedDB, reads it back and compares, marks the move done, and only then
-removes the old values. A move that stops part way is redone on the next
-start; if IndexedDB can't open, the old values stay in use.
+record. Old `resStore.*` values are no longer read, moved or removed.
 
 Size: a store holds at most the **Store size limit** (Settings → Tweak
 data, `storeCap` in settings.json, 1 to 10 MB, default 1). The owner
