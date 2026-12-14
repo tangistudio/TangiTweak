@@ -205,4 +205,30 @@ describe("bundle modes (Auto, Development, Optimized)", () => {
         expect(a.units).toEqual(dev.units);
         expect(bundleStatuses().a).toMatchObject({ state: "optimized", done: 2, optimizedBytes: bundleStatuses().a.devBytes });
     });
+
+    it("a tweak turned off keeps its minified modules, also across a restart; deleted, they go", async () => {
+        const minify = vi.fn((globalThis as any).__ttMinify);
+        (globalThis as any).__ttMinify = minify;
+        await loadBundleModes();
+        await setBundleModeSettings({ mode: "optimized" });
+        reload([tweak("a")]);
+        await bundleModesIdle();
+        expect(minify).toHaveBeenCalledTimes(2);
+        // turned off: no onSite code built for it, but it's still a tweak
+        observeSite([], ["a"]);
+        expect(bundleModes.minified(keyOf(X[0]))).toBeDefined();
+        await vi.waitFor(async () => {
+            resetBundleModes();
+            await loadBundleModes();
+            expect(bundleModes.minified(keyOf(X[0]))).toBeDefined();
+        });
+        observeSite([], ["a"]);
+        // on again: the modules aren't minified again
+        reload([tweak("a")]);
+        await bundleModesIdle();
+        expect(minify).toHaveBeenCalledTimes(2);
+        expect(bundleStatuses().a).toMatchObject({ state: "optimized", done: 2 });
+        observeSite([], []);
+        expect(bundleModes.minified(keyOf(X[0]))).toBeUndefined();
+    });
 });

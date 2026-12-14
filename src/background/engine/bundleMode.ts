@@ -60,8 +60,12 @@ const SETTINGS_KEY = STORAGE_KEYS.BUNDLE_MODE;
 const STABLE_KEY = STORAGE_KEYS.BUNDLE_STABLE;
 
 let settings: BundleModeSettings = { mode: "auto" };
-/** since when each tweak's development code has been what it is */
-let stable: Record<string, { sig: string; since: number }> = {};
+/**
+ * since when each tweak's development code has been what it is, and its
+ * package modules' keys as last built: a tweak turned off keeps its minified
+ * modules for when it's turned on again
+ */
+let stable: Record<string, { sig: string; since: number; mods?: string[] }> = {};
 /** package module key → its minified body */
 const minifiedBodies = new Map<string, string>();
 /** package module key → why it isn't minified (it runs as written) */
@@ -166,7 +170,8 @@ const changed = () => {
 /**
  * After a build: notes which tweaks' code changed (restarting their wait),
  * wakes the background when the next one turns stable, minifies the modules
- * of tweaks that get optimized code, and forgets modules no tweak uses.
+ * of tweaks that get optimized code, and forgets modules no tweak uses
+ * (a tweak turned off still does: its modules wait for it).
  *
  * @param site - The build's onSite scripts.
  * @param ids - Every tweak's id: the records of tweaks that are gone are dropped.
@@ -186,6 +191,12 @@ export function observeSite(site: readonly SiteScript[], ids: readonly string[])
         const s = stable[id];
         if (!s || s.sig !== bundle.devSig) {
             stable[id] = { sig: bundle.devSig, since: now };
+            dirty = true;
+        }
+        const mods = bundle.mods.map((m) => m.key);
+        const had = stable[id].mods;
+        if (!had || had.length !== mods.length || had.some((k, i) => k !== mods[i])) {
+            stable[id].mods = mods;
             dirty = true;
         }
         if (bundle.optimize) for (const m of bundle.mods) want(m);
@@ -208,8 +219,9 @@ function want(m: { key: string; js: string }): void {
     if (!minifiedBodies.has(m.key) && !unminifiable.has(m.key) && !retry.has(m.key) && !queue.some((q) => q.key === m.key)) queue.push(m);
 }
 
+/** drops the modules no tweak imports, built this time or (turned off) before */
 function pruneUnused(): void {
-    const used = new Set(last.flatMap((s) => s.bundle.mods.map((m) => m.key)));
+    const used = new Set([...last.flatMap((s) => s.bundle.mods.map((m) => m.key)), ...Object.values(stable).flatMap((s) => s.mods ?? [])]);
     const gone = [...minifiedBodies.keys(), ...unminifiable.keys()].filter((k) => !used.has(k));
     if (!gone.length) return;
     for (const k of gone) (minifiedBodies.delete(k), unminifiable.delete(k));
