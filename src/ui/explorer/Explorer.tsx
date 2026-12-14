@@ -8,6 +8,7 @@ import { baseName, dropPlan, explorerTree, folderRowId, isFolderRowId, joinPath,
 import { actions } from "../shell/actions";
 import {
     actionRows,
+    navIds,
     clearSel,
     collapseAll,
     cursorId,
@@ -231,7 +232,7 @@ function speedSearchKey(e: KeyboardEvent<HTMLUListElement>): boolean {
 function onKeyDown(e: KeyboardEvent<HTMLUListElement>): void {
     if (e.target !== e.currentTarget) return; // the inline name input handles its own keys
     if (speedSearchKey(e)) return;
-    const ids = explorerIds();
+    const ids = navIds();
     const cur = cursorId() ?? ids[0];
     const i = Math.max(0, ids.indexOf(cur));
     const rows = visibleRows();

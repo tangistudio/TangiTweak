@@ -153,6 +153,14 @@ const tweakDataRowIds = (root: string): string[] => {
     return [...files.map((d) => d.id), ...(stores.length ? [tweakStoresId(root), ...(explorer.openStores.has(root) ? stores.map((d) => d.id) : [])] : [])];
 };
 
+/** the rows the arrow keys move through: while searching, the matches (not the folders shown around them) */
+export const navIds = (): string[] => {
+    const ids = explorerIds();
+    if (!explorer.filter) return ids;
+    const { hits } = speedSearch();
+    return ids.filter((id) => hits.has(id));
+};
+
 /** the rows' ids, settings.json first, each expanded tweak folder's data files right after it (none while searching) */
 export const explorerIds = (): string[] => {
     if (explorer.filter) {
@@ -193,6 +201,9 @@ export function setFilter(query: string): void {
     explorer.filter = query;
     const ids = explorerIds();
     const { hits } = speedSearch();
+    // what the search hides leaves the selection: Delete or a drag must not take rows the user can't see
+    const keep = new Set(selectableIds());
+    if ([...explorer.sel].some((id) => !keep.has(id))) explorer.sel = ref(new Set([...explorer.sel].filter((id) => keep.has(id))));
     const cur = cursorId();
     if (cur && hits.has(cur) && ids.includes(cur)) return;
     const first = ids.find((id) => hits.has(id));
@@ -298,7 +309,10 @@ export function toggleSel(id: string): void {
 
 /** what an action on row `id` applies to: the multi-selection when `id` is in it (not what's inside its selected folders), else that row */
 export function actionRows(id: string): TreeRow[] {
-    if (explorer.sel.size > 1 && explorer.sel.has(id)) return topLevelRows(treeRows(true).filter((r) => explorer.sel.has(r.id)));
+    if (explorer.sel.size > 1 && explorer.sel.has(id)) {
+        const shown = explorer.filter ? new Set(selectableIds()) : null;
+        return topLevelRows(treeRows(true).filter((r) => explorer.sel.has(r.id) && (!shown || shown.has(r.id))));
+    }
     const row = treeRow(id);
     return row ? [row] : [];
 }

@@ -73,6 +73,20 @@ describe("explorer store", () => {
         expect(s.actionRows("s_d").map((r) => r.id)).toEqual(["s_d"]);
     });
 
+    it("searching drops the rows it hides from the selection; the arrows move through the matches only", async () => {
+        const s = await load();
+        s.setSel(["s_a", "s_d"], "s_a");
+        s.moveFocus("s_a");
+        s.setFilter("alp");
+        expect([...s.explorer.sel]).toEqual(["s_a"]);
+        expect(s.actionRows("s_a").map((r) => r.id)).toEqual(["s_a"]);
+        s.setFilter("a");
+        // gamma and beta match inside mock/ and mock/deep/, which are shown around them
+        expect(s.explorerIds()).toContain("dir:mock");
+        expect(s.navIds()).not.toContain("dir:mock");
+        expect(s.navIds()).toEqual(expect.arrayContaining(["s_a", "s_c", "s_b"]));
+    });
+
     it("forgets selected rows (and a rename) that are gone", async () => {
         const s = await load();
         s.setSel(["s_a", "s_d"]);
