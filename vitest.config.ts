@@ -24,5 +24,7 @@ export default defineConfig({
         // UI component tests (*.test.tsx) need a DOM
         // (tweak bundles' own tests under test/fixtures choose theirs, as in a bundle)
         environmentMatchGlobs: [["test/!(fixtures)/**/*.test.tsx", "happy-dom"], ["test/*.test.tsx", "happy-dom"]],
+        // Node 25+ has its own (empty, file-less) localStorage global, which hides happy-dom's
+        poolOptions: { forks: { execArgv: ["--no-experimental-webstorage"] } },
     },
 });
