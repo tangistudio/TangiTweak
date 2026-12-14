@@ -181,12 +181,15 @@ type StorageCompiled = { meta: ResMeta; paramDefs: ParamTree; error: string | nu
 export async function compileManyForStorage(
     scripts: { id: string; name: string; code: string }[],
     ids: string[],
-    paramValues: ParamValues
+    paramValues: ParamValues,
+    opts: { download?: boolean } = {}
 ): Promise<Map<string, StorageCompiled>> {
     const out = new Map<string, StorageCompiled>();
     if (!ids.length) return out;
     const t0 = performance.now();
-    await ensurePackages(scripts);
+    // false: the caller downloaded what's new before (a compile in the script store's write queue mustn't wait on the network)
+    if (opts.download !== false) await ensurePackages(scripts);
+    else await loadPackages();
     const dataFiles = await ensureDataFiles();
     const bundles = createBundleIndex(
         scripts.map((s) => s.name),

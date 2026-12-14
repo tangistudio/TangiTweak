@@ -6,11 +6,11 @@ import { dependantsOf, folderOf } from "../../shared/scriptImports";
 import { defaultMeta, type ResMeta } from "../../shared/metaParser";
 import { isLayer, type Layer, type ScriptLayers } from "../../shared/route";
 import { compileManyForStorage, SANDBOX_COMPILE_FAILED } from "../compileHost";
-import { ensurePackages, packageUrlsIn, prunePackages } from "./packageImports";
+import { ensurePackages, packagesSig, packageUrlsIn, prunePackages } from "./packageImports";
 import { logger } from "../../shared/debugLog";
 import { broadcastToUi, clearScriptErrors, clearScriptTypeErrors, log } from "./logs";
 import { findParamDef, getParamAtPath, isValidParamValue, resolveParamValues, setParamAtPath, type ParamTree } from "../../shared/scriptDef";
-import { DATA_FILES_KEY, FOLDERS_KEY, MAX_DATA_FILE, localRead, setDataFilesSnapshot, type DataFile } from "./dataFiles";
+import { DATA_FILES_KEY, FOLDERS_KEY, MAX_DATA_FILE, loadDataFiles, localRead, setDataFilesSnapshot, type DataFile } from "./dataFiles";
 import { allFolders, ancestorFolders, isInFolder, movedPath, stackingOrder } from "../../shared/folders";
 import { dataFilePathProblem, folderPathProblem, scriptNameProblem, scriptFileKey } from "../../shared/scriptName";
 import { perf } from "../perfMonitor";
@@ -49,7 +49,16 @@ async function storageGet(keys: string | string[]): Promise<Record<string, any>>
     return obj;
 }
 
+/**
+ * Bumped by every write of what a compile reads (scripts' code and names,
+ * data files, param values): a compile made before the write queue is
+ * written only while it hasn't moved.
+ */
+let sourceRev = 0;
+const SOURCE_KEYS: string[] = [STORAGE_KEYS.SCRIPTS, STORAGE_KEYS.DATA_FILES, STORAGE_KEYS.PARAMS];
+
 function storageSet(items: Record<string, any>): Promise<void> {
+    if (SOURCE_KEYS.some((k) => k in items)) sourceRev++;
     const touchesList = LIST_KEYS.some((k) => k in items);
     if (touchesList) dropListCache();
     const patch = STORE_KEY in items ? { ...items, [SCRIPT_ENABLED_KEY]: {} } : items;
@@ -77,6 +86,7 @@ function dropListCache(): void {
 }
 try {
     chrome.storage.local.onChanged.addListener((changes) => {
+        if (SOURCE_KEYS.some((k) => k in changes)) sourceRev++;
         if (LIST_KEYS.some((k) => k in changes)) dropListCache();
         else if (changes[SCRIPT_ENABLED_KEY]) switchCache = null; // a delayed echo mustn't reinstate an older write
     });
@@ -194,14 +204,45 @@ function oneStoreWrite<T>(fn: () => Promise<T>): Promise<T> {
     return run;
 }
 
-export function saveScript(partial: Pick<Script, "id" | "code"> & Partial<Script> & { name?: string }): Promise<Script> {
-    return whileBusy(() => oneStoreWrite(() => saveScriptNow(partial)), "scriptStore:save");
+type ScriptPartial = Pick<Script, "id" | "code"> & Partial<Script> & { name?: string };
+
+/** a save refused because the stored script (data file) isn't the one the editor started from */
+export type SaveConflict = { conflict: "deleted" } | { conflict: "changed"; code: string };
+
+export function saveScript(partial: ScriptPartial): Promise<Script> {
+    // without a base there's nothing to conflict with
+    return saveScriptChecked(partial) as Promise<Script>;
+}
+
+/**
+ * Save one script. The slow part runs before the write queue, so a switch
+ * or another save doesn't wait behind it: its package downloads, then a
+ * compile against what's stored. In the queue it reads what's stored again,
+ * checks `base` (the text the editor started from: a stored copy that moved
+ * on since is a conflict, not overwritten) and writes, compiling again only
+ * when the scripts, data files, params or packages changed meanwhile.
+ */
+export function saveScriptChecked(partial: ScriptPartial, base?: string): Promise<Script | SaveConflict> {
+    return whileBusy(async () => {
+        const known = (await readList()).byId[partial.id];
+        const downloaded = await ensurePackages([{ name: partial.name ?? known?.meta.name ?? "", code: partial.code }], { retry: true });
+        const prepared = await prepareSave(partial, downloaded);
+        return oneStoreWrite(async () => {
+            const p = prepared.rev === sourceRev && prepared.pkgs === packagesSig() ? prepared : await prepareSave(partial, downloaded);
+            return commitSave(partial, p, base);
+        });
+    }, "scriptStore:save");
 }
 
 /** `signal`: abort before anything is stored (a running compile is left to finish unused) */
-export function saveScriptsBatch(partials: (Pick<Script, "id" | "code"> & Partial<Script> & { name?: string })[], signal?: AbortSignal): Promise<Script[]> {
+export function saveScriptsBatch(partials: ScriptPartial[], signal?: AbortSignal): Promise<Script[]> {
     if (!partials.length) return Promise.resolve([]);
-    return whileBusy(() => oneStoreWrite(() => saveScriptsBatchNow(partials, signal)), "scriptStore:saveBatch");
+    return whileBusy(async () => {
+        // the downloads go before the write queue: a switch doesn't wait on the network
+        const { byId } = await readList();
+        await untilAborted(ensurePackages(partials.map((p) => ({ name: p.name ?? byId[p.id]?.meta.name ?? "Untitled script", code: p.code })), { retry: true }), signal);
+        return oneStoreWrite(() => saveScriptsBatchNow(partials, signal));
+    }, "scriptStore:saveBatch");
 }
 
 /** `p`, or `signal`'s reason as soon as it aborts (the work itself runs on) */
@@ -243,7 +284,6 @@ async function saveScriptsBatchNow(partials: (Pick<Script, "id" | "code"> & Part
         targetIds.push(partial.id);
     }
 
-    await untilAborted(ensurePackages(partials.map((p) => ({ name: byId[p.id].meta.name, code: p.code })), { retry: true }), signal);
     const allPlain = plain(byId);
     const changedNames: string[] = [];
     for (const partial of partials) {
@@ -256,7 +296,7 @@ async function saveScriptsBatchNow(partials: (Pick<Script, "id" | "code"> & Part
     }
     const toCompile = new Set<string>([...targetIds, ...dependantsOf(changedNames, allPlain)]);
 
-    const compiled = await untilAborted(compileManyForStorage(allPlain, [...toCompile], allValues), signal);
+    const compiled = await untilAborted(compileManyForStorage(allPlain, [...toCompile], allValues, { download: false }), signal);
     for (const id of toCompile) {
         const s = byId[id];
         const c = compiled.get(id);
@@ -298,15 +338,27 @@ async function saveScriptsBatchNow(partials: (Pick<Script, "id" | "code"> & Part
     return targetIds.map((id) => byId[id]);
 }
 
-async function saveScriptNow(partial: Pick<Script, "id" | "code"> & Partial<Script> & { name?: string }): Promise<Script> {
+/** what a save compiled before entering the write queue, and against which stored state */
+interface PreparedSave {
+    /** {@link sourceRev} and the packages' signature when it read what's stored: the compile holds while they do */
+    rev: number;
+    pkgs: string;
+    name: string | undefined;
+    importers: string[];
+    compiled: Awaited<ReturnType<typeof compileManyForStorage>>;
+    allValues: { [scriptId: string]: Record<string, any> };
+    t0: number;
+}
+
+/** read what's stored and compile the saved script (and the scripts it changes) against it */
+async function prepareSave(partial: ScriptPartial, downloaded: boolean): Promise<PreparedSave> {
     const t0 = performance.now();
-    const obj = await storageGet([STORE_KEY, ORDER_KEY]);
-    const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
-    const order: string[] = obj[ORDER_KEY] || Object.keys(byId);
+    const rev = sourceRev;
+    const pkgs = packagesSig();
+    const byId: { [id: string]: Script } = (await storageGet(STORE_KEY))[STORE_KEY] || {};
     const prev = byId[partial.id];
     // the script's name is the manager/file name — keep the previous name when the caller didn't pass one
-    // (e.g. a code edit). Resolved BEFORE
-    // compiling so sandbox analyze logs identify the script.
+    // (e.g. a code edit). Resolved BEFORE compiling so sandbox analyze logs identify the script.
     const name = partial.name ?? prev?.meta.name;
     // compile (not just parse) so handler routes and params land in meta;
     // imports resolve against the other stored scripts (a param definition
@@ -316,10 +368,7 @@ async function saveScriptNow(partial: Pick<Script, "id" | "code"> & Partial<Scri
     // reload-time analyze). MV3: compiles in the sandbox page (the SW
     // cannot eval) — see compileHost.
     const allValues = await loadAllParamValues();
-    // download the package URLs it imports (a save retries failed ones)
-    const downloaded = await ensurePackages([{ name: name ?? "", code: partial.code }], { retry: true });
-    // Build the post-save script snapshot so the saved script and its importers
-    // compile in one sandbox pass (sharing transpiled libraries and priming the analyze cache).
+    // the saved script and its importers compile in one sandbox pass (sharing transpiled libraries and priming the analyze cache)
     const nextPlain = [...plain(byId).filter((s) => s.id !== partial.id), { id: partial.id, name: name ?? "", code: partial.code }];
     const importers: string[] = [];
     const changedNames: string[] = [];
@@ -343,7 +392,22 @@ async function saveScriptNow(partial: Pick<Script, "id" | "code"> & Partial<Scri
             for (const id of dependantsOf(pkgTargets, nextPlain)) if (id !== partial.id && !importers.includes(id)) importers.push(id);
         }
     }
-    const compiledMap = await compileManyForStorage(nextPlain, [partial.id, ...importers], allValues);
+    const compiled = await compileManyForStorage(nextPlain, [partial.id, ...importers], allValues, { download: false });
+    return { rev, pkgs, name, importers, compiled, allValues, t0 };
+}
+
+/** in the write queue: what's stored now, `base` checked, the prepared compile written */
+async function commitSave(partial: ScriptPartial, p: PreparedSave, base?: string): Promise<Script | SaveConflict> {
+    const obj = await storageGet([STORE_KEY, ORDER_KEY]);
+    const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
+    const order: string[] = obj[ORDER_KEY] || Object.keys(byId);
+    const prev = byId[partial.id];
+    // optimistic concurrency: the editor sends the text it loaded; a stored copy that moved on since isn't overwritten
+    if (base !== undefined) {
+        if (!prev) return { conflict: "deleted" };
+        if (prev.code !== base && prev.code !== partial.code) return { conflict: "changed", code: prev.code };
+    }
+    const { name, importers, compiled: compiledMap, allValues } = p;
     const compiled = compiledMap.get(partial.id);
     // MV3 sandbox RPC failure (host unavailable): keep the previous
     // meta/paramDefs rather than corrupting an active script into one
@@ -402,7 +466,7 @@ async function saveScriptNow(partial: Pick<Script, "id" | "code"> & Partial<Scri
         const all = Object.values(byId).map((x) => ({ id: x.id, name: x.meta.name, code: x.code }));
         for (const id of dependantsOf(script.meta.name, all)) if (id !== script.id) void clearScriptErrors(id);
     }
-    logger("compile", { tweak: script.meta.name, tweakId: script.id }).debug(`timing: saved "${script.meta.name}" — ${Math.round(performance.now() - t0)} ms (compile ${Math.round(t1 - t0)}, ${importers.length} importer(s) ${Math.round(t2 - t1)})`);
+    logger("compile", { tweak: script.meta.name, tweakId: script.id }).debug(`timing: saved "${script.meta.name}" — ${Math.round(performance.now() - p.t0)} ms (compile ${Math.round(t1 - p.t0)}, ${importers.length} importer(s) ${Math.round(t2 - t1)})`);
     notify();
     return script;
 }
@@ -421,7 +485,7 @@ function plain(byId: { [id: string]: Script }): { id: string; name: string; code
 async function recompileMeta(byId: { [id: string]: Script }, ids: string[], allValues: { [scriptId: string]: Record<string, any> }): Promise<string[]> {
     const changed: string[] = [];
     // one pass for all of them: a library they share is transpiled and run once
-    const compiled = await compileManyForStorage(plain(byId), ids.filter((id) => byId[id]), allValues);
+    const compiled = await compileManyForStorage(plain(byId), ids.filter((id) => byId[id]), allValues, { download: false });
     for (const id of ids) {
         const s = byId[id];
         const c = compiled.get(id);
@@ -579,11 +643,26 @@ function dataDependants(path: string, scripts: { id: string; name: string; code:
     return out;
 }
 
+/**
+ * The compilers see `data` while `work` (recompiling against it and writing
+ * it) runs; when that fails, they see what's stored again.
+ */
+async function withDataSnapshot<T>(data: { [id: string]: DataFile }, work: () => Promise<T>): Promise<T> {
+    setDataFilesSnapshot(data);
+    try {
+        return await work();
+    } catch (e) {
+        await loadDataFiles().catch(() => {});
+        throw e;
+    }
+}
+
 /** after data files changed: the snapshot, the importers' meta, storage, errors, listeners */
 async function commitDataFiles(byId: { [id: string]: Script }, data: { [id: string]: DataFile }, importers: string[], extra: Record<string, any> = {}): Promise<void> {
-    setDataFilesSnapshot(data);
-    await recompileMeta(byId, importers, await loadAllParamValues());
-    await storageSet({ [STORE_KEY]: byId, [DATA_FILES_KEY]: data, ...extra });
+    await withDataSnapshot(data, async () => {
+        await recompileMeta(byId, importers, await loadAllParamValues());
+        await storageSet({ [STORE_KEY]: byId, [DATA_FILES_KEY]: data, ...extra });
+    });
     // they run with the new data from now on
     for (const id of importers) void clearScriptErrors(id);
     notify();
@@ -596,12 +675,28 @@ async function commitDataFiles(byId: { [id: string]: Script }, data: { [id: stri
  * Throws on an invalid path, a clash, or a text over MAX_DATA_FILE.
  */
 export function saveDataFile(partial: { id?: string; path?: string; text?: string }): Promise<DataFile> {
+    return saveDataFileChecked(partial) as Promise<DataFile>;
+}
+
+/** {@link saveDataFile}, checking `base` (the text the editor started from) against what's stored when it writes */
+export async function saveDataFileChecked(partial: { id?: string; path?: string; text?: string }, base?: string): Promise<DataFile | { conflict: "deleted" } | { conflict: "changed"; text: string }> {
+    // a package.json's new dependencies download before the write queue (a switch doesn't wait on the network)
+    if (partial.text !== undefined && /(^|\/)package\.json$/i.test(partial.path ?? (partial.id ? (await getDataFile(partial.id))?.path ?? "" : ""))) {
+        const path = partial.path ?? (await getDataFile(partial.id!))!.path;
+        const root = path.slice(0, -"package.json".length).toLowerCase();
+        const bundle = (await listScripts()).filter((x) => x.meta.name.toLowerCase().startsWith(root));
+        await ensurePackages(bundle.map((x) => ({ name: x.meta.name, code: x.code })), { data: [{ path, text: partial.text }] });
+    }
     return oneStoreWrite(async () => {
         const obj = await storageGet([STORE_KEY, DATA_FILES_KEY, FOLDERS_KEY]);
         const byId: { [id: string]: Script } = obj[STORE_KEY] || {};
         const data: { [id: string]: DataFile } = obj[DATA_FILES_KEY] || {};
         const id = partial.id || newDataFileId();
         const prev = data[id];
+        if (base !== undefined && partial.id) {
+            if (!prev) return { conflict: "deleted" as const };
+            if (prev.text !== base && prev.text !== partial.text) return { conflict: "changed" as const, text: prev.text };
+        }
         const path = partial.path ?? prev?.path;
         const text = partial.text ?? prev?.text ?? "";
         if (!path) throw new Error("a data file needs a path");
@@ -702,9 +797,10 @@ export function renameFolder(from: string, to: string): Promise<void> {
         const affected = new Set(moved);
         for (const [a, b] of renamed) for (const id of [...dependantsOf(a, before), ...dependantsOf(b, after)]) affected.add(id);
         for (const [a, b] of movedData) for (const id of [...dependantsOf(a, before, "data"), ...dependantsOf(b, after, "data")]) affected.add(id);
-        setDataFilesSnapshot(data);
-        await recompileMeta(byId, [...affected], await loadAllParamValues());
-        await storageSet({ [STORE_KEY]: byId, [DATA_FILES_KEY]: data, [FOLDERS_KEY]: folders });
+        await withDataSnapshot(data, async () => {
+            await recompileMeta(byId, [...affected], await loadAllParamValues());
+            await storageSet({ [STORE_KEY]: byId, [DATA_FILES_KEY]: data, [FOLDERS_KEY]: folders });
+        });
         for (const [a, b] of renamed) for (const fn of renameListeners) await fn(a, b);
         for (const id of affected) void clearScriptErrors(id);
         notify();
@@ -733,17 +829,18 @@ export function deleteFolder(path: string): Promise<{ scripts: number; dataFiles
         const importers = new Set<string>();
         for (const s of goneScripts) for (const id of dependantsOf(s.meta.name, before)) if (byId[id]) importers.add(id);
         for (const d of goneData) for (const id of dependantsOf(d.path, before, "data")) if (byId[id]) importers.add(id);
-        setDataFilesSnapshot(data);
-        if (importers.size) await recompileMeta(byId, [...importers], await loadAllParamValues());
         const folders = explicit.filter((f) => f.toLowerCase() !== path.toLowerCase() && !inside(f));
         // its parent stays
         const parent = folderOf(path);
         if (parent && !folders.some((f) => f.toLowerCase() === parent.toLowerCase())) folders.push(parent);
-        await storageSet({
-            [STORE_KEY]: byId,
-            [ORDER_KEY]: order.filter((id) => byId[id]),
-            [DATA_FILES_KEY]: data,
-            [FOLDERS_KEY]: folders,
+        await withDataSnapshot(data, async () => {
+            if (importers.size) await recompileMeta(byId, [...importers], await loadAllParamValues());
+            await storageSet({
+                [STORE_KEY]: byId,
+                [ORDER_KEY]: order.filter((id) => byId[id]),
+                [DATA_FILES_KEY]: data,
+                [FOLDERS_KEY]: folders,
+            });
         });
         if (goneScripts.length) void prunePackages(plain(byId));
         notify();
@@ -811,13 +908,16 @@ export async function loadScriptLayers(): Promise<Record<string, Layer>> {
 }
 
 /** Sets (or, with undefined, clears) the user's layer for a script and reloads the strategies. */
-export async function setScriptLayer(scriptId: string, layer: Layer | undefined): Promise<void> {
-    const all = await loadScriptLayers();
-    if (all[scriptId] === layer) return;
-    if (layer) all[scriptId] = layer;
-    else delete all[scriptId];
-    await storageSet({ [LAYERS_KEY]: all });
-    notify();
+export function setScriptLayer(scriptId: string, layer: Layer | undefined): Promise<void> {
+    // read, changed and written back: one at a time, or two at once would keep only one
+    return oneStoreWrite(async () => {
+        const all = await loadScriptLayers();
+        if (all[scriptId] === layer) return;
+        if (layer) all[scriptId] = layer;
+        else delete all[scriptId];
+        await storageSet({ [LAYERS_KEY]: all });
+        notify();
+    });
 }
 
 // ---- per-script parameter values (tweak.params) ----

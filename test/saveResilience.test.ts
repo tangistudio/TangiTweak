@@ -23,15 +23,17 @@ const store: Record<string, any> = {};
 };
 
 let compileGate: Promise<unknown> = Promise.resolve();
+/** the ids each compile was asked for */
+const compileCalls: string[][] = [];
 // compileForStorage is mocked per-test; saveScript imports it directly
 const compileResult: any = { meta: { active: true, name: "x", match: ["*://*/*"], routes: [{ kind: "onRequest", index: 0, url: ["*://*/*"], exclude: [] }] }, paramDefs: { p: { type: "number", default: 1 } }, error: null };
 vi.mock("../src/background/compileHost", () => ({
     compileForStorage: () => Promise.resolve(structuredClone(compileResult)),
-    compileManyForStorage: (items: any[]) => compileGate.then(() => new Map(items.map((x) => [x.id, structuredClone(compileResult)]))),
+    compileManyForStorage: (items: any[], ids: string[]) => (compileCalls.push(ids), compileGate.then(() => new Map(items.map((x) => [x.id, structuredClone(compileResult)])))),
     SANDBOX_COMPILE_FAILED: "sandbox compile failed",
 }));
 
-import { saveScript, saveScriptsBatch, newId, scriptStorageAll, scriptStorageDelete, scriptStorageSet } from "../src/background/engine/scriptStore";
+import { getScript, saveScript, saveScriptChecked, saveScriptsBatch, newId, scriptStorageAll, scriptStorageDelete, scriptStorageSet, setEnabled, setScriptLayer, loadScriptLayers, saveDataFile, saveDataFileChecked } from "../src/background/engine/scriptStore";
 import { recordScriptError, getScriptProblems, clearScriptErrors } from "../src/background/engine/logs";
 import { defaultMeta } from "../src/shared/metaParser";
 
@@ -126,6 +128,71 @@ describe("saveScript sandbox-failure resilience", () => {
         const t0 = performance.now();
         await saveScriptsBatch(batch);
         expect(performance.now() - t0).toBeLessThan(2000);
+    });
+});
+
+describe("saves and the write queue", () => {
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    beforeEach(() => {
+        for (const k of Object.keys(store)) delete store[k];
+        compileGate = Promise.resolve();
+    });
+
+    it("a save over a text that moved on since the editor loaded it is a conflict, also when two saves race", async () => {
+        const id = newId();
+        await saveScript({ id, name: "alpha", code: "v0" });
+        // two editors loaded v0; both save at once
+        const [one, two] = await Promise.all([saveScriptChecked({ id, code: "v1" }, "v0"), saveScriptChecked({ id, code: "v2" }, "v0")]);
+        expect([one, two].map((r: any) => r.conflict ?? r.code)).toEqual(["v1", "changed"]);
+        expect((two as any).code).toBe("v1");
+        expect((await getScript(id))!.code).toBe("v1");
+        // the same text again isn't a conflict; a deleted script is one
+        expect(((await saveScriptChecked({ id, code: "v1" }, "v0")) as any).code).toBe("v1");
+        expect(await saveScriptChecked({ id: newId(), code: "x" }, "v0")).toEqual({ conflict: "deleted" });
+    });
+
+    it("data files: the same check", async () => {
+        const d = await saveDataFile({ path: "a/cfg.json", text: "0" });
+        const [one, two] = await Promise.all([saveDataFileChecked({ id: d.id, text: "1" }, "0"), saveDataFileChecked({ id: d.id, text: "2" }, "0")]);
+        expect([(one as any).text, two]).toEqual(["1", { conflict: "changed", text: "1" }]);
+    });
+
+    it("two layer changes at once both land", async () => {
+        await Promise.all([setScriptLayer("a", "base"), setScriptLayer("b", "override")]);
+        expect(await loadScriptLayers()).toEqual({ a: "base", b: "override" });
+    });
+
+    it("a switch doesn't wait for another tweak's compile", async () => {
+        const [a, b] = [newId(), newId()];
+        await saveScript({ id: a, name: "alpha", code: "1" });
+        await saveScript({ id: b, name: "beta", code: "1" });
+        let release!: () => void;
+        compileGate = new Promise<void>((r) => (release = r));
+        const saving = saveScript({ id: a, code: "2" });
+        await sleep(10);
+        let switched = false;
+        const switching = setEnabled(b, false).then(() => (switched = true));
+        await sleep(20);
+        expect(switched).toBe(true);
+        release();
+        await Promise.all([saving, switching]);
+        expect((await getScript(a))!.code).toBe("2");
+        expect((await getScript(b))!.enabled).toBe(false);
+    });
+
+    it("a save whose compile started before another save landed compiles again before it writes", async () => {
+        const [a, b] = [newId(), newId()];
+        let release!: () => void;
+        compileGate = new Promise<void>((r) => (release = r));
+        compileCalls.length = 0;
+        const saving = saveScript({ id: a, name: "alpha", code: "1" });
+        await sleep(10);
+        compileGate = Promise.resolve();
+        await saveScript({ id: b, name: "beta", code: "2" });
+        release();
+        await saving;
+        expect(compileCalls.filter((ids) => ids.includes(a))).toHaveLength(2);
+        expect(Object.keys(store.resScripts).sort()).toEqual([a, b].sort());
     });
 });
 

@@ -190,3 +190,49 @@ describe("fake browser: saved stores", () => {
         expect(b.errors).toEqual([]);
     });
 });
+
+describe("fake browser: two writers at once", () => {
+    it("two Editors saving over the same text: one saves, the other gets a conflict", async () => {
+        const { b, send, idle } = await launch();
+        const other = b.extensionClient().send;
+        await saveTweak(send, "s1", "abc", "export const n = 0;");
+        await idle();
+        const save = (to: (m: unknown) => Promise<any>, n: number) => to({ type: "saveScript", id: "s1", name: "abc/index", code: `export const n = ${n};`, base: "export const n = 0;" });
+        const results = await Promise.all([save(send, 1), save(other, 2)]);
+        expect(results.map((r) => r.conflict ?? r.code)).toEqual(["export const n = 1;", "changed"]);
+        expect(results[1].code).toBe("export const n = 1;");
+        const d = await send({ type: "saveDataFile", path: "abc/v.json", text: "0" });
+        const data = await Promise.all([send({ type: "saveDataFile", id: d.id, text: "1", base: "0" }), other({ type: "saveDataFile", id: d.id, text: "2", base: "0" })]);
+        expect(data.map((r) => r.conflict ?? r.text)).toEqual(["1", "changed"]);
+    });
+
+    it("turning a tweak off doesn't wait for another tweak's npm download", async () => {
+        const { b, send, idle } = await launch();
+        await saveTweak(send, "a", "alpha", "// alpha");
+        await send({ type: "saveDataFile", path: "beta/package.json", text: JSON.stringify({ name: "beta", version: "1.0.0", tangitweak: {}, dependencies: { "slow-dep": "1.0.0" } }) });
+        await idle();
+        const worker: any = b.worker!.global;
+        const fetch = worker.fetch;
+        let started!: () => void;
+        const downloading = new Promise<void>((r) => (started = r));
+        let release!: () => void;
+        const held = new Promise<void>((r) => (release = r));
+        worker.fetch = async (url: unknown, ...rest: unknown[]) => {
+            if (!String(url).includes("unpkg.com")) return fetch(url, ...rest);
+            started();
+            await held;
+            return new worker.Response("offline", { status: 503 });
+        };
+        try {
+            const saving = send({ type: "saveScript", id: "b", name: "beta/index", code: `import x from "slow-dep"; export const y = x;` });
+            await downloading;
+            await send({ type: "setEnabled", id: "a", enabled: false });
+            expect((await send({ type: "listScripts" })).find((s: any) => s.id === "a").enabled).toBe(false);
+            release();
+            expect((await saving).id).toBe("b");
+        } finally {
+            release();
+            worker.fetch = fetch;
+        }
+    });
+});

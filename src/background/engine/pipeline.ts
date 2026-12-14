@@ -13,8 +13,8 @@ import { IS_FIREFOX, onHelperActiveChange, helperActive, strategyUnavailable } f
 import type { HeaderChanges } from "./strategies/types";
 import type { Script } from "./scriptStore";
 import {
-    listScripts, getScript, onScriptsChanged, saveScript, deleteScript, setEnabled, newId, scriptStorageGet, scriptStorageSet, loadAllParamValues, getParamValues, setParamValue, setParamFromCode, loadScriptLayers, setScriptLayer,
-    listDataFiles, getDataFile, saveDataFile, deleteDataFile, listFolders, createFolder, renameFolder, deleteFolder,
+    listScripts, getScript, onScriptsChanged, saveScript, saveScriptChecked, deleteScript, setEnabled, newId, scriptStorageGet, scriptStorageSet, loadAllParamValues, getParamValues, setParamValue, setParamFromCode, loadScriptLayers, setScriptLayer,
+    listDataFiles, getDataFile, saveDataFile, saveDataFileChecked, deleteDataFile, listFolders, createFolder, renameFolder, deleteFolder,
 } from "./scriptStore";
 import { dataFilesSnapshot, ensureDataFiles, loadDataFiles } from "./dataFiles";
 import { analyzePackage, applyPending, checkPackages, dismissPending, forgetPackage, installPackage, listPackages, offerPackage, rollbackPackage, setAutoUpdate, upgradePackage } from "./packages";
@@ -826,21 +826,8 @@ export function createPipeline(
             return true;
         }
         if (msg && msg.type === "saveScript") {
-            void (async () => {
-                // optimistic concurrency: the editor sends the text it loaded;
-                // refuse when the stored copy has moved on since
-                if (typeof msg.base === "string" && msg.id) {
-                    const cur = await getScript(msg.id);
-                    if (!cur) return { conflict: "deleted" };
-                    if (cur.code !== msg.base && cur.code !== msg.code) return { conflict: "changed", code: cur.code };
-                }
-                return saveScript({
-                id: msg.id || newId(),
-                code: msg.code,
-                name: msg.name,
-                    enabled: msg.enabled,
-                });
-            })()
+            // the editor sends the text it loaded (`base`): the store checks it in its write queue
+            saveScriptChecked({ id: msg.id || newId(), code: msg.code, name: msg.name, enabled: msg.enabled }, typeof msg.base === "string" && msg.id ? msg.base : undefined)
                 .then((s) => sendResponse(s))
                 .catch((e) => sendResponse({ error: String(e) }));
             return true;
@@ -856,15 +843,8 @@ export function createPipeline(
             return true;
         }
         if (msg && msg.type === "saveDataFile") {
-            void (async () => {
-                // optimistic concurrency like saveScript: `base` is the text the editor loaded
-                if (typeof msg.base === "string" && msg.id) {
-                    const cur = await getDataFile(msg.id);
-                    if (!cur) return { conflict: "deleted" };
-                    if (cur.text !== msg.base && cur.text !== msg.text) return { conflict: "changed", text: cur.text };
-                }
-                return saveDataFile({ id: msg.id, path: msg.path, text: msg.text });
-            })()
+            // as saveScript: `base` is the text the editor loaded, checked in the store's write queue
+            saveDataFileChecked({ id: msg.id, path: msg.path, text: msg.text }, typeof msg.base === "string" && msg.id ? msg.base : undefined)
                 .then((d) => sendResponse(d))
                 .catch((e) => sendResponse({ error: String(e?.message || e) }));
             return true;
