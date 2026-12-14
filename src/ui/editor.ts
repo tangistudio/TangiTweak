@@ -57,6 +57,7 @@ import { SITE_DISALLOWED, SITE_NO_STORES } from "../shared/remote";
 import { onPageEdit, siteStoreEdits, type TextEdit } from "./placeFix";
 import { collectDiagnostics, diagnosticsFileName, downloadText, installedExtensions } from "./about";
 import { DIAG_SECTIONS } from "../shared/diagnosticsSections";
+import { keepUnsaved } from "./unsavedFiles";
 
 // ---- state ----
 let scripts: (Script & { runtimeError?: ScriptHealthInput["runtimeError"]; typeErrors?: string[]; ruleErrors?: string[]; routeWarnings?: string[]; storeWarnings?: string[] } & Partial<Pick<ScriptRole, "role" | "entry">>)[] = [];
@@ -115,15 +116,25 @@ function syncDirtyTabs(): void {
 /** dirty = content differs from the file's baseline OR the name differs from the stored one */
 function updateDirty(): void {
     if (!editor || typingsShown) return;
+    setDirty(shownDirty());
+    status("");
+}
+
+function shownDirty(): boolean {
     const m = editor.getModel();
-    const dirtyNow = computeDirty(
+    return computeDirty(
         m ? m.getValue() : "",
         m ? (baselines.get(m.uri.toString()) ?? null) : null,
         undefined,
         undefined
     );
-    setDirty(dirtyNow);
-    status("");
+}
+
+/** after a save: the Save button follows the shown file, each tab's ● its own file */
+function showDirtyState(): void {
+    if (!editor || typingsShown) return;
+    setDirty(shownDirty());
+    syncDirtyTabs();
 }
 
 /** an element React rendered (for focus) */
@@ -157,14 +168,30 @@ const tweakDataModels = new Map<string, any>();
 let workspaceLoaded = false;
 let tweakDataLoaded = false;
 
-function syncTweakDataModel(f: TweakDataFile, force: boolean): void {
+function syncTweakDataModel(f: TweakDataFile): void {
     const id = tweakDataId(f.path);
     const m = tweakDataModels.get(id);
-    if (!m || m.isDisposed() || m.getValue() === f.text || (!force && modelDirty(m))) return;
+    if (!m || m.isDisposed() || m.getValue() === f.text || modelDirty(m)) return;
     applyingExternal = true;
     m.setValue(f.text);
     applyingExternal = false;
     setBaseline(m, f.text);
+}
+
+/**
+ * A file was saved (or reset) with `sent`: `stored` (null: there's no such
+ * file now) is its new baseline, and its model shows it unless edits were
+ * made while saving (they stay, unsaved).
+ */
+function settleSaved(m: any, sent: string | null, stored: string | null): void {
+    if (!m || m.isDisposed()) return;
+    const text = stored ?? sent ?? "";
+    if ((sent === null || m.getValue() === sent) && m.getValue() !== text) {
+        applyingExternal = true;
+        m.setValue(text);
+        applyingExternal = false;
+    }
+    setBaseline(m, text);
 }
 
 function applySettingsSwitch(f: TweakDataFile): boolean {
@@ -176,19 +203,21 @@ function applySettingsSwitch(f: TweakDataFile): boolean {
     return true;
 }
 
-async function loadSettingsModel(force = false): Promise<void> {
+/** settings.json from storage; its model keeps unsaved edits. Answers the stored text. */
+async function loadSettingsModel(): Promise<string | undefined> {
     if (!editor) return;
     const monaco = (window as any).monaco;
     const { text } = await send({ type: "getSettingsJson" });
     if (!settingsModel) {
         settingsModel = monaco.editor.createModel(text, "json", monaco.Uri.parse("file:///" + SETTINGS_FILE));
         setBaseline(settingsModel, text);
-    } else if (settingsModel.getValue() !== text && (force || !modelDirty(settingsModel))) {
+    } else if (settingsModel.getValue() !== text && !modelDirty(settingsModel)) {
         applyingExternal = true;
         settingsModel.setValue(text);
         applyingExternal = false;
         setBaseline(settingsModel, text);
     }
+    return text;
 }
 
 /**
@@ -196,7 +225,7 @@ async function loadSettingsModel(force = false): Promise<void> {
  * them from storage). Reloaded when scripts, params or stores change; an
  * open file with unsaved edits keeps them.
  */
-async function loadTweakData(force = false): Promise<void> {
+async function loadTweakData(): Promise<void> {
     if (!editor) return;
     const monaco = (window as any).monaco;
     const { files } = (await send({ type: "getTweakDataFiles" })) ?? {};
@@ -205,7 +234,7 @@ async function loadTweakData(force = false): Promise<void> {
     explorer.tweakData = ref(tweakData.map(({ path, root }) => ({ path, root })));
     for (const f of tweakData) {
         applySettingsSwitch(f);
-        syncTweakDataModel(f, force);
+        syncTweakDataModel(f);
     }
     for (const [id, m] of tweakDataModels) {
         if (tweakData.some((f) => tweakDataId(f.path) === id) || modelDirty(m)) continue;
@@ -229,6 +258,8 @@ async function selectTweakData(id: string): Promise<void> {
     showWelcome(false);
     // fresh from storage, unless this file has unsaved edits (they stay in its tab)
     await loadTweakData();
+    // another file was opened meanwhile
+    if (selectedId !== id || typingsShown) return;
     const f = tweakData.find((x) => tweakDataId(x.path) === id);
     let m = tweakDataModels.get(id);
     if (!m && f) {
@@ -250,15 +281,19 @@ async function selectTweakData(id: string): Promise<void> {
 
 async function saveTweakData(id: string): Promise<void> {
     const path = tweakDataPathOf(id);
+    const m = tweakDataModels.get(id);
+    if (!m || m.isDisposed()) return;
+    const text = m.getValue();
     setSaveState("saving");
-    const res = await send({ type: "applyTweakDataFile", path, text: editor.getValue() });
+    const res = await send({ type: "applyTweakDataFile", path, text });
     if (res?.error) {
-        setSaveState("unsaved");
+        showDirtyState();
         status(`${path}: ${res.error}`, "error");
         return;
     }
-    await loadTweakData(true);
-    setDirty(false);
+    await loadTweakData();
+    settleSaved(m, text, tweakData.find((f) => f.path === path)?.text ?? null);
+    showDirtyState();
     status("");
     await refresh();
 }
@@ -272,8 +307,17 @@ async function resetTweakData(path: string): Promise<void> {
     if (!confirm(`Delete ${path}? ${path.endsWith("/" + TWEAK_SETTINGS_FILE) ? "The tweak goes back to on, with its params' defaults." : "The store starts over from its defaults."}`)) return;
     const res = await send({ type: "applyTweakDataFile", path, text: null });
     if (res?.error) return status(`${path}: ${res.error}`, "error");
-    if (selectedId === tweakDataId(path)) setDirty(false);
-    await loadTweakData(true);
+    await loadTweakData();
+    // its unsaved edits go with it; other files keep theirs
+    const m = tweakDataModels.get(tweakDataId(path));
+    const now = tweakData.find((f) => f.path === path)?.text ?? null;
+    if (m && now === null && !m.isDisposed()) {
+        if (selectedId === tweakDataId(path)) showNoFile();
+        m.dispose();
+        tweakDataModels.delete(tweakDataId(path));
+    } else settleSaved(m, null, now);
+    showDirtyState();
+    renderList();
     await refresh();
     status(`deleted ${path}`);
 }
@@ -286,6 +330,8 @@ async function selectSettings(): Promise<void> {
     renderList();
     // fresh from storage, unless it has unsaved edits (they stay in its tab)
     await loadSettingsModel();
+    // another file was opened meanwhile
+    if (selectedId !== SETTINGS_ID || typingsShown || !settingsModel) return;
     if (editor.getModel() !== settingsModel) {
         captureViewState();
         editor.setModel(settingsModel);
@@ -296,19 +342,24 @@ async function selectSettings(): Promise<void> {
 }
 
 async function saveSettings(): Promise<void> {
+    const m = settingsModel;
+    if (!m || m.isDisposed()) return;
+    const text = m.getValue();
     setSaveState("saving");
-    const res = await send({ type: "applySettingsJson", text: editor.getValue() });
+    const res = await send({ type: "applySettingsJson", text });
     if (res && res.error) {
-        setSaveState("unsaved");
+        showDirtyState();
         status(`${SETTINGS_FILE}: ${res.error}`, "error");
         return;
     }
-    await loadSettingsModel(true);
-    setDirty(false);
+    settleSaved(m, text, (await loadSettingsModel()) ?? null);
+    showDirtyState();
     status("");
     await refresh();
 }
 
+/** files deleted elsewhere, kept for their unsaved edits (unsavedFiles.ts) */
+let unsavedDeleted = new Set<string>();
 let refreshVersion = 0;
 let latestRefresh: Promise<void>;
 function refresh(): Promise<void> {
@@ -324,20 +375,14 @@ async function refreshWorkspace(version: number): Promise<void> {
     scripts = listed.map((s) => withScriptSwitch(s, scriptSwitches));
     dataFiles = data || [];
     folders = dirs || [];
+    // deleted elsewhere while edited here (in any tab): keep the file and its
+    // model so the unsaved text isn't lost; saving offers to recreate it
+    const kept = keepUnsaved(prev, prevData, scripts, dataFiles, (id) => modelDirty(models.get(id) ?? dataModels.get(id)), unsavedDeleted);
+    scripts = kept.scripts;
+    dataFiles = kept.dataFiles;
+    unsavedDeleted = kept.kept;
+    for (const path of kept.newlyDeleted) status(`"${path}" was deleted elsewhere — its tab keeps your unsaved edits; save to recreate it`, "error");
     const known = (id: string): boolean => scripts.some((s) => s.id === id) || dataFiles.some((d) => d.id === id);
-    if (dirty && selectedId && !isVirtualRootId(selectedId) && !known(selectedId)) {
-        // deleted elsewhere while edited here: keep the buffer (and its
-        // model) so the unsaved text isn't lost; saving offers to recreate
-        const orphan = prev.find((s) => s.id === selectedId);
-        const orphanData = prevData.find((d) => d.id === selectedId);
-        if (orphan) {
-            scripts = [...scripts, orphan];
-            status(`"${orphan.meta.name}" was deleted elsewhere — save to recreate it`, "error");
-        } else if (orphanData) {
-            dataFiles = [...dataFiles, orphanData];
-            status(`"${orphanData.path}" was deleted elsewhere — save to recreate it`, "error");
-        }
-    }
     const firstLoad = !workspaceLoaded;
     workspaceLoaded = true;
     const saved = firstLoad ? loadTabs() : null;
@@ -384,6 +429,7 @@ function syncTabs(): void {
     if (selectedId && !tabs.list.some((t) => t.id === selectedId)) openInTab(selectedId);
     const gone = (id: string): boolean =>
         id !== selectedId &&
+        !modelDirty(modelOf(id)) &&
         (isTweakDataId(id) ? tweakDataLoaded && !tweakData.some((f) => tweakDataId(f.path) === id) : id !== SETTINGS_ID && workspaceLoaded && !scripts.some((s) => s.id === id) && !dataFiles.some((d) => d.id === id));
     if (tabs.list.some((t) => gone(t.id))) flushSync(() => void (tabs.list = tabs.list.filter((t) => !gone(t.id))));
     syncDirtyTabs();
@@ -1112,25 +1158,27 @@ function navigateForward(): void {
 }
 
 // Saves run one at a time: a second ⌘S fired before the first returns must
-// send the baseline the first one set, or it looks like a conflict.
+// send the baseline the first one set, or it looks like a conflict. Each saves
+// the file that was open when it was asked for, from that file's own model.
 let saveChain: Promise<void> = Promise.resolve();
 function saveCurrent(): Promise<void> {
-    const p = saveChain.then(saveCurrentNow);
+    if (typingsShown || !editor) return saveChain; // read-only
+    const id = selectedId;
+    if (!id) return saveChain;
+    const p = saveChain.then(() => saveFile(id));
     saveChain = p.catch(() => {});
     return p;
 }
 
-async function saveCurrentNow(): Promise<void> {
-    if (typingsShown) return; // read-only
-    if (selectedId === SETTINGS_ID) return saveSettings();
-    if (isTweakDataId(selectedId)) return saveTweakData(selectedId!);
-    if (!selectedId || !editor) return;
-    if (isDataId(selectedId)) return saveDataFileNow(selectedId);
-    const code = editor.getValue();
-    const name = scripts.find((s) => s.id === selectedId)?.meta.name || "Untitled script";
-    const id = selectedId;
+async function saveFile(id: string): Promise<void> {
+    if (id === SETTINGS_ID) return saveSettings();
+    if (isTweakDataId(id)) return saveTweakData(id);
+    if (isDataId(id)) return saveDataFileNow(id);
     const m = models.get(id);
-    const base = m ? baselines.get(m.uri.toString()) : undefined;
+    if (!m || m.isDisposed()) return;
+    const code = m.getValue();
+    const name = scripts.find((s) => s.id === id)?.meta.name || "Untitled script";
+    const base = baselines.get(m.uri.toString());
     setSaveState("saving");
     let result = await send({ type: "saveScript", id, code, name, base });
     if (result?.conflict) {
@@ -1141,13 +1189,13 @@ async function saveCurrentNow(): Promise<void> {
             return;
         }
         if (choice === "theirs") {
-            if (!deleted && m) {
+            if (!deleted) {
                 applyingExternal = true;
                 m.setValue(result.code);
                 applyingExternal = false;
                 setBaseline(m, result.code);
-            }
-            setDirty(false);
+            } else setBaseline(m, m.getValue());
+            showDirtyState();
             await refresh();
             renderList();
             return;
@@ -1160,21 +1208,21 @@ async function saveCurrentNow(): Promise<void> {
         status(`save failed: ${result.error}`, "error");
     } else {
         status("");
-        if (m) setBaseline(m, code); // the stored text is now the baseline
+        setBaseline(m, code); // the stored text is now the baseline
     }
-    // edits typed while saving keep the file unsaved
-    if (editor.getModel() === m) updateDirty();
-    else setDirty(false);
+    // edits typed while saving keep the file unsaved; another file shown meanwhile keeps its own state
+    showDirtyState();
     await refresh();
     renderList();
 }
 
 /** ⌘S on a data file: as a script's save, with the same conflict check */
 async function saveDataFileNow(id: string): Promise<void> {
-    const data = dataFiles.find((d) => d.id === id)!;
-    const text = editor.getValue();
+    const data = dataFiles.find((d) => d.id === id);
     const m = dataModels.get(id);
-    const base = m ? baselines.get(m.uri.toString()) : undefined;
+    if (!data || !m || m.isDisposed()) return;
+    const text = m.getValue();
+    const base = baselines.get(m.uri.toString());
     setSaveState("saving");
     let result = await send({ type: "saveDataFile", id, text, base });
     if (result?.conflict) {
@@ -1185,13 +1233,13 @@ async function saveDataFileNow(id: string): Promise<void> {
             return;
         }
         if (choice === "theirs") {
-            if (!deleted && m) {
+            if (!deleted) {
                 applyingExternal = true;
                 m.setValue(result.text);
                 applyingExternal = false;
                 setBaseline(m, result.text);
-            }
-            setDirty(false);
+            } else setBaseline(m, m.getValue());
+            showDirtyState();
             await refresh();
             return;
         }
@@ -1200,10 +1248,9 @@ async function saveDataFileNow(id: string): Promise<void> {
     if (!result || result.error) status(`save failed: ${result?.error ?? "no answer"}`, "error");
     else {
         status("");
-        if (m) setBaseline(m, text);
+        setBaseline(m, text);
     }
-    if (editor.getModel() === m) updateDirty();
-    else setDirty(false);
+    showDirtyState();
     await refresh();
 }
 
@@ -1619,7 +1666,7 @@ function setupSettings(): void {
                 scripts = scripts.map((s) => withScriptSwitch(s, scriptSwitches));
                 explorer.scripts = ref(scripts);
                 updateEnabledToggle();
-                for (const f of tweakData) if (applySettingsSwitch(f)) syncTweakDataModel(f, false);
+                for (const f of tweakData) if (applySettingsSwitch(f)) syncTweakDataModel(f);
             }
         }
         if (c[BODY_CAP_KEY]) settings.bodyCap = bodyCap(c[BODY_CAP_KEY].newValue);
@@ -2389,6 +2436,8 @@ function closeTabs(ids: string[]): void {
     const losing = ids.filter((id) => tabs.dirty.has(id));
     if (losing.length && !confirm(losing.length === 1 ? `Discard unsaved changes to ${fileNameOf(losing[0])}?` : `Discard unsaved changes to ${losing.length} files?\n\n${losing.map(fileNameOf).join("\n")}`)) return;
     for (const id of losing) revertModel(id);
+    // a file deleted elsewhere was kept for its edits: now it goes
+    if (losing.some((id) => unsavedDeleted.has(id))) void refresh();
     let list = tabs.list;
     let next = selectedId;
     for (const id of ids) {

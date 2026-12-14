@@ -719,7 +719,8 @@ body.dock-dragging iframe, body.dock-dragging #monaco-host { pointer-events: non
     display: flex;
     align-self: stretch;
     flex: 1 1 0;
-    min-width: 0;
+    /* a long status line shrinks before the tabs do */
+    min-width: min(240px, 40%);
     margin: -8px 0 -8px -12px;
     overflow-x: auto;
     overflow-y: hidden;

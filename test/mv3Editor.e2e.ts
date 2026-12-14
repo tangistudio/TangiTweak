@@ -241,7 +241,7 @@ await runMv3(async ({ ctx, extId, PORT, ORIGIN, check }) => {
     await mgr.locator("#log-header-title").click();
     // editor tabs: a file opened from the Explorer takes the preview tab; edited, it stays, and its unsaved edits survive switching tabs
     {
-        const tab = (id: string) => `#editor-tabs .editor-tab#editor-tab-${id}`;
+        const tab = (id: string) => `#editor-tabs .editor-tab[id="editor-tab-${encodeURIComponent(id)}"]`;
         const value = (): Promise<string> => mgr.evaluate(() => (window as any).monaco.editor.getEditors()[0].getValue() as string);
         const tabIds = (): Promise<string[]> => mgr.evaluate(() => [...document.querySelectorAll("#editor-tabs .editor-tab")].map((t) => `${t.classList.contains("preview") ? "~" : ""}${decodeURIComponent(t.id.slice("editor-tab-".length))}${t.classList.contains("dirty") ? "*" : ""}`));
         const asked: string[] = [];
@@ -283,6 +283,69 @@ await runMv3(async ({ ctx, extId, PORT, ORIGIN, check }) => {
             /Discard unsaved changes to TabB\/index\.ts\?/.test(afterClose.asked.join()) && !afterClose.tabs.some((t) => t.includes("s_tabB")) && afterClose.value === "// a\n" && stored === "// b\n" && reopened === "// b\n",
             JSON.stringify({ ...afterClose, stored, reopened })
         );
+        const shown = (): Promise<{ uri: string; value: string }> =>
+            mgr.evaluate(() => {
+                const m = (window as any).monaco.editor.getEditors()[0].getModel();
+                return { uri: m ? String(m.uri) : "", value: m ? m.getValue() : "" };
+            });
+        const row = (id: string) => `#script-list li.script-item[data-id="${id}"]`;
+        // settings.json loads from the background; a script opened before it arrives stays shown, and Save saves the script
+        await openScript("s_tabA", "TabA");
+        await mgr.evaluate((r: string[]) => {
+            (document.querySelector(r[0]) as HTMLElement).click();
+            (document.querySelector(r[1]) as HTMLElement).click();
+        }, [row("__settings__"), row("s_tabB")]);
+        await mgr.waitForTimeout(1000);
+        const raced = await shown();
+        check("tabs: a file opened while settings.json loads stays shown", raced.uri.endsWith("/TabB/index.ts") && raced.value === "// b\n", JSON.stringify(raced));
+        // saving one data folder file leaves another's unsaved edits alone
+        const appendNewline = () => mgr.evaluate(() => {
+            const ed = (window as any).monaco.editor.getEditors()[0];
+            const end = ed.getModel().getFullModelRange().getEndPosition();
+            ed.executeEdits("t", [{ range: { startLineNumber: end.lineNumber, startColumn: end.column, endLineNumber: end.lineNumber, endColumn: end.column }, text: "\n" }]);
+        });
+        const dataA = "tdata:TabA/.tweak/settings.json";
+        const dataB = "tdata:TabB/.tweak/settings.json";
+        await mgr.click(row(dataA));
+        await mgr.waitForFunction(() => /TabA\/\.tweak\/settings\.json$/.test(String((window as any).monaco.editor.getEditors()[0].getModel()?.uri)), null, { timeout: 8000 }).catch(() => {});
+        const aBefore = (await shown()).value;
+        await appendNewline();
+        await mgr.click(row(dataB));
+        await mgr.waitForFunction(() => /TabB\/\.tweak\/settings\.json$/.test(String((window as any).monaco.editor.getEditors()[0].getModel()?.uri)), null, { timeout: 8000 }).catch(() => {});
+        await appendNewline();
+        await mgr.locator("#btn-save").click();
+        await mgr.waitForFunction(() => document.querySelector("#btn-save")?.getAttribute("data-state") === "saved", null, { timeout: 8000 }).catch(() => {});
+        const afterSave = { tabs: await tabIds(), save: await mgr.getAttribute("#btn-save", "data-state") };
+        await mgr.click(tab(dataA));
+        await mgr.waitForFunction(() => /TabA\/\.tweak\/settings\.json$/.test(String((window as any).monaco.editor.getEditors()[0].getModel()?.uri)), null, { timeout: 8000 }).catch(() => {});
+        const aAfter = (await shown()).value;
+        check(
+            "tabs: saving a data folder file keeps another's unsaved edits; the saved one is clean",
+            aBefore.length > 0 && aAfter === aBefore + "\n" && afterSave.tabs.includes(`${dataA}*`) && afterSave.tabs.includes(dataB) && afterSave.save === "saved",
+            JSON.stringify({ aBefore, aAfter, ...afterSave })
+        );
+        await mgr.click(`${tab(dataA)} .editor-tab-close`);
+        // a file deleted elsewhere keeps its unsaved edits, also in a tab that isn't shown
+        await openScript("s_tabB", "TabB");
+        await mgr.waitForFunction(() => String((window as any).monaco.editor.getEditors()[0].getModel()?.uri).endsWith("/TabB/index.ts"), null, { timeout: 8000 }).catch(() => {});
+        await mgr.evaluate(() => (window as any).monaco.editor.getEditors()[0].trigger("t", "type", { text: "// keep me\n" }));
+        await mgr.click(`${row("s_tabA")}`);
+        await mgr.waitForFunction(() => String((window as any).monaco.editor.getEditors()[0].getModel()?.uri).endsWith("/TabA/index.ts"), null, { timeout: 8000 }).catch(() => {});
+        await mgrSend({ type: "deleteScript", id: "s_tabB" });
+        await mgr.waitForTimeout(1500);
+        const orphanTabs = await tabIds();
+        await mgr.click(tab("s_tabB")).catch(() => {});
+        await mgr.waitForTimeout(500);
+        const orphan = await shown();
+        check(
+            "tabs: a file deleted elsewhere keeps its tab and unsaved edits when it isn't the shown one",
+            orphanTabs.some((t) => t.includes("s_tabB*")) && orphan.uri.endsWith("/TabB/index.ts") && orphan.value.startsWith("// keep me"),
+            JSON.stringify({ orphanTabs, orphan })
+        );
+        await mgr.click(`${tab("s_tabB")} .editor-tab-close`).catch(() => {});
+        await mgr.waitForTimeout(800);
+        const closedOrphan = { tabs: await tabIds(), row: !!(await mgr.$(row("s_tabB"))) };
+        check("tabs: closing it drops the deleted file", !closedOrphan.tabs.some((t) => t.includes("s_tabB")) && !closedOrphan.row, JSON.stringify(closedOrphan));
         mgr.off("dialog", onDialog);
         await deleteTweak(mgrSend, "TabA");
         await deleteTweak(mgrSend, "TabB");
