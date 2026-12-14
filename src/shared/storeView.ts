@@ -98,10 +98,19 @@ export function jsonWrite(root: any, op: any[], fix: (f: () => void) => void, wh
         fix(() => void (parent[key] = null));
         return [["set", keys, null]];
     };
-    if (kind === "delete") return inArray && isIndex(key) ? nullItem() : [["del", keys]];
+    if (kind === "delete") return inArray && isIndex(key) ? nullItem() : inArray ? [] : [["del", keys]];
     if (kind !== "set") return [];
     const v = op[2];
     const prev = op[3];
+    // an array's named property (`list.total = 3`) isn't JSON: no other copy would have it
+    if (inArray && key !== "length" && !isIndex(key)) {
+        if (v === undefined) return [];
+        fix(() => {
+            if (prev === undefined) delete parent[key];
+            else parent[key] = prev;
+        });
+        throw new TypeError(`${where}: ${keys.join(".")}: an array holds only items, a named property on it isn't JSON — ${STORE_JSON}`);
+    }
     if (inArray && key === "length") {
         const was = typeof prev === "number" ? prev : 0;
         if (typeof v !== "number" || v <= was) return [["set", keys, v]];
@@ -128,21 +137,42 @@ export function jsonWrite(root: any, op: any[], fix: (f: () => void) => void, wh
             if (prev === undefined) delete parent[key];
             else parent[key] = prev;
             // a push that's undone leaves no hole
-            if (inArray) while (parent.length && !(parent.length - 1 in parent)) parent.length--;
+            if (inArray) {
+                let n = parent.length;
+                while (n && !(n - 1 in parent)) n--;
+                if (n < parent.length) parent.length = n;
+            }
         });
         const hint = v instanceof Date ? " (store date.toISOString() or date.getTime())" : v instanceof Map ? " (store an object, or [...map])" : v instanceof Set ? " (store [...set])" : "";
         throw new TypeError(`${where}: ${keys.join(".")}: ${why}${hint} — ${STORE_JSON}`);
     }
-    if (changed.v) fix(() => void (parent[key] = json));
-    // a write past the end leaves holes: null, as the other copies apply it
+    // An object is stored as a copy of its JSON, as every other copy of the store has it. Valtio would keep the object
+    // itself (a change made through the original then shows only here) and an object that's already in the store (or
+    // in another store) as one object in two places, where every other copy has two: `x.left = x.right`.
+    // The ops get their own copy: valtio swaps the stored one's insides for proxies.
+    if (changed.v || (json !== null && typeof json === "object")) {
+        const copy = cloneJson(json);
+        fix(() => void (parent[key] = copy));
+    }
+    // a write past the end leaves holes: null, sent as their own writes (every copy applies the same ops, none pads by itself)
     if (inArray && isIndex(key)) {
         const i = Number(key);
         let j = i - 1;
         while (j >= 0 && !(j in parent)) j--;
-        if (j < i - 1)
+        if (j < i - 1) {
+            if (i - 1 - j > MAX_LENGTH_GROWTH) {
+                fix(() => {
+                    delete parent[key];
+                    parent.length = j + 1;
+                });
+                throw new TypeError(`${where}: ${keys.join(".")}: a write leaves at most ${MAX_LENGTH_GROWTH} empty items before it (each is null) — push the values instead`);
+            }
             fix(() => {
                 for (let k = j + 1; k < i; k++) parent[k] = null;
             });
+            const at = keys.slice(0, -1);
+            return [...Array.from({ length: i - 1 - j }, (_, n): StoreOp => ["set", [...at, String(j + 1 + n)], null]), ["set", keys, json]];
+        }
     }
     return [["set", keys, json]];
 }

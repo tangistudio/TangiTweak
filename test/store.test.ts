@@ -621,6 +621,143 @@ describe("tweak.globalStore convergence", () => {
         for (const s of hubs) expect(JSON.parse(JSON.stringify(s))).toEqual(want);
     });
 
+    it("converges under random edits of every kind: holes, aliases, replaced parents, length changes", async () => {
+        const t = setup();
+        const init = () => ({ list: [] as any[], m: {} as Record<string, any>, o: { a: { n: 0 }, b: { n: 0 } } as any });
+        const stores = ["a", "b", "c"].map((c) => t.hub(c).hub.store("s1", "fuzz", init()));
+        await settle();
+        let seed = 11;
+        const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+        const pick = <T,>(xs: T[]): T => xs[Math.floor(rnd() * xs.length)];
+        const edits: ((s: any) => void)[] = [
+            (s) => s.list.push({ n: Math.floor(rnd() * 9) }),
+            (s) => (s.list[s.list.length + Math.floor(rnd() * 4)] = Math.floor(rnd() * 9)),
+            (s) => s.list.length && (s.list.length = Math.floor(rnd() * s.list.length)),
+            (s) => s.list.length && (s.list[Math.floor(rnd() * s.list.length)] = undefined),
+            (s) => s.list.splice(0, 1),
+            (s) => (s.m["k" + Math.floor(rnd() * 4)] = s.o.a),
+            (s) => (s.o.a = s.o.b),
+            (s) => s.o.b && typeof s.o.b === "object" && (s.o.b.n = Math.floor(rnd() * 9)),
+            (s) => s.o.a && typeof s.o.a === "object" && (s.o.a.n = Math.floor(rnd() * 9)),
+            (s) => (s.o = { a: { n: 1 }, b: { n: 2 } }),
+            (s) => delete s.m["k" + Math.floor(rnd() * 4)],
+            (s) => (s.m.list = [...s.list]),
+        ];
+        for (let round = 0; round < 60; round++) {
+            for (const s of stores) pick(edits)(s);
+            if (rnd() < 0.4) await settle();
+        }
+        await settle();
+        const want = t.owner.get("s1", "fuzz")!.data;
+        for (const s of stores) expect(JSON.parse(JSON.stringify(s))).toEqual(want);
+    });
+
+    it("a write far past an array's end reaches every copy, its holes as null", async () => {
+        const t = setup();
+        const A = t.hub("a");
+        const B = t.hub("b");
+        const a = A.hub.store("s1", "x", { list: [] as (number | null)[] });
+        const b = B.hub.store("s1", "x", { list: [] as (number | null)[] });
+        await settle();
+        a.list[1500] = 42;
+        await settle();
+        const want = [...Array(1500).fill(null), 42];
+        expect(a.list).toEqual(want);
+        expect(b.list).toEqual(want);
+        expect(t.owner.get("s1", "x")!.data).toEqual({ list: want });
+        // past 100,000 holes it throws, as length growth does
+        expect(() => (a.list[200_000] = 1)).toThrow(/at most 100000 empty items/);
+        expect(a.list).toHaveLength(1501);
+    });
+
+    it("an object put in two places is two objects, as in every other copy", async () => {
+        const t = setup();
+        const A = t.hub("a");
+        const B = t.hub("b");
+        const init = () => ({ left: { n: 0 }, right: { n: 0 }, items: [{ done: false }] as any[], sorted: [] as any[] });
+        const a = A.hub.store("s1", "x", init());
+        const b = B.hub.store("s1", "x", init());
+        await settle();
+        a.left = a.right;
+        a.sorted = [...a.items];
+        await settle();
+        a.right.n = 5;
+        a.items[0].done = true;
+        await settle();
+        const want = { left: { n: 0 }, right: { n: 5 }, items: [{ done: true }], sorted: [{ done: false }] };
+        expect(JSON.parse(JSON.stringify(a))).toEqual(want);
+        expect(JSON.parse(JSON.stringify(b))).toEqual(want);
+        expect(t.owner.get("s1", "x")!.data).toEqual(want);
+    });
+
+    it("an object changed after it's stored doesn't change the store (only a write through the store does)", async () => {
+        const t = setup();
+        const A = t.hub("a");
+        const B = t.hub("b");
+        const a = A.hub.store("s1", "x", { o: null as any, list: [] as any[] });
+        const b = B.hub.store("s1", "x", { o: null as any, list: [] as any[] });
+        await settle();
+        const o = { n: 1, inner: { z: [1] } };
+        a.o = o;
+        a.list.push(o);
+        o.n = 2;
+        o.inner.z.push(2);
+        await settle();
+        const want = { o: { n: 1, inner: { z: [1] } }, list: [{ n: 1, inner: { z: [1] } }] };
+        expect(JSON.parse(JSON.stringify(a))).toEqual(want);
+        expect(JSON.parse(JSON.stringify(b))).toEqual(want);
+        // a value with an `undefined` inside, and objects below it: the copy sent and the one kept are both plain
+        a.o = { drop: undefined, deep: { z: [1, 2] } };
+        await settle();
+        expect(b.o).toEqual({ deep: { z: [1, 2] } });
+        expect((t.owner.get("s1", "x")!.data as any).o).toEqual({ deep: { z: [1, 2] } });
+    });
+
+    it("a named property on an array throws (JSON has none), the array as before", async () => {
+        const t = setup();
+        const a = t.hub("a").hub.store("s1", "x", { list: [1] as any });
+        await settle();
+        expect(() => (a.list.total = 3)).toThrow(/named property/);
+        expect("total" in a.list).toBe(false);
+        expect(a.list).toEqual([1]);
+    });
+
+    it("an array write the owner can't apply as sent isn't kept by the writer", async () => {
+        const t = setup();
+        const a = t.hub("a").hub.store("s1", "x", { list: [1, 2, 3] });
+        await settle();
+        // the owner's copy moved on without this context hearing yet (as a patch it hasn't received)
+        (t.owner as any).scripts.get("s1").stores.get("x").data.list = [];
+        a.list[2] = 9;
+        await settle();
+        // the owner dropped the write (index 2 is past its list's end): the writer shows what the owner confirmed
+        expect(a.list).toEqual([1, 2, 3]);
+    });
+
+    it("near the size limit, a write that leaves holes counts them", async () => {
+        const t = setup();
+        const a = t.hub("a").hub.store("s1", "big", { pad: "", list: [] as number[] });
+        await settle();
+        // `{"pad":"…","list":[]}`: 100 bytes under 1 MB
+        a.pad = "x".repeat(MB - 20 - 100);
+        await settle();
+        // 75 holes (null, each 5 bytes) and the item: 376 bytes
+        a.list[75] = 1;
+        await settle();
+        expect(a.list).toEqual([]);
+        expect((t.owner.get("s1", "big")!.data as any).list).toEqual([]);
+        expect(t.logs.some((l) => /1 MB|limit/i.test(l))).toBe(true);
+    });
+
+    it("applyOps: an array takes an item up to one past its end, and no deletes", () => {
+        const d: any = { list: [1] };
+        expect(applyOps(d, [["set", ["list", "3"], 1]])).toHaveLength(0);
+        expect(applyOps(d, [["set", ["list", "01"], 1]])).toHaveLength(0);
+        expect(applyOps(d, [["del", ["list", "0"]]])).toHaveLength(0);
+        expect(applyOps(d, [["set", ["list", "1"], 2], ["set", ["list", "2"], 3]])).toHaveLength(2);
+        expect(d.list).toEqual([1, 2, 3]);
+    });
+
     it("notifies valtio subscribers only for changed paths", async () => {
         const t = setup();
         const A = t.hub("a");

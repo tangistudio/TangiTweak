@@ -456,11 +456,13 @@ export class ReplicaHub {
             rep.pending.shift();
             return;
         }
-        if (rep.bytes !== undefined && !rep.pending.some((p) => p.op === a.op)) rep.bytes += opsMaxGrowth(a.ops);
+        // this context's change, applied otherwise than sent (the owner dropped ops it couldn't apply): the view must follow the owner's
+        const ownChanged = !!a.op && rep.pending.some((p) => p.op === a.op);
+        if (rep.bytes !== undefined && !ownChanged) rep.bytes += opsMaxGrowth(a.ops);
         applyOps(rep.data, a.ops);
         rep.rev = a.rev;
         if (a.op) rep.pending = rep.pending.filter((p) => p.op !== a.op);
-        if (!rep.pending.length && !rep.batch.length && !rep.fill && !a.ops.some((o) => isLocalField(rep.proxy, String(o[1][0])))) {
+        if (!ownChanged && !rep.pending.length && !rep.batch.length && !rep.fill && !a.ops.some((o) => isLocalField(rep.proxy, String(o[1][0])))) {
             // nothing local on top: the proxy shows `data`, so the same ops bring it up to date (no whole-store diff)
             let applied: StoreOp[];
             this.applying = true;

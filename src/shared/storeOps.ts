@@ -101,12 +101,21 @@ const isContainer = (v: unknown): v is Record<string, any> => Array.isArray(v) |
  * Apply ops to `root` in place. An op whose parent path no longer exists
  * (another context replaced or deleted it) is dropped. Returns the ops
  * that applied.
+ *
+ * An array takes only what JSON can show: an item set at an index up to its
+ * length (one past the end appends; writers send a hole's `null`s as their own
+ * sets), and `length` set no higher than it is. Deleting an item would leave
+ * a hole: the writer sends `null` instead. Every copy applies the same ops
+ * the same way, so none pads or trims on its own.
  */
 export function applyOps(root: Json, ops: StoreOp[]): StoreOp[] {
     const applied: StoreOp[] = [];
     for (const op of ops) if (applyOp(root, op)) applied.push(op);
     return applied;
 }
+
+/** a canonical array index: "0", "12" (not "01", "-1", "1.5") */
+export const isArrayIndex = (k: string | number): boolean => /^(0|[1-9]\d*)$/.test(String(k));
 
 function applyOp(root: Json, op: StoreOp): boolean {
     const path = op[1];
@@ -119,7 +128,7 @@ function applyOp(root: Json, op: StoreOp): boolean {
     if (!isContainer(at)) return false;
     const key = path[path.length - 1];
     if (op[0] === "del") {
-        if (Array.isArray(at) && String(key) === "length") return false;
+        if (Array.isArray(at)) return false;
         delete (at as any)[key];
         return true;
     }
@@ -129,12 +138,7 @@ function applyOp(root: Json, op: StoreOp): boolean {
         at.length = n;
         return true;
     }
-    if (Array.isArray(at)) {
-        const i = Number(key);
-        if (!Number.isInteger(i) || i < 0 || i > at.length + 1000) return false;
-        // holes left by a sparse write become null, as JSON would have it
-        while (at.length < i) at.push(null);
-    }
+    if (Array.isArray(at) && (!isArrayIndex(key) || Number(key) > at.length)) return false;
     (at as any)[key] = cloneJson(op[2]);
     return true;
 }
@@ -175,20 +179,14 @@ export function persistedPart(data: Json | any, persist: boolean | string[] | un
  * Conservative upper bound on how many serialized JSON bytes `ops` can add to
  * a store, inspecting only the incoming ops rather than cloning/stringifying
  * the whole store. When `cachedBytes + opsMaxGrowth(ops) <= STORE_MAX_BYTES`,
- * a store applies ops in place without deep-cloning or measuring it.
+ * a store applies ops in place without deep-cloning or measuring it. An op
+ * never pads an array (see {@link applyOps}): a hole's `null` is an op of its own.
  */
 export function opsMaxGrowth(ops: StoreOp[]): number {
     let growth = 0;
     for (const o of ops) {
         if (o[0] !== "set") continue;
-        for (const seg of o[1]) {
-            if (typeof seg === "number") {
-                // sparse array write can pad `null,` (5 bytes) up to index
-                growth += Math.max(1, seg) * 5 + 4;
-            } else {
-                growth += seg.length + 6;
-            }
-        }
+        for (const seg of o[1]) growth += String(seg).length + 6;
         growth += jsonBytes(o[2]) + 2;
     }
     return growth;

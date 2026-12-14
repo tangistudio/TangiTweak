@@ -2195,6 +2195,9 @@ declare namespace TangiTweak {
          *   (untrusted site world: use {@link siteStore}).
          *
          * Call at top level; values must be JSON (≤ 1 MB, or Settings `storeCap`, up to 10 MB).
+         * As in every store, an object you assign is stored as a copy: change it through the
+         * store (`state.o.n = 2`), not through the object you assigned, and `state.a = state.b`
+         * makes two objects.
          *
          * @param id The store's ID, unique in the tweak: lowercase letters,
          *   digits, `-`, `_` and `.` (not first).
