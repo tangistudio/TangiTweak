@@ -585,7 +585,10 @@ nothing to optimize. Click the badge to open **Settings → Optimized code**.
 The **Tweaks** table below it lists every enabled tweak with packages: what
 it runs, its package size (development → optimized) and a mode that
 overrides the global one for that tweak only. For example: keep Auto, but
-set the tweak you're debugging a package in to Always development.
+set the tweak you're debugging a package in to Always development. A page
+has one copy of each package module, so a module that a tweak in
+development imports stays as written for the optimized tweaks that import
+it too (they're optimized except for those modules).
 
 **Pros and cons** (the same table is in Settings):
 

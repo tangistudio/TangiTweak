@@ -208,7 +208,7 @@ export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, 
     const libsOf = shippedLibs(scripts, analyzed, [], pkgs, {});
     const used = new Map<string, string>();
     const minUsed = new Map<string, string>();
-    const out: SiteScript[] = [];
+    const planned: { s: Script; routes: SiteScript["routes"]; units: string[]; keys: string[]; pkgMods: PackageMod[]; devSig: string; optimize: boolean }[] = [];
     for (const s of scripts) {
         const a = analyzed.get(s.id);
         if (!s.enabled || !a || a.error || !a.meta.active) continue;
@@ -233,12 +233,18 @@ export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, 
             units: [],
             keys: [...keys, ...pkgMods.map((m) => m.key)],
         });
-        const optimize = !!modes?.optimize(s.id, devSig);
+        planned.push({ s, routes, units, keys, pkgMods, devSig, optimize: !!modes?.optimize(s.id, devSig) });
+    }
+    // A page has one function per package module (by its key), whichever tweak's registration
+    // runs first: a module a tweak in development imports stays as written for every tweak
+    const asWritten = new Set(planned.flatMap((p) => (p.optimize ? [] : p.pkgMods.map((m) => m.key))));
+    const out: SiteScript[] = [];
+    for (const { s, routes, units, keys, pkgMods, devSig, optimize } of planned) {
         const mods = pkgMods.map((m) => ({ key: m.key, js: m.js }));
         const built = !optimize
             ? pkgMods
             : pkgMods.map((m) => {
-                  const min = modes!.minified(m.key);
+                  const min = asWritten.has(m.key) ? undefined : modes!.minified(m.key);
                   if (min === undefined) return m;
                   minUsed.set(m.key, min);
                   return { ...m, js: min, min: true };
@@ -252,7 +258,7 @@ export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, 
             units,
             keys,
             routes,
-            bundle: { devSig, mods, optimize },
+            bundle: { devSig, mods, optimize, ...(optimize && pkgMods.some((m) => asWritten.has(m.key)) ? { shared: pkgMods.filter((m) => asWritten.has(m.key)).map((m) => m.key) } : {}) },
         });
     }
     packageUnitCache = used;

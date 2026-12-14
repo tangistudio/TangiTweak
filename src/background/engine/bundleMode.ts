@@ -49,6 +49,8 @@ export interface SiteBundle {
     mods: { key: string; js: string }[];
     /** Whether this build gave it optimized code. */
     optimize: boolean;
+    /** Its package modules kept as written although it's optimized: a tweak in development imports them too (a page has one copy of each). */
+    shared?: string[];
 }
 
 /** how long a tweak's code goes unchanged before Auto optimizes it */
@@ -332,11 +334,12 @@ export function bundleStatuses(): Record<string, BundleStatus> {
         let devBytes = 0;
         let optimizedBytes = 0;
         let done = 0;
+        const shared = new Set(bundle.shared);
         for (const m of bundle.mods) {
-            const min = minifiedBodies.get(m.key);
+            const min = shared.has(m.key) ? undefined : minifiedBodies.get(m.key);
             devBytes += m.js.length;
             optimizedBytes += (min ?? m.js).length;
-            if (min !== undefined || unminifiable.has(m.key)) done++;
+            if (min !== undefined || unminifiable.has(m.key) || shared.has(m.key)) done++;
         }
         const mode = modeOf(id);
         const wants = bundle.optimize || mode === "optimized";

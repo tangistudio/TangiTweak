@@ -64,9 +64,8 @@ describe("optimized onSite code (siteScripts)", () => {
     const modes = (optimized: string[]): BundleModes => ({ optimize: (id) => optimized.includes(id), minified: (k) => minified.get(k) });
 
     it("an optimized tweak's package unit has the minified bodies under the same keys, and a registration that differs", () => {
-        const ts = [tweak("a"), tweak("b")];
-        const [devA, devB] = build(ts, modes([]));
-        const [optA, optB] = build(ts, modes(["a"]));
+        const [devA] = build([tweak("a")], modes([]));
+        const [optA] = build([tweak("a")], modes(["a"]));
         // own code stays as written
         expect(optA.units[0]).toBe(devA.units[0]);
         // the package unit: same push keys, smaller code, same exports
@@ -80,10 +79,23 @@ describe("optimized onSite code (siteScripts)", () => {
         expect(optA.keys).not.toEqual(devA.keys);
         expect(optA.bundle!.devSig).toBe(devA.bundle!.devSig);
         expect(optA.bundle!.optimize).toBe(true);
-        // b, not optimized, keeps the module as written
-        expect(optB.units).toEqual(devB.units);
         // a frame asking for those keys gets the body the registration has
         expect(bundleSiteUnits({ domHandlers: [], libs: X.map((u) => ({ name: u, pkg: pkgs.modules[u], fk: keyOf(u) })) }, new Set(X.map(keyOf)))).toEqual([optA.units[1]]);
+    });
+
+    it("a package module a tweak in development imports stays as written for every tweak (a page has one copy)", () => {
+        const ts = [tweak("a"), tweak("b")];
+        const [devA, devB] = build(ts, modes([]));
+        const [optA, optB] = build(ts, modes(["a"]));
+        // whichever registration a page runs first, the module is the one b debugs
+        expect(optA.units).toEqual(devA.units);
+        expect(optB.units).toEqual(devB.units);
+        expect(optA.bundle).toMatchObject({ optimize: true, shared: X.map(keyOf) });
+        expect(bundleSiteUnits({ domHandlers: [], libs: X.map((u) => ({ name: u, pkg: pkgs.modules[u], fk: keyOf(u) })) }, new Set(X.map(keyOf)))).toEqual([devA.units[1]]);
+        // both optimized: both minified
+        const [bothA, bothB] = build(ts, modes(["a", "b"]));
+        expect(bothA.units[1]).toBe(bothB.units[1]);
+        expect(bothA.units[1].length).toBeLessThan(devA.units[1].length);
     });
 
     it("a module without a minified body runs as written", () => {
