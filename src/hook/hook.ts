@@ -521,12 +521,9 @@ import { watchCall, type CallWatch } from "../shared/callWatch";
             return commit();
         }
 
-        const injected = (document.currentScript as HTMLScriptElement | null)
-            ? "document.currentScript"
-            : (document.querySelector("script[data-res-override-hook]") ? "script tag (already in DOM)" : "bundle message");
         const fire = ({ scriptId, name, when, d, exposer, life, gen }: (typeof compiledDocument)[number], url = location.href) => {
             try {
-                scriptLogUp(scriptId, "debug", scriptLogLine(name, "onSite", `running (${when}) on ${url} [${document.readyState}], hook injected via ${injected}`));
+                scriptLogUp(scriptId, "debug", scriptLogLine(name, "onSite", `running (${when}) on ${url} [${document.readyState}]`));
                 const report = (e: unknown) => scriptLogUp(scriptId, "error", formatScriptError(name, e, "onSite"));
                 fireRun(life, gen, d, (signal) => ({ ...makeCtx(url, "GET"), onNavigate: navsOf(scriptId).onNavigate(signal, report) }), exposer, report);
                 window.postMessage({ source: HOOK_SOURCE, kind: "scriptRan", scriptId, name, api: "onSite" }, "/");

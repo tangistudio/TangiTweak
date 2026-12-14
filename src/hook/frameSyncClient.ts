@@ -26,7 +26,7 @@ export interface FrameSyncClientDeps {
 
 export interface FrameSyncClient {
     askBundle: () => Promise<BundleResponse>;
-    primeEarlyBundle: (injectHook: () => void) => void;
+    primeEarlyBundle: () => void;
     handleStatusRequest: () => void;
     requestMissingUnits: (keys: unknown[]) => void;
     applyBundleUpdate: (onAfter?: () => void) => void;
@@ -96,9 +96,8 @@ export function createFrameSyncClient(deps: FrameSyncClientDeps): FrameSyncClien
     return {
         askBundle,
 
-        primeEarlyBundle(injectHook: () => void) {
+        primeEarlyBundle() {
             const early = (earlyBundle = askBundle());
-            injectHook();
             void early.then(({ resp, url, seq }) =>
                 guard(() => {
                     if (earlyBundle !== early || isDead()) return;
