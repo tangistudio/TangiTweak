@@ -25,4 +25,3 @@ describe("minifyModule", () => {
         await expect(minifyModule("module.exports = {")).rejects.toThrow();
     });
 });
-

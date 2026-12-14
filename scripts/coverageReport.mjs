@@ -11,7 +11,9 @@
  *   node scripts/coverageReport.mjs --report   report from the last run's data
  *   --e2e=<suites>                             only these e2e suites (comma-separated)
  *
- * Writes coverage/e2e-only.md (and .json); prints the summary.
+ * Writes coverage/e2e-only.md (and .json); prints the summary. A suite that
+ * failed (or crashed part way) leaves its coverage short: the report still
+ * comes out, marked incomplete, and the command exits 1.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -26,27 +28,40 @@ const fakeDir = path.join(out, "fake");
 const args = process.argv.slice(2);
 const opt = (name) => args.find((a) => a.startsWith(`--${name}=`))?.split("=")[1];
 
+/** the last run's failed suites, kept so `--report` says it too */
+const runFile = path.join(out, "run.json");
 if (!args.includes("--report")) {
-    rmSync(e2eDir, { recursive: true, force: true });
-    rmSync(fakeDir, { recursive: true, force: true });
+    // nothing from an earlier run may pass for this one's
+    for (const d of [e2eDir, fakeDir, path.join(out, "unit")]) rmSync(d, { recursive: true, force: true });
+    rmSync(runFile, { force: true });
     mkdirSync(out, { recursive: true });
     const env = { ...process.env, TT_SOURCEMAP: "1", E2E_COVERAGE: e2eDir };
-    const run = (cmd, argv, extra = {}) => spawnSync(cmd, argv, { cwd: root, stdio: "inherit", env: { ...env, ...extra } });
+    const failed = [];
+    const run = (what, cmd, argv, extra = {}) => {
+        const r = spawnSync(cmd, argv, { cwd: root, stdio: "inherit", env: { ...env, ...extra } });
+        if (r.status !== 0) failed.push(`${what} ${r.error ? `didn't run (${r.error.message})` : r.signal ? `was killed (${r.signal})` : `failed (exit ${r.status})`}`);
+    };
     console.log("e2e suites with coverage…");
     // --full: every block runs in Chrome too, so "ran in Chrome" is complete
-    run(process.execPath, ["scripts/e2e.mjs", "--full", ...(opt("e2e") ? opt("e2e").split(",") : [])]);
+    run("the e2e suites", process.execPath, ["scripts/e2e.mjs", "--full", ...(opt("e2e") ? opt("e2e").split(",") : [])]);
     console.log("Vitest with coverage (unit tests, and the fake browser's bundles)…");
-    run(process.execPath, ["node_modules/vitest/vitest.mjs", "run", "--coverage", "--coverage.provider=v8", "--coverage.reporter=json", "--coverage.include=src/**", `--coverage.reportsDirectory=${path.join(out, "unit")}`], {
+    run("Vitest", process.execPath, ["node_modules/vitest/vitest.mjs", "run", "--coverage", "--coverage.provider=v8", "--coverage.reporter=json", "--coverage.include=src/**", `--coverage.reportsDirectory=${path.join(out, "unit")}`], {
         NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --no-experimental-webstorage`.trim(),
         FAKE_BROWSER_COVERAGE: fakeDir,
         // the e2e run's source-mapped build is the one to measure
         FAKE_BROWSER_NO_BUILD: "1",
     });
+    writeFileSync(runFile, JSON.stringify({ failed }, null, 2));
 }
+
+const failures = existsSync(runFile) ? JSON.parse(readFileSync(runFile, "utf8")).failed ?? [] : [];
 
 // ---- Vitest unit tests: the lines their functions start on, per src/ file, that ran ----
 const unitFile = path.join(out, "unit/coverage-final.json");
-if (!existsSync(unitFile)) throw new Error(`no Vitest coverage at ${unitFile}`);
+if (!existsSync(unitFile)) {
+    console.error(`no Vitest coverage at ${unitFile}${failures.length ? `: ${failures.join("; ")}` : ""}`);
+    process.exit(1);
+}
 const unitRan = new Map();
 const unitAll = new Map();
 for (const [abs, fc] of Object.entries(JSON.parse(readFileSync(unitFile, "utf8")))) {
@@ -158,6 +173,7 @@ const pct = (n) => `${Math.round((n / Math.max(1, total.chrome)) * 100)}%`;
 const md = [
     `# Code only Chrome runs`,
     ``,
+    ...(failures.length ? [`> **Incomplete:** ${failures.join("; ")}. Code those tests would have run may be missing, or counted as running only in Chrome.`, ``] : []),
     `${total.chrome} functions ran in the browser e2e suites. ${total.unitOnly} of them (${pct(total.unitOnly)}) never run in the unit tests; the fake browser runs ${total.fake} of those, so ${total.only} (${pct(total.only)}) run only in Chrome.`,
     `"no unit coverage": the unit tests run none of that file's functions.`,
     ``,
@@ -172,3 +188,7 @@ const md = [
 writeFileSync(path.join(out, "e2e-only.md"), md);
 writeFileSync(path.join(out, "e2e-only.json"), JSON.stringify(rows, null, 2));
 console.log(md.split("\n## Functions")[0]);
+if (failures.length) {
+    console.error(`\ncoverage is incomplete: ${failures.join("; ")}`);
+    process.exit(1);
+}

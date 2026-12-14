@@ -1,6 +1,6 @@
 /**
  * The fake browser runs the built extension: build dist-chrome first when
- * src/ (or the build script) changed since the last build. Test files run in
+ * src/, the build script, manifest.json or the icons changed since the last build. Test files run in
  * parallel, so one builds while the others wait on a lock.
  */
 import { execFileSync } from "node:child_process";
@@ -20,7 +20,10 @@ function newest(dir: string): number {
     return t;
 }
 
-const stale = () => !existsSync(STAMP) || statSync(STAMP).mtimeMs < Math.max(newest(path.join(ROOT, "src")), statSync(path.join(ROOT, "scripts/build.mjs")).mtimeMs);
+/** what the build reads: src/, the build script, the manifest and the icons */
+const inputs = (): number => Math.max(newest(path.join(ROOT, "src")), newest(path.join(ROOT, "icons")), ...["scripts/build.mjs", "manifest.json"].map((f) => statSync(path.join(ROOT, f)).mtimeMs));
+
+const stale = () => !existsSync(STAMP) || statSync(STAMP).mtimeMs < inputs();
 
 const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
