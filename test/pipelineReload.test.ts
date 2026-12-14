@@ -427,11 +427,15 @@ describe("pipeline hot-reload coalescing and route scoping", () => {
         expect(pushedTo).toEqual([{ tabId: 1, frameId: 0 }]);
 
         pushedTo = [];
+        // (the catch-up reads the marks kept across worker restarts first)
+        const shown = () => new Promise((r) => setTimeout(r, 0));
         onActivated!({ tabId: 2 });
+        await shown();
         expect(pushedTo).toEqual([{ tabId: 2, frameId: 0 }]);
         // only once: showing it again sends nothing
         pushedTo = [];
         onActivated!({ tabId: 2 });
+        await shown();
         expect(pushedTo).toEqual([]);
     });
     it("stops a turned-off tweak's page code in every tab, hidden ones too, without waiting on registration or the tab list", async () => {

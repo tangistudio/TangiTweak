@@ -84,6 +84,8 @@ export interface BundleSnapshot {
     compiled: Map<string, CompiledScriptInfo>;
     bundleCache: Map<string, HookBundleResult>;
     isoCache: Map<string, Map<string, IsoRun>>;
+    /** the minified package bodies the onSite registrations of this snapshot use (see {@link siteScripts}) */
+    siteMinified: ReadonlyMap<string, string>;
 }
 
 export const BUNDLE_CACHE_MAX = 200;
@@ -170,14 +172,6 @@ const packageOf = (url: string): string => /^https:\/\/unpkg\.com\/((?:@[^/]+\/)
  */
 let packageUnitCache = new Map<string, string>();
 
-/**
- * The minified bodies the last {@link siteScripts} used, by module key: a
- * frame asking for a unit ({@link bundleSiteUnits}) gets the body its
- * registration has. A module keeps its key either way (the hook finds it by
- * that), and its group's key gets a mark so the registration changes.
- */
-let minifiedInUse = new Map<string, string>();
-
 type PackageMod = { url: string; js: string; key: string; min?: boolean };
 
 /** a tweak's package modules as units, one per package version, with their keys (see {@link packageUnitCache}) */
@@ -203,11 +197,16 @@ function packageGroupUnits(mods: PackageMod[], cache: Map<string, string>, used:
  *
  * @param modes - Which tweaks get optimized code: their package modules'
  *   minified bodies (engine/bundleMode.ts). Without it, all are as written.
+ * @param minified - Filled with the minified bodies these registrations use,
+ *   by module key: a frame asking for a unit ({@link bundleSiteUnits}) gets the
+ *   body its registration has. A module keeps its key either way (the hook
+ *   finds it by that), and its group's key gets a mark so the registration
+ *   changes. It goes with the bundle snapshot these registrations go with.
  */
-export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, pkgs: PackageModules, modes?: BundleModes): SiteScript[] {
+export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, pkgs: PackageModules, modes?: BundleModes, minified = new Map<string, string>()): SiteScript[] {
     const libsOf = shippedLibs(scripts, analyzed, [], pkgs, {});
     const used = new Map<string, string>();
-    const minUsed = new Map<string, string>();
+    const minUsed = minified;
     const planned: { s: Script; routes: SiteScript["routes"]; units: string[]; keys: string[]; pkgMods: PackageMod[]; devSig: string; optimize: boolean }[] = [];
     for (const s of scripts) {
         const a = analyzed.get(s.id);
@@ -262,13 +261,13 @@ export function siteScripts(scripts: Script[], analyzed: Map<string, Analyzed>, 
         });
     }
     packageUnitCache = used;
-    minifiedInUse = minUsed;
     return out;
 }
 
 /**
  * the units (shared/siteCode.ts) of a page bundle's onSite code that
- * have one of `keys`: what a hook lacking them asked for.
+ * have one of `keys`: what a hook lacking them asked for. `minified`: the
+ * bundle snapshot's (see {@link siteScripts}).
  */
 export function bundleSiteUnits(
     bundle: {
@@ -280,7 +279,8 @@ export function bundleSiteUnits(
         }[];
         libs: ShippedLib[];
     },
-    keys: Set<string>
+    keys: Set<string>,
+    minified: ReadonlyMap<string, string> = new Map()
 ): string[] {
     const units: string[] = [];
     const pkgMods: PackageMod[] = [];
@@ -289,7 +289,7 @@ export function bundleSiteUnits(
         if (!l.fk || !keys.has(l.fk)) continue;
         if (l.src !== undefined) units.push(scriptUnit(l.name, l.src, l.syntaxError));
         else if (l.pkg) {
-            const min = minifiedInUse.get(l.fk);
+            const min = minified.get(l.fk);
             pkgMods.push(min === undefined ? { url: l.name, js: l.pkg.js, key: l.fk } : { url: l.name, js: min, key: l.fk, min: true });
         }
     }
@@ -321,7 +321,8 @@ export function makeBundleSnapshot(
     layers: Map<string, ScriptLayers>,
     usStatus: UserScriptsStatus,
     debuggerOverlays: boolean,
-    unchangedCode?: Pick<BundleSnapshot, "libsOf" | "compiled">
+    unchangedCode?: Pick<BundleSnapshot, "libsOf" | "compiled">,
+    siteMinified: ReadonlyMap<string, string> = new Map()
 ): BundleSnapshot {
     const friendly = debuggerFriendly(debuggerOverlays, usStatus, canRunPanes());
     const shadowAll = friendly.overlays;
@@ -358,6 +359,7 @@ export function makeBundleSnapshot(
         compiled: unchangedCode?.compiled ?? new Map(),
         bundleCache: new Map(),
         isoCache: new Map(),
+        siteMinified,
     };
 }
 

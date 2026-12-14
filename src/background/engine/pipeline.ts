@@ -662,6 +662,8 @@ export function createPipeline(
     let snapshot: BundleSnapshot | null = null;
     let snapshotStale = false;
     let snapshotPending: { gen: number; promise: Promise<BundleSnapshot> } | null = null;
+    // the minified bodies of the onSite registrations last sent: a snapshot built between reloads goes with them
+    let registeredMinified: ReadonlyMap<string, string> = new Map();
 
     function invalidateSnapshot(): void {
         snapshotGen++;
@@ -691,7 +693,7 @@ export function createPipeline(
             const dataFiles = dataFilesSnapshot();
             const pkgs = packagesSnapshot();
             const layers = await scriptLayersOf(pageScripts);
-            const built = makeBundleSnapshot(pageScripts, paramValues, analyzed, dataFiles, pkgs, layers, usStatus, debuggerOverlays);
+            const built = makeBundleSnapshot(pageScripts, paramValues, analyzed, dataFiles, pkgs, layers, usStatus, debuggerOverlays, undefined, registeredMinified);
             if (gen === snapshotGen && analyzed.size === pageScripts.length) {
                 snapshot = built;
                 snapshotStale = false;
@@ -710,10 +712,13 @@ export function createPipeline(
     }
 
     /** What a page's hook and bridge get (getHookBundle), for `url` (see `bundleSnapshot.ts`). */
-    async function hookBundle(url: string, top: boolean, preview?: string, pane?: boolean | "preview", tabId?: number): Promise<HookBundleResult> {
+    /** `used`: given, gets the snapshot the bundle is from */
+    async function hookBundle(url: string, top: boolean, preview?: string, pane?: boolean | "preview", tabId?: number, used?: { snap?: BundleSnapshot }): Promise<HookBundleResult> {
         const activeSite = preview === undefined && !pane && top && typeof tabId === "number" ? (await siteRules.ensureReady(), siteRules.activeForTab(url, tabId)) : null;
+        const snap = await getSnapshot();
+        if (used) used.snap = snap;
         return buildHookBundle({
-            snap: await getSnapshot(),
+            snap,
             url,
             top,
             preview,
@@ -985,7 +990,8 @@ export function createPipeline(
             const top = sender.frameId === 0 || sender.frameId === undefined;
             void (async () => {
                 try {
-                    const { bundle } = await hookBundle(msg.url || "", top, undefined, undefined, tabId);
+                    const from: { snap?: BundleSnapshot } = {};
+                    const { bundle } = await hookBundle(msg.url || "", top, undefined, undefined, tabId, from);
                     if (typeof msg.rev === "string" && bundle.rev !== msg.rev) {
                         sendResponse({ status: "refresh", bundle: frameBundle(bundle) });
                         return;
@@ -997,6 +1003,7 @@ export function createPipeline(
                         active: !!sender.tab?.active,
                         canExecute: canRunPanes(),
                         runUnits: runSiteUnits,
+                        minified: from.snap?.siteMinified,
                     });
                     sendResponse({ status: res.status });
                 } catch (e: any) {
@@ -1229,8 +1236,27 @@ export function createPipeline(
     // marked: with dozens of tabs and their utility iframes, re-running onSite code everywhere at once
     // queued the visible tab behind them for seconds. A hidden tab catches up when it's shown. A tweak turned off
     // or deleted is the exception: it stops in every tab right away.
+    // Kept in chrome.storage.session too: a hidden tab marked before the worker restarts still catches up
+    // after it (the boot reload pushes nothing: it finds the pages given the same scripts as before).
     const staleTabs = new Set<number>();
-    let lastPushed: { s: string; codeHash: string }[] = [];
+    const STALE_KEY = STORAGE_KEYS.SESSION_STALE_TABS;
+    const sessionArea = (globalThis as any).chrome?.storage?.session;
+    const staleLoaded: Promise<void> = sessionArea
+        ? new Promise<void>((resolve) =>
+              sessionArea.get(STALE_KEY, (d: any) => {
+                  void chrome.runtime?.lastError;
+                  for (const id of Array.isArray(d?.[STALE_KEY]) ? d[STALE_KEY] : []) if (typeof id === "number") staleTabs.add(id);
+                  resolve();
+              })
+          )
+        : Promise.resolve();
+    function saveStaleTabs(): void {
+        sessionArea?.set({ [STALE_KEY]: [...staleTabs] }, () => void chrome.runtime?.lastError);
+    }
+    // what every tab should run: the enabled scripts of the last reload (null before the first one)
+    let lastPushed: { s: string; codeHash: string }[] | null = null;
+    let firstReloadDone!: () => void;
+    const firstReload = new Promise<void>((r) => (firstReloadDone = r));
     // tabs shown while a push waited for the tab list: that list may still have them hidden, and their catch-up came first
     let listing = 0;
     const shownWhileListing = new Set<number>();
@@ -1241,7 +1267,6 @@ export function createPipeline(
         affectedPatterns: string[],
         stopped: boolean
     ): void {
-        lastPushed = scripts;
         // overlays of turned-off tweaks lose their store access now, not after tabs.query (seconds when Chrome is busy)
         revalidateOverlayLinks();
         const affected = (link: BridgeLink) =>
@@ -1255,6 +1280,7 @@ export function createPipeline(
             const hidden = stopped ? new Set<number>() : new Set(tabs.filter((t) => t.active === false && t.id !== undefined && !shownWhileListing.has(t.id)).map((t) => t.id!));
             if (--listing === 0) shownWhileListing.clear();
             for (const id of hidden) staleTabs.add(id);
+            if (hidden.size) saveStaleTabs();
             if (!stopped) pushBundleUpdate(scripts, (link) => !hidden.has(link.tabId) && affected(link));
             notifyAffectedTabs(
                 tabs.filter((t) => t.id === undefined || !hidden.has(t.id)),
@@ -1264,16 +1290,22 @@ export function createPipeline(
             );
         });
     }
-    function catchUpTab(tabId: number): void {
+    async function catchUpTab(tabId: number): Promise<void> {
         if (listing) shownWhileListing.add(tabId);
+        await staleLoaded;
         if (!staleTabs.delete(tabId)) return;
-        pushBundleUpdate(lastPushed, (link) => link.tabId === tabId);
+        saveStaleTabs();
+        // (a worker that just started: what the tabs should run is known after its first reload)
+        await firstReload;
+        pushBundleUpdate(lastPushed ?? [], (link) => link.tabId === tabId);
         try {
             chrome.tabs.sendMessage(tabId, { type: "bundleUpdate" }, () => void (chrome.runtime as any).lastError);
         } catch {}
     }
-    const onTabActivated = (info: { tabId: number }) => catchUpTab(info.tabId);
-    const onTabGone = (tabId: number) => void staleTabs.delete(tabId);
+    const onTabActivated = (info: { tabId: number }) => void catchUpTab(info.tabId);
+    const onTabGone = (tabId: number) => {
+        if (staleTabs.delete(tabId)) saveStaleTabs();
+    };
     chrome.tabs?.onActivated?.addListener(onTabActivated);
     chrome.tabs?.onRemoved?.addListener(onTabGone);
     /**
@@ -1352,7 +1384,8 @@ export function createPipeline(
             .filter((x) => x.routes.length);
         // onSite code: user scripts in the page's world, development or optimized (engine/bundleMode.ts)
         await loadBundleModes();
-        const site = analyzed ? siteScripts(scripts, analyzed, packagesSnapshot(), bundleModes) : [];
+        const siteMinified = new Map<string, string>();
+        const site = analyzed ? siteScripts(scripts, analyzed, packagesSnapshot(), bundleModes, siteMinified) : [];
         if (analyzed) observeSite(site, scripts.map((s) => s.id));
         lap("site");
         const needsUserScripts = !!(isoScripts.length || site.length || debuggerOverlays);
@@ -1371,8 +1404,10 @@ export function createPipeline(
         );
         lap("graph");
         const codeHashes = base?.codeHashes ?? new Map(scripts.map((s) => [s.id, contentHash(s.code)]));
+        // the registrations this reload sends (or keeps: the same) use these bodies
+        if (analyzed) registeredMinified = siteMinified;
         if (analyzed && analyzed.size === scripts.length && snapGen === snapshotGen) {
-            snapshot = makeBundleSnapshot(scripts, paramValues, analyzed, dataFilesSnapshot(), packagesSnapshot(), layers, usStatus, debuggerOverlays, base?.snapshot);
+            snapshot = makeBundleSnapshot(scripts, paramValues, analyzed, dataFilesSnapshot(), packagesSnapshot(), layers, usStatus, debuggerOverlays, base?.snapshot, registeredMinified);
             snapshotStale = false;
             toggleBase = { snapshot, graph, codeHashes, checkedStatus: needsUserScripts ? usStatus : base?.checkedStatus };
         } else toggleBase = undefined;
@@ -1430,11 +1465,13 @@ export function createPipeline(
             pushIsoUpdate(wakeIsoIds);
         }
 
+        lastPushed = scripts.filter((x) => x.enabled).map((x) => ({ s: x.id, codeHash: codeHashes.get(x.id)! }));
+        firstReloadDone();
         // HOT RELOAD: push the new bundle only to tabs/frames whose URL matches the changed scripts
         // (on boot, startup bootstrapping waits for pipeline.ready and fetches fresh bundles).
         if ((pageFacingChanged && !isBoot) || sinceRestart) {
             pushHotUpdate(
-                scripts.filter((x) => x.enabled).map((x) => ({ s: x.id, codeHash: codeHashes.get(x.id)! })),
+                lastPushed,
                 broadcastAll || !!sinceRestart,
                 allFrames || !!sinceRestart,
                 affectedPatterns,

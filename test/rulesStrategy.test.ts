@@ -47,6 +47,16 @@ const script = {
 } as any;
 
 describe("RulesStrategy", () => {
+    it("a reload that fails (the sandbox didn't answer) is tried again until the rules are in", async () => {
+        const { probeRules } = await import("../src/background/compileHost");
+        vi.mocked(probeRules).mockResolvedValueOnce(null as any);
+        const r = new RulesStrategy();
+        await r.reload([script]);
+        expect(live).toHaveLength(0);
+        await new Promise((res) => setTimeout(res, 1300));
+        expect(live).toHaveLength(1);
+    });
+
     it("a store write that doesn't change the rules leaves them alone and logs nothing", async () => {
         const r = new RulesStrategy();
         await r.reload([script]);

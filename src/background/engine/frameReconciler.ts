@@ -50,6 +50,8 @@ export interface ReconcileOptions {
     canExecute: boolean;
     /** Executor callback (typically `runSiteUnits`). */
     runUnits: (target: FrameTarget, units: string[], priority: boolean) => Promise<void>;
+    /** The minified package bodies of the bundle's snapshot (its registrations use them). */
+    minified?: ReadonlyMap<string, string>;
 }
 
 export interface ReconcileResult {
@@ -59,12 +61,12 @@ export interface ReconcileResult {
 
 /** Compute the missing units for `target` and execute only that diff. */
 export async function reconcileFrameUnits(opts: ReconcileOptions): Promise<ReconcileResult> {
-    const { target, bundle, requested, active = false, canExecute, runUnits } = opts;
+    const { target, bundle, requested, active = false, canExecute, runUnits, minified } = opts;
     if (bundle.siteOff || !bundle.domHandlers.length) return { status: "ok", dispatched: 0 };
     const missing = missingUnitKeys(bundle, requested);
     if (!missing.size) return { status: "ok", dispatched: 0 };
     if (!canExecute) return { status: "reload", dispatched: 0 };
-    const units = bundleSiteUnits(bundle, missing);
+    const units = bundleSiteUnits(bundle, missing, minified);
     if (!units.length) return { status: "ok", dispatched: 0 };
     await runUnits(target, units, active);
     return { status: "ok", dispatched: units.length };

@@ -10,6 +10,7 @@ import { allLogs, type LogEntry } from "./engine/logs";
 import { getDebugBuffer, entryText, tagText, type DebugEntry, type LogTags } from "../shared/debugLog";
 import { savedLines, type SavedLine } from "./logArchive";
 import { isRecording, networkSnapshot } from "./network";
+import { userScriptsSyncFailure } from "./userScripts";
 import { getSettingsText } from "./settingsFile";
 import { perf } from "./perfMonitor";
 import { collectStorageUsage } from "./storageUsage";
@@ -371,7 +372,8 @@ export async function collectDiagnostics(extra: DiagnosticsExtra = {}): Promise<
     if (has("state")) {
         out.push(`## Engine state`);
         out.push("");
-        out.push(fence("json", JSON.stringify({ ...extra.state, networkRecording: isRecording(), openTabs: tabs }, null, 2)));
+        const usFailure = userScriptsSyncFailure();
+        out.push(fence("json", JSON.stringify({ ...extra.state, networkRecording: isRecording(), ...(usFailure ? { userScriptsSyncFailure: usFailure } : {}), openTabs: tabs }, null, 2)));
         out.push("");
     }
     if (perfSection) {

@@ -114,11 +114,30 @@ export class RulesStrategy {
 
     reload(scripts: Script[], paramValues?: ParamValues, graph?: ScriptGraph): Promise<void> {
         this.last = { scripts, paramValues: paramValues || {}, graph };
-        this.chain = this.chain
-            .then(() => this.apply(scripts, paramValues || {}, graph))
-            .catch((e: any) => dlogLevel("rules", "error", `rules reload failed: ${e?.message || e}`));
+        this.chain = this.chain.then(() => this.apply(scripts, paramValues || {}, graph)).then(
+            () => {
+                // the rules are the latest wanted ones (a retry still waiting was for an older one)
+                this.retryMs = 0;
+                if (this.retryTimer) clearTimeout(this.retryTimer);
+                this.retryTimer = null;
+            },
+            (e: any) => {
+                // the session rules aren't the wanted ones (the sandbox didn't answer, the browser refused):
+                // apply them again (the latest wanted) until it works, not only at the next change
+                this.retryMs = Math.min(Math.max(this.retryMs * 2, 1000), 60_000);
+                dlogLevel("rules", "error", `rules reload failed: ${e?.message || e} — trying again in ${Math.round(this.retryMs / 1000)} s`);
+                if (this.retryTimer) clearTimeout(this.retryTimer);
+                this.retryTimer = setTimeout(() => {
+                    this.retryTimer = null;
+                    if (this.last) void this.reload(this.last.scripts, this.last.paramValues, this.last.graph);
+                }, this.retryMs);
+            }
+        );
         return this.chain;
     }
+
+    private retryMs = 0;
+    private retryTimer: ReturnType<typeof setTimeout> | null = null;
 
     /**
      * A global or tab store changed: if it belongs to a rules-owning script

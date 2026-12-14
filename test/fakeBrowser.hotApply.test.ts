@@ -68,4 +68,39 @@ describe("fake browser: hot-apply reaches every tab", () => {
         await idle();
         expect(await apiText(tab, "V2", 3000, "/new/")).toBe("V2");
     });
+
+    it("a hidden tab that missed an update gets it when shown, also after the worker restarted in between", async () => {
+        const { b, send, idle } = await launch();
+        await saveTweak(send, "s_api", "Api", api("V1"));
+        await idle();
+        const tab = await b.openTab(`${ORIGIN}/shop`);
+        expect(await apiText(tab, "V1")).toBe("V1");
+        await b.openTab(`${ORIGIN}/other`);
+        // saved while the shop is hidden: it's only marked
+        await send({ type: "saveScript", id: "s_api", code: api("V2", "/new/") });
+        await idle();
+        // Chrome stops the idle worker; a message starts it again
+        b.stopWorker();
+        await idle();
+        b.activate(tab.id);
+        expect(await apiText(tab, "V2", 3000, "/new/")).toBe("V2");
+    });
+
+    it("a user script registration that failed is tried again, without waiting for another change", async () => {
+        const { b, send, idle } = await launch();
+        const us = b.worker!.chrome.userScripts;
+        const register = us.register;
+        let failing = true;
+        let calls = 0;
+        us.register = (...a: unknown[]) => (calls++, failing ? Promise.reject(new Error("Chrome is busy")) : register.apply(us, a));
+        await saveTweak(send, "s_site", "Site", `import { tweak } from "tangitweak";\ntweak.onSite({ url: "${ORIGIN}/shop*", when: "document_end" }, () => { document.documentElement.dataset.site = "ran"; });\n`);
+        await idle();
+        expect(calls).toBeGreaterThan(0);
+        failing = false;
+        // registered on a retry (seconds later): a page opened then runs it
+        const end = Date.now() + 5000;
+        while (![...b.userScripts.keys()].some((id) => id.includes("s_site")) && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
+        const tab = await b.openTab(`${ORIGIN}/shop`);
+        expect(tab.document.documentElement.dataset.site).toBe("ran");
+    }, 15_000);
 });

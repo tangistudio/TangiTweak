@@ -46,12 +46,13 @@ const tweak = (id: string, code = `exports.id = "${id}";`) => ({
     script: { id, enabled: true, code, meta: { name: id } } as any,
     analyzed: { error: null, deps: [X[0]], meta: { active: true, routes: [{ kind: "onDocument", api: "onSite", index: 0, url: ["*"] }] } } as any,
 });
-const build = (ts: ReturnType<typeof tweak>[], modes?: BundleModes) =>
+const build = (ts: ReturnType<typeof tweak>[], modes?: BundleModes, minifiedUsed?: Map<string, string>) =>
     siteScripts(
         ts.map((t) => t.script),
         new Map(ts.map((t) => [t.script.id, t.analyzed])),
         pkgs,
-        modes
+        modes,
+        minifiedUsed
     );
 const keyOf = (url: string) => siteKey(url, pkgs.modules[url].js);
 
@@ -64,8 +65,10 @@ describe("optimized onSite code (siteScripts)", () => {
     const modes = (optimized: string[]): BundleModes => ({ optimize: (id) => optimized.includes(id), minified: (k) => minified.get(k) });
 
     it("an optimized tweak's package unit has the minified bodies under the same keys, and a registration that differs", () => {
-        const [devA] = build([tweak("a")], modes([]));
-        const [optA] = build([tweak("a")], modes(["a"]));
+        const devUsed = new Map<string, string>();
+        const optUsed = new Map<string, string>();
+        const [devA] = build([tweak("a")], modes([]), devUsed);
+        const [optA] = build([tweak("a")], modes(["a"]), optUsed);
         // own code stays as written
         expect(optA.units[0]).toBe(devA.units[0]);
         // the package unit: same push keys, smaller code, same exports
@@ -80,18 +83,22 @@ describe("optimized onSite code (siteScripts)", () => {
         expect(optA.bundle!.devSig).toBe(devA.bundle!.devSig);
         expect(optA.bundle!.optimize).toBe(true);
         // a frame asking for those keys gets the body the registration has
-        expect(bundleSiteUnits({ domHandlers: [], libs: X.map((u) => ({ name: u, pkg: pkgs.modules[u], fk: keyOf(u) })) }, new Set(X.map(keyOf)))).toEqual([optA.units[1]]);
+        const asked = { domHandlers: [], libs: X.map((u) => ({ name: u, pkg: pkgs.modules[u], fk: keyOf(u) })) };
+        expect(bundleSiteUnits(asked, new Set(X.map(keyOf)), optUsed)).toEqual([optA.units[1]]);
+        // a frame of the earlier snapshot (its registration as written) gets that one, whichever was built last
+        expect(bundleSiteUnits(asked, new Set(X.map(keyOf)), devUsed)).toEqual([devA.units[1]]);
     });
 
     it("a package module a tweak in development imports stays as written for every tweak (a page has one copy)", () => {
         const ts = [tweak("a"), tweak("b")];
         const [devA, devB] = build(ts, modes([]));
-        const [optA, optB] = build(ts, modes(["a"]));
+        const used = new Map<string, string>();
+        const [optA, optB] = build(ts, modes(["a"]), used);
         // whichever registration a page runs first, the module is the one b debugs
         expect(optA.units).toEqual(devA.units);
         expect(optB.units).toEqual(devB.units);
         expect(optA.bundle).toMatchObject({ optimize: true, shared: X.map(keyOf) });
-        expect(bundleSiteUnits({ domHandlers: [], libs: X.map((u) => ({ name: u, pkg: pkgs.modules[u], fk: keyOf(u) })) }, new Set(X.map(keyOf)))).toEqual([devA.units[1]]);
+        expect(bundleSiteUnits({ domHandlers: [], libs: X.map((u) => ({ name: u, pkg: pkgs.modules[u], fk: keyOf(u) })) }, new Set(X.map(keyOf)), used)).toEqual([devA.units[1]]);
         // both optimized: both minified
         const [bothA, bothB] = build(ts, modes(["a", "b"]));
         expect(bothA.units[1]).toBe(bothB.units[1]);

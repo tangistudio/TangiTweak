@@ -237,6 +237,7 @@ function runtimeSource(): Promise<string> {
 export function syncUserScripts(scripts?: IsoScript[], site?: SiteScript[]): Promise<void> {
     if (scripts) wanted = { iso: scripts, site: site ?? wanted.site };
     if (queuedSync) return queuedSync;
+    clearTimeout(retryTimer);
     const queuedAt = Date.now();
     let started = false;
     const end = beginBusy(() => `userScripts:sync (${started ? syncStep : "queued"})`);
@@ -250,9 +251,32 @@ export function syncUserScripts(scripts?: IsoScript[], site?: SiteScript[]): Pro
             syncQueuedMs = Date.now() - queuedAt;
             return doSync(wanted);
         })
-        .catch((e: any) => syncLog().warn(`syncing user scripts failed at ${syncStep}`, { error: e }))
+        .then(
+            () => {
+                if (syncFailure) syncLog().info("user scripts: registered again after the failed sync");
+                syncFailure = null;
+                retryMs = 0;
+            },
+            (e: any) => {
+                // what's registered isn't what's wanted: try again (the latest wanted) until it is, not only at the next change
+                retryMs = Math.min(Math.max(retryMs * 2, 1000), 60_000);
+                syncFailure = { step: syncStep, error: String(e?.message || e), at: Date.now(), retryAt: Date.now() + retryMs };
+                syncLog().warn(`syncing user scripts failed at ${syncStep} — trying again in ${Math.round(retryMs / 1000)} s`, { error: e });
+                clearTimeout(retryTimer);
+                retryTimer = setTimeout(() => void syncUserScripts(), retryMs);
+            }
+        )
         .finally(end);
     return syncing;
+}
+
+let retryMs = 0;
+let retryTimer: ReturnType<typeof setTimeout> | undefined;
+let syncFailure: { step: string; error: string; at: number; retryAt: number } | null = null;
+
+/** the last sync's failure while it's being retried (null: what's registered is what's wanted, or a sync is on its way) */
+export function userScriptsSyncFailure(): { step: string; error: string; at: number; retryAt: number } | null {
+    return syncFailure;
 }
 
 /**
@@ -533,6 +557,10 @@ export function resetUserScripts(): void {
     queuedSync = null;
     clearTimeout(sweep);
     sweep = undefined;
+    clearTimeout(retryTimer);
+    retryTimer = undefined;
+    retryMs = 0;
+    syncFailure = null;
     clearSyncCache();
     runtime = null;
 }
