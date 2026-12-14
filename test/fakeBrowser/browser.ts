@@ -42,6 +42,7 @@ import { makeChrome } from "./chromeApi";
 import { cloneInto, jsonInto, realmOf, type Realm } from "./realm";
 import { coverageDist, coverageSnapshot, coverageWrite, noteScript } from "./coverage";
 import { MemoryFs, keepHandlesInClones, observerClass } from "./fileSystem";
+import { idbInRealm } from "./idbRealm";
 
 const ROOT = path.resolve(new URL("../..", import.meta.url).pathname);
 /** Chrome on a Mac (the extension reads the platform for Mod = ⌘) */
@@ -1060,7 +1061,7 @@ export class FakeBrowser {
             performance,
             atob,
             btoa,
-            indexedDB: this.idb,
+            indexedDB: idbInRealm(this.idb, () => realmOf(ctx.global)),
             IDBKeyRange,
             navigator: { userAgent: CHROME_UA, platform: "MacIntel", language: "en-US", languages: ["en-US"], hardwareConcurrency: 8, onLine: true, storage: this.storageManager() },
             location: new ChromeURL(ctx.url),
@@ -1282,7 +1283,7 @@ export class FakeBrowser {
         ctx.chrome = makeChrome(this, ctx);
         ctx.global = win;
         win.chrome = ctx.chrome;
-        win.indexedDB = this.idb;
+        win.indexedDB = idbInRealm(this.idb, () => realmOf(win));
         win.IDBKeyRange = IDBKeyRange;
         Object.defineProperty(win.navigator, "storage", { configurable: true, value: this.storageManager() });
         win.FileSystemObserver = observerClass(this.fs);
