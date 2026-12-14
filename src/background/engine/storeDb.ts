@@ -74,6 +74,14 @@ export async function getAll(scriptId: string): Promise<Record<string, any>> {
     return readScript(await ready(), scriptId);
 }
 
+/** a script's keys, without their values */
+export async function keys(scriptId: string): Promise<string[]> {
+    const tx = (await ready()).transaction(KV, "readonly");
+    const req = tx.objectStore(KV).getAllKeys(scriptRange(scriptId));
+    await done(tx);
+    return (req.result as Key[]).map((k) => k[1]);
+}
+
 export async function get(scriptId: string, key: string): Promise<any> {
     const tx = (await ready()).transaction(KV, "readonly");
     const req = tx.objectStore(KV).get([scriptId, key] satisfies Key);

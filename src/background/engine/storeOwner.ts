@@ -68,6 +68,8 @@ export interface OwnerStoreInfo {
 export interface StoreOwnerDeps {
     /** the script's storage object (`tweak.storage`), where `$store:<name>` keys live */
     storageAll(scriptId: string): Promise<Record<string, any>>;
+    /** the keys of that object, without reading their values; absent: read with `storageAll` */
+    storageKeys?(scriptId: string): Promise<string[]>;
     storageSet(scriptId: string, key: string, value: unknown): Promise<void>;
     storageDelete?(scriptId: string, key: string): Promise<void>;
     /** store snapshots, kept for one browser session (MV3: snapshots.ts); absent: state lives as long as this context */
@@ -522,6 +524,31 @@ export class StoreOwner {
         for (const [name, perScript] of results) {
             if (Object.keys(perScript).length > 0) out[name] = perScript;
         }
+        return out;
+    }
+
+    /**
+     * The names of the stores {@link exportPersisted} has for each script,
+     * without copying them: the store files a tweak's data folder lists.
+     */
+    async persistedNames(scriptIds: readonly string[]): Promise<Record<string, string[]>> {
+        const out: Record<string, string[]> = {};
+        await Promise.all(
+            scriptIds.map(async (s) => {
+                out[s] = await this.run(s, async () => {
+                    const st = this.state(s);
+                    const saved = new Set(this.deps.storageKeys ? await this.deps.storageKeys(s) : Object.keys((await this.deps.storageAll(s)) ?? {}));
+                    const names: string[] = [];
+                    for (const [key, e] of st.stores) {
+                        const { name, page: pg } = splitStoreKey(key);
+                        if (pg || e.persist === false || st.local.has(name)) continue;
+                        const part = persistedPart(e.data, e.persist ?? true);
+                        if (isPlainObject(part) && (Object.keys(part).length > 0 || saved.has(STORE_KEY_PREFIX + name))) names.push(name);
+                    }
+                    return names;
+                });
+            })
+        );
         return out;
     }
 

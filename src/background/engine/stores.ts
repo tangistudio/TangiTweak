@@ -13,7 +13,7 @@ import { localGet } from "./dataFiles";
 import * as snapshots from "./snapshots";
 import { getScriptStoreWarnings, log, retainScriptStoreWarnings, setScriptStoreWarnings } from "./logs";
 import { watchStoreSizes } from "./storeWarnings";
-import { scriptStorageAll, scriptStorageSet, scriptStorageDelete, getScript, listScripts } from "./scriptStore";
+import { scriptStorageAll, scriptStorageKeys, scriptStorageSet, scriptStorageDelete, getScript, listScripts } from "./scriptStore";
 import { backgroundFetch } from "./ttFetch";
 import { ensureDataFiles } from "./dataFiles";
 import { bundleOf, dataReader } from "../../shared/tweakBundle";
@@ -35,6 +35,7 @@ const readStoreCap = (): Promise<void> => (storeCapRead ??= localGet(STORE_CAP_K
 export const storeOwner = new StoreOwner({
     // lambdas: scriptStore is part of an import cycle
     storageAll: (s) => scriptStorageAll(s),
+    storageKeys: (s) => scriptStorageKeys(s),
     storageSet: (s, k, v) => scriptStorageSet(s, k, v, true),
     storageDelete: (s, k) => scriptStorageDelete(s, k),
     ...(typeof indexedDB !== "undefined" && (globalThis as any).chrome?.storage?.session

@@ -37,7 +37,7 @@ import type { ScriptHealthInput } from "../shared/scriptHealth";
 import type { Uri, IPosition, IRange, IKeyboardEvent, editor as MonacoEditor } from "monaco-editor";
 import type { Script } from "../background/engine/scriptStore";
 import type { DataFile } from "../background/engine/dataFiles";
-import type { TweakDataFile } from "../background/tweakDataFiles";
+import type { TweakDataEntry, TweakDataFile } from "../background/tweakDataFiles";
 import { currentSide, currentDock } from "./panelDock";
 import { collectProblems, settingsLink, type Problem, type ProblemGroup, type ProblemMarker } from "./problems";
 import { touchCounts } from "./network/netFormat";
@@ -162,7 +162,8 @@ function status(text: string, cls = "", onClick?: () => void): void {
 
 // ---- script list ----
 let settingsModel: any = null;
-let tweakData: TweakDataFile[] = [];
+/** the data folder files (without their texts: an open one's model has it) */
+let tweakData: TweakDataEntry[] = [];
 const tweakDataModels = new Map<string, any>();
 /** the file lists came at least once: a tab whose file isn't in them is gone */
 let workspaceLoaded = false;
@@ -227,24 +228,43 @@ async function loadSettingsModel(): Promise<string | undefined> {
 
 /**
  * The tweaks' data folder files (virtual: background/tweakDataFiles renders
- * them from storage). Reloaded when scripts, params or stores change; an
- * open file with unsaved edits keeps them.
+ * them from storage). Reloaded when scripts, params or stores change: the
+ * list, and the texts of the open files of the tweaks whose data changed
+ * (`scriptIds`; absent: every tweak's) and of `also`. An open file with
+ * unsaved edits keeps them. Answers the texts it read (null: no such file
+ * now), or null when nothing could be read.
  */
-async function loadTweakData(): Promise<void> {
-    if (!editor) return;
+async function loadTweakData(scriptIds?: readonly string[], also: readonly string[] = []): Promise<Map<string, string | null> | null> {
+    if (!editor) return null;
     const monaco = (window as any).monaco;
-    const res = (await send({ type: "getTweakDataFiles" })) ?? {};
+    const res = (await send({ type: "listTweakDataFiles" })) ?? {};
     // not read (storage busy): the files shown stay, rather than look deleted
     if (!Array.isArray(res.files)) {
         if (res.error) status(`couldn't read the tweaks' saved data: ${res.error}`, "error");
-        return;
+        return null;
     }
     tweakData = res.files;
     tweakDataLoaded = true;
     explorer.tweakData = ref(tweakData.map(({ path, root }) => ({ path, root })));
-    for (const f of tweakData) {
-        applySettingsSwitch(f);
-        syncTweakDataModel(f);
+    const changed = scriptIds && new Set(scriptIds);
+    const open = tweakData.filter((f) => tweakDataModels.has(tweakDataId(f.path)) && (!changed || changed.has(f.scriptId))).map((f) => f.path);
+    const paths = [...new Set([...open, ...also])];
+    const texts = new Map<string, string | null>();
+    if (paths.length) {
+        const read = (await send({ type: "readTweakDataFiles", paths })) ?? {};
+        if (!Array.isArray(read.files)) {
+            if (read.error) status(`couldn't read the tweaks' saved data: ${read.error}`, "error");
+            return null;
+        }
+        for (const r of read.files as { path: string; text: string | null }[]) {
+            const meta = tweakData.find((f) => f.path === r.path);
+            if (meta && r.text !== null) {
+                const f: TweakDataFile = { ...meta, text: r.text };
+                applySettingsSwitch(f);
+                syncTweakDataModel(f);
+                texts.set(r.path, f.text);
+            } else texts.set(r.path, null);
+        }
     }
     for (const [id, m] of tweakDataModels) {
         if (tweakData.some((f) => tweakDataId(f.path) === id) || modelDirty(m)) continue;
@@ -259,6 +279,7 @@ async function loadTweakData(): Promise<void> {
         tweakData.flatMap((f) => (f.path.endsWith("/" + TWEAK_SETTINGS_FILE) && f.path.split("/").length === f.root.split("/").length + 1 ? [{ uri: monaco.Uri.parse("file:///" + f.path).toString(), defs: scripts.find((s) => s.id === f.scriptId)?.paramDefs }] : []))
     );
     renderList();
+    return texts;
 }
 
 async function selectTweakData(id: string): Promise<void> {
@@ -267,15 +288,17 @@ async function selectTweakData(id: string): Promise<void> {
     explorer.focusedId = null;
     showWelcome(false);
     // fresh from storage, unless this file has unsaved edits (they stay in its tab)
-    await loadTweakData();
+    const path = tweakDataPathOf(id);
+    const texts = await loadTweakData(undefined, [path]);
     // another file was opened meanwhile
     if (selectedId !== id || typingsShown) return;
     const f = tweakData.find((x) => tweakDataId(x.path) === id);
+    const text = texts?.get(path);
     let m = tweakDataModels.get(id);
-    if (!m && f) {
+    if (!m && f && typeof text === "string") {
         const monaco = (window as any).monaco;
-        m = monaco.editor.createModel(f.text, "json", monaco.Uri.parse("file:///" + f.path));
-        setBaseline(m, f.text);
+        m = monaco.editor.createModel(text, "json", monaco.Uri.parse("file:///" + f.path));
+        setBaseline(m, text);
         tweakDataModels.set(id, m);
     }
     renderList();
@@ -301,8 +324,8 @@ async function saveTweakData(id: string): Promise<void> {
         status(`${path}: ${res.error}`, "error");
         return;
     }
-    await loadTweakData();
-    settleSaved(m, text, tweakData.find((f) => f.path === path)?.text ?? null);
+    const texts = await loadTweakData(undefined, [path]);
+    settleSaved(m, text, texts ? (texts.get(path) ?? null) : text);
     showDirtyState();
     status("");
     await refresh();
@@ -317,10 +340,10 @@ async function resetTweakData(path: string): Promise<void> {
     if (!confirm(`Delete ${path}? ${path.endsWith("/" + TWEAK_SETTINGS_FILE) ? "The tweak goes back to on, with its params' defaults." : "The store starts over from its defaults."}`)) return;
     const res = await send({ type: "applyTweakDataFile", path, text: null });
     if (res?.error) return status(`${path}: ${res.error}`, "error");
-    await loadTweakData();
+    const texts = await loadTweakData(undefined, [path]);
     // its unsaved edits go with it; other files keep theirs
     const m = tweakDataModels.get(tweakDataId(path));
-    const now = tweakData.find((f) => f.path === path)?.text ?? null;
+    const now = texts?.get(path) ?? null;
     if (m && now === null && !m.isDisposed()) {
         if (selectedId === tweakDataId(path)) showNoFile();
         m.dispose();
@@ -1316,7 +1339,7 @@ function connectLogs(): void {
             })();
         }
         // a tweak's saved stores changed (they're in IndexedDB: no storage.onChanged)
-        if (msg.type === "tweakDataChanged") void loadTweakData();
+        if (msg.type === "tweakDataChanged") void loadTweakData(Array.isArray(msg.scriptIds) ? msg.scriptIds : undefined);
         if (msg.type === "progress") showProgress(msg);
         if (msg.type === "sync") applyFolderStatus(msg.status);
     });
@@ -1679,7 +1702,14 @@ function setupSettings(): void {
                 scripts = scripts.map((s) => withScriptSwitch(s, scriptSwitches));
                 explorer.scripts = ref(scripts);
                 updateEnabledToggle();
-                for (const f of tweakData) if (applySettingsSwitch(f)) syncTweakDataModel(f);
+                // the open settings.json files show the switch (from their stored text)
+                for (const meta of tweakData) {
+                    const m = tweakDataModels.get(tweakDataId(meta.path));
+                    const stored = m && !m.isDisposed() ? baselines.get(m.uri.toString()) : undefined;
+                    if (stored === undefined) continue;
+                    const f: TweakDataFile = { ...meta, text: stored };
+                    if (applySettingsSwitch(f)) syncTweakDataModel(f);
+                }
             }
         }
         if (c[BODY_CAP_KEY]) settings.bodyCap = bodyCap(c[BODY_CAP_KEY].newValue);
@@ -1958,7 +1988,7 @@ async function exportBundle(): Promise<void> {
     const folders: string[] = (await send({ type: "listFolders" })) || [];
     const tweakRes = (await send({ type: "getTweakDataFiles" }).catch((e) => ({ error: String(e?.message || e) }))) || {};
     if (!Array.isArray(tweakRes.files)) return status(`export failed: couldn't read the tweaks' saved data${tweakRes.error ? ` (${tweakRes.error})` : ""}`, "error");
-    const tweakFiles: typeof tweakData = tweakRes.files;
+    const tweakFiles: TweakDataFile[] = tweakRes.files;
     const list = [
         ...scripts.map((s) => ({ name: s.meta.name, code: s.code, data: false })),
         ...dataFiles.map((d) => ({ name: d.path, code: d.text, data: true })),

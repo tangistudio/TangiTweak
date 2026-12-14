@@ -268,3 +268,32 @@ describe("fake browser: two writers at once", () => {
         }
     });
 });
+
+describe("fake browser: the Editor's view of the tweaks' data folders", () => {
+    it("lists the files without their texts, reads only the ones asked for, and names the tweaks whose data changed", async () => {
+        const { b, send, idle } = await launch();
+        const changes: string[][] = [];
+        // what the Editor hears on its "logs" port
+        const port = b.extensionClient().chrome.runtime.connect({ name: "logs" });
+        port.onMessage.addListener((m: any) => void (m?.type === "tweakDataChanged" && changes.push(m.scriptIds)));
+        await saveTweak(send, "s1", "notes", NOTES);
+        await saveTweak(send, "s2", "other", `import { tweak } from "tangitweak"; export const o = tweak.globalStore("o", { n: 1 });`);
+        await idle(400);
+        // the stores' first saves (half a second after they're declared)
+        await new Promise((r) => setTimeout(r, 800));
+        changes.length = 0;
+        expect(await send({ type: "applyTweakDataFile", path: STORE_FILE, text: JSON.stringify({ v: 5 }) })).toEqual({});
+        await idle(400);
+        const list: any[] = (await send({ type: "listTweakDataFiles" })).files;
+        expect(list.map((f) => f.path)).toEqual(expect.arrayContaining(["notes/.tweak/settings.json", STORE_FILE, "other/.tweak/settings.json", "other/.tweak/stores/o.json"]));
+        expect(list.filter((f) => "text" in f)).toEqual([]);
+        const read: any[] = (await send({ type: "readTweakDataFiles", paths: [STORE_FILE, "notes/.tweak/stores/gone.json"] })).files;
+        expect(read.map((f) => [f.path, f.text === null ? null : JSON.parse(f.text)])).toEqual([
+            [STORE_FILE, { v: 5 }],
+            ["notes/.tweak/stores/gone.json", null],
+        ]);
+        // only the tweak whose store changed: the Editor reads that one's open files again
+        expect(changes.flat()).toContain("s1");
+        expect(changes.flat()).not.toContain("s2");
+    });
+});

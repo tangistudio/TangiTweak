@@ -128,6 +128,32 @@ export async function tweakDataFiles(only?: TweakTarget[]): Promise<TweakDataFil
     return out;
 }
 
+/** a data folder file without its text: what the Editor's Explorer lists */
+export type TweakDataEntry = Omit<TweakDataFile, "text">;
+
+/** the files {@link tweakDataFiles} has, without rendering them (the stores aren't copied) */
+export async function listTweakDataFiles(): Promise<TweakDataEntry[]> {
+    const [df, targets] = await Promise.all([getDataFolder(), tweakTargets()]);
+    const names = targets.length ? await storeOwner.persistedNames(targets.map(({ script }) => script.id)) : {};
+    const out: TweakDataEntry[] = [];
+    for (const { root, script } of targets) {
+        out.push({ root, scriptId: script.id, path: tweakSettingsPath(root, df) });
+        for (const id of [...(names[script.id] ?? [])].sort()) if (STORE_ID.test(id)) out.push({ root, scriptId: script.id, path: storeFilePath(root, df, id) });
+    }
+    return out;
+}
+
+/** these files' texts (null: there's no such file), rendering only the tweaks they're in */
+export async function readTweakDataFiles(paths: readonly string[]): Promise<{ path: string; text: string | null }[]> {
+    const [df, targets] = await Promise.all([getDataFolder(), tweakTargets()]);
+    const wanted = new Set(paths);
+    const roots = new Set(paths.map((p) => dataFileTarget(p, df, targets.map((t) => t.root))?.root));
+    const only = targets.filter((t) => roots.has(t.root));
+    const files = only.length ? await tweakDataFiles(only) : [];
+    const texts = new Map(files.filter((f) => wanted.has(f.path)).map((f) => [f.path, f.text]));
+    return paths.map((path) => ({ path, text: texts.get(path) ?? null }));
+}
+
 /** `path` is the file a `{ sync: false }` store would have: Folder Sync neither applies nor removes it (another browser's, or from before) */
 export async function isLocalStoreFile(path: string): Promise<boolean> {
     const [df, targets] = await Promise.all([getDataFolder(), tweakTargets()]);

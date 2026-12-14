@@ -20,7 +20,7 @@ import { bundleStatuses, getBundleModeSettings, setBundleModeSettings } from "./
 import { collectPageMetrics } from "./pageMetricsCollector";
 import { clearSaved, lastHeartbeat, saveHeartbeat, saveLine, startedAt } from "./logArchive";
 import { getSettingsText, applySettingsText, applySettingsDoc } from "./settingsFile";
-import { applyTweakDataFile, getDataFolder, setDataFolder, tweakDataFiles } from "./tweakDataFiles";
+import { applyTweakDataFile, getDataFolder, listTweakDataFiles, readTweakDataFiles, setDataFolder, tweakDataFiles } from "./tweakDataFiles";
 import { badgeSetText, badgeSetColor, actionSetTitle, tabsQueryAll, tabsGet } from "../shared/chromeApi";
 import { createBadgeCounter, toolbarLook, folderSyncIssue, BADGE_WARN } from "./badgeCounter";
 import { onUnreadToastsChanged, unreadToastTabs } from "./engine/toastCenter";
@@ -119,6 +119,11 @@ chrome.runtime.onMessage.addListener((msg: any, _s, sendResponse) => {
     }
     if (msg && msg.type === "applySettingsDoc") return answer(applySettingsDoc(msg.doc), sendResponse);
     if (msg && msg.type === "getTweakDataFiles") return answer(tweakDataFiles().then((files) => ({ files })), sendResponse);
+    // the Editor: the list (no texts), then the texts of the files it has open
+    if (msg && msg.type === "listTweakDataFiles") return answer(listTweakDataFiles().then((files) => ({ files })), sendResponse);
+    if (msg && msg.type === "readTweakDataFiles" && Array.isArray(msg.paths)) {
+        return answer(readTweakDataFiles(msg.paths.filter((p: unknown): p is string => typeof p === "string")).then((files) => ({ files })), sendResponse);
+    }
     if (msg && msg.type === "applyTweakDataFile") {
         return answer(
             applyTweakDataFile(msg.path, typeof msg.text === "string" ? msg.text : null).then(async (r) => {

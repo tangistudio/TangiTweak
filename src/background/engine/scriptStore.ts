@@ -1021,6 +1021,12 @@ export async function scriptStorageAll(scriptId: string): Promise<Record<string,
     return storeDb.getAll(scriptId);
 }
 
+/** {@link scriptStorageAll}'s keys, without reading the values */
+export async function scriptStorageKeys(scriptId: string): Promise<string[]> {
+    await legacyCopied();
+    return storeDb.keys(scriptId);
+}
+
 /** a chrome.storage.local call, by callback or promise (either answers); its error rejects */
 function localCall<T = void>(call: (cb: (v: T) => void) => unknown): Promise<T> {
     return new Promise<T>((resolve, reject) => {
@@ -1077,19 +1083,23 @@ async function copyLegacy(): Promise<void> {
     if (tweaks) logger("storage").info(`copied the saved data of ${tweaks} tweak(s) from chrome.storage.local to IndexedDB (the old copies stay)`);
 }
 
-// the Editor shows saved stores as files in the tweaks' data folder
+// the Editor shows saved stores as files in the tweaks' data folder: it reads again the ones of the tweaks named
 let changedTimer: ReturnType<typeof setTimeout> | null = null;
-function tweakDataChanged(): void {
+const changedScripts = new Set<string>();
+function tweakDataChanged(scriptId: string): void {
+    changedScripts.add(scriptId);
     changedTimer ??= setTimeout(() => {
         changedTimer = null;
-        broadcastToUi({ type: "tweakDataChanged" });
+        const scriptIds = [...changedScripts];
+        changedScripts.clear();
+        broadcastToUi({ type: "tweakDataChanged", scriptIds });
     }, 250);
 }
 
 // Writes of one script go one at a time, so a set and a delete of one key keep their order.
 const storageWrites = new Map<string, Promise<unknown>>();
 function oneStorageWrite(scriptId: string, fn: () => Promise<void>): Promise<void> {
-    const run = (storageWrites.get(scriptId) ?? Promise.resolve()).then(fn).then(tweakDataChanged);
+    const run = (storageWrites.get(scriptId) ?? Promise.resolve()).then(fn).then(() => tweakDataChanged(scriptId));
     const tail = run.catch(() => {});
     storageWrites.set(scriptId, tail);
     void tail.then(() => {
