@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { LogFilterBar, type LogFilter } from "../src/ui/logFilter";
 import { addLogTerm, appendLog, logState } from "../src/ui/state/log";
@@ -62,5 +62,64 @@ describe("Log filter bar", () => {
         await waitFor(() => expect(f!.test({ message: "x", level: "info", source: "page", tags: { tabId: 5 } })).toBe(false));
         bar.remove();
         view.remove();
+    });
+
+    it("names a line's tweak once the scripts load; ⌘/Ctrl-click opens the tweak or shows the tab; hover shows the tab's title and URL", async () => {
+        const { explorer } = await import("../src/ui/state/explorer");
+        const { nameLogTweaks } = await import("../src/ui/state/log");
+        const { actions } = await import("../src/ui/shell/actions");
+        const select = vi.spyOn(actions, "select").mockImplementation(() => {});
+        const update = vi.fn((_id: number, _p: object, cb: (t: object) => void) => cb({ windowId: 3 }));
+        const focus = vi.fn((_id: number, _p: object, cb: () => void) => cb());
+        const get = vi.fn((_id: number, cb: (t: object) => void) => cb({ title: "Clusters | Atlas", url: "https://cloud.test/v2/1" }));
+        (globalThis as any).chrome = { runtime: { lastError: undefined }, tabs: { get, update }, windows: { update: focus } };
+        try {
+            logState.level = "debug";
+            // replayed before the Editor has its scripts: only the id came
+            appendLog({ at: 0, message: "[pipeline] onSite ran", level: "debug", tabId: 77, scriptId: "s_tangiray" });
+            const view = render(<LogView hidden={false} />).container;
+            const chips = () => [...[...view.querySelectorAll(".log-line")].pop()!.querySelectorAll<HTMLElement>(".log-tag")];
+            expect(chips().map((b) => b.textContent)).toEqual(["tab 77", "s_tangiray"]);
+            act(() => {
+                explorer.scripts = [{ id: "s_tangiray", meta: { name: "tangiray/index" } }] as any;
+                nameLogTweaks();
+            });
+            await waitFor(() => expect(chips().map((b) => b.textContent)).toEqual(["tab 77", "tangiray/index"]));
+            const [tab, tweak] = chips();
+            expect(tweak.title).toMatch(/-click: open the tweak/);
+            act(() => void fireEvent.click(tweak, { metaKey: true }));
+            expect(select).toHaveBeenCalledWith("s_tangiray");
+            await act(async () => void fireEvent.mouseEnter(tab));
+            expect(get).toHaveBeenCalledWith(77, expect.any(Function));
+            expect(tab.title).toContain("Clusters | Atlas\nhttps://cloud.test/v2/1");
+            expect(tab.title).toMatch(/-click: show the tab/);
+            act(() => void fireEvent.click(tab, { ctrlKey: true }));
+            expect(update).toHaveBeenCalledWith(77, { active: true }, expect.any(Function));
+            expect(focus).toHaveBeenCalledWith(3, { focused: true }, expect.any(Function));
+            // a file chip: a store's JSON (a tweak's data folder), a data file; one the Editor doesn't have only filters
+            act(() => {
+                explorer.tweakData = [{ path: "tangiray/.tweak/stores/state.json", root: "tangiray/" }] as any;
+                explorer.dataFiles = [{ id: "d_limits", path: "tangiray/limits.json", text: "{}" }] as any;
+            });
+            for (const file of ["tangiray/.tweak/stores/state.json", "tangiray/limits.json", "gone/x.json"]) appendLog({ at: 0, message: `Folder sync: ${file} changed on disk — applied`, level: "info", tags: { file } });
+            await waitFor(() => expect(view.querySelectorAll(".log-line").length).toBeGreaterThanOrEqual(4));
+            const fileChip = (name: string) => [...view.querySelectorAll<HTMLElement>(".log-tag")].find((b) => b.textContent === name)!;
+            expect(fileChip("state.json").title).toMatch(/-click: open the file/);
+            act(() => void fireEvent.click(fileChip("state.json"), { metaKey: true }));
+            expect(select).toHaveBeenLastCalledWith("tdata:tangiray/.tweak/stores/state.json");
+            act(() => void fireEvent.click(fileChip("limits.json"), { ctrlKey: true }));
+            expect(select).toHaveBeenLastCalledWith("d_limits");
+            expect(fileChip("x.json").title).not.toMatch(/open the file/);
+            select.mockClear();
+            act(() => void fireEvent.click(fileChip("x.json"), { metaKey: true }));
+            expect(select).not.toHaveBeenCalled();
+            view.remove();
+        } finally {
+            select.mockRestore();
+            delete (globalThis as any).chrome;
+            explorer.scripts = [] as any;
+            explorer.tweakData = [] as any;
+            explorer.dataFiles = [] as any;
+        }
     });
 });

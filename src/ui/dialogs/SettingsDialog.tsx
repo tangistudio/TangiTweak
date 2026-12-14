@@ -34,6 +34,20 @@ const GROUPS: [string, [string, string][]][] = [
     ["", [["settings-sec-about", "About"]]],
 ];
 
+function InfoBadge({ label, children }: { label: string; children: string }) {
+    return <button type="button" className="setting-info" data-tt-help="" aria-label={`Help for ${label}`} aria-description={children} title={children}>i</button>;
+}
+
+/** Keep the help button outside the label so asking for help never activates the control. */
+function SettingLabel({ label, htmlFor, children }: { label: string; htmlFor?: string; children: string }) {
+    return (
+        <span className="setting-label">
+            {htmlFor ? <label htmlFor={htmlFor}>{label}</label> : label}
+            <InfoBadge label={label}>{children}</InfoBadge>
+        </span>
+    );
+}
+
 /** ⌘, — the Settings dialog. */
 export function SettingsDialog() {
     const snap = useSnapshot(dialogs);
@@ -69,7 +83,7 @@ export function SettingsDialog() {
                             <div className="settings-nav-group" key={group || "end"}>
                                 {group && <span className="settings-nav-head">{group}</span>}
                                 {sections.map(([id, label]) => (
-                                    <button key={id} data-settings-nav={id} className={active === id ? "active" : undefined} onClick={() => show(id)}>{label}</button>
+                                    <button key={id} data-settings-nav={id} className={active === id ? "active" : undefined} aria-current={active === id ? "location" : undefined} onClick={() => show(id)}>{label}</button>
                                 ))}
                             </div>
                         ))}
@@ -83,10 +97,9 @@ export function SettingsDialog() {
                         <section id="settings-sec-io" className="settings-section">
                             <h3>Import / Export</h3>
                             <div className="setting">
-                                <span className="setting-label">Zip</span>
+                                <SettingLabel label="Zip">Export any selection of scripts, data files, folders and settings.json. The zip uses the scripts folder layout and includes a tweak’s settings and saved stores only if you select them. Import selected files from a zip, a zipped scripts folder, or a single .ts, .tsx or .js file.</SettingLabel>
                                 <div className="setting-control">
                                     <div id="settings-io-row" className="setting-inline"><button id="btn-export" onClick={() => actions.exportBundle()}>Export…</button>{" "}<button id="btn-import" onClick={() => actions.importBundle()}>Import…</button></div>
-                                    <p className="setting-help">Export any subset of scripts, data files, folders and settings.json to a zip laid out like the scripts folder; each tweak's settings and saved data (its data folder) only if you include them. Import such a zip (or a zipped scripts folder), picking which of its files to take, or a single .ts/.tsx/.js file.</p>
                                 </div>
                             </div>
                         </section>
@@ -110,14 +123,13 @@ function Appearance() {
         <section id="settings-sec-appearance" className="settings-section">
             <h3>Appearance</h3>
             <div className="setting" id="settings-theme-row">
-                <label className="setting-label" htmlFor="settings-theme">Theme</label>
+                <SettingLabel label="Theme" htmlFor="settings-theme">System follows your OS theme. The theme applies to the Editor, including the Code view, and to the popup.</SettingLabel>
                 <div className="setting-control">
                     <select id="settings-theme" ref={theme}>
                         <option value="system">System</option>
                         <option value="dark">Dark</option>
                         <option value="light">Light</option>
                     </select>
-                    <p className="setting-help">System follows the OS. Applies to the Editor (Code view included) and the popup.</p>
                 </div>
             </div>
         </section>
@@ -162,7 +174,7 @@ function SyncedFolder() {
         <section id="settings-sec-folder" className="settings-section">
             <h3>Synced folder</h3>
             <div className="setting">
-                <span className="setting-label">Folder</span>
+                <SettingLabel label="Folder">Scripts are written here as .ts files. Edits sync in both directions.</SettingLabel>
                 <div className="setting-control">
                     <div id="settings-folder-row" className="setting-inline">
                         {folder.syncing ? (
@@ -201,19 +213,17 @@ function SyncedFolder() {
                             <span id="folder-state" className="muted">{folderStateText(folder)}</span>
                         )}
                     </div>
-                    <p className="setting-help">Scripts are written there as .ts files; every edit, from either side, syncs instantly.</p>
                 </div>
             </div>
             <div className="setting" id="settings-folder-path" ref={row}>
-                <label className="setting-label" htmlFor="settings-vscode-path">Folder path</label>
+                <SettingLabel label="Folder path" htmlFor="settings-vscode-path">{`The browser can’t read the absolute path needed by the ↗ Open in Editor button. ${pathHelp.hint}`}</SettingLabel>
                 <div className="setting-control">
                     <input id="settings-vscode-path" ref={path} type="text" spellCheck={false} placeholder={pathHelp.example} title="Absolute path of the synced folder, for the Open in VS Code button" />
-                    <p className="setting-help">Absolute path of that folder, used by the ↗ VS Code button — the browser can't read it, so paste it in. <span id="settings-vscode-path-hint">{pathHelp.hint}</span></p>
                     <p id="settings-vscode-path-warn" className="setting-warn" role="alert" hidden={!folder.pathWarning}>{folder.pathWarning}</p>
                 </div>
             </div>
             <div className="setting">
-                <label className="setting-label" htmlFor="settings-vscode-launch">Open button</label>
+                <SettingLabel label="Open button" htmlFor="settings-vscode-launch">Choose what the ↗ button in the editor toolbar opens.</SettingLabel>
                 <div className="setting-control">
                     <select id="settings-vscode-launch" ref={launch}>
                         <option value="vscode">VS Code</option>
@@ -221,27 +231,12 @@ function SyncedFolder() {
                         <option value="custom">Custom editor (URL)</option>
                         <option value="off">Nothing — hide the button</option>
                     </select>
-                    <p className="setting-help">What the ↗ button in the editor toolbar launches.</p>
                 </div>
             </div>
             <div className="setting" id="settings-editor-url-row" hidden={snap.launchMode !== "custom"}>
-                <label className="setting-label" htmlFor="settings-editor-url">Editor URL</label>
+                <SettingLabel label="Editor URL" htmlFor="settings-editor-url">{"{path} is the file’s absolute path and {line} is the cursor line.\n\nExamples:\ncursor://file{path}:{line}\nzed://file{path}:{line}\nidea://open?file={path}&line={line}\nsubl://open?url=file://{path}&line={line}"}</SettingLabel>
                 <div className="setting-control">
                     <input id="settings-editor-url" ref={url} type="text" spellCheck={false} placeholder={"cursor://file{path}:{line}"} title={"URL the ↗ button opens: {path} = absolute file path, {line} = cursor line"} />
-                    <p className="setting-help">
-                        <code>{"{path}"}</code>
-                        {" is the file's absolute path, "}
-                        <code>{"{line}"}</code>
-                        {" the cursor line. E.g. "}
-                        <code>{"cursor://file{path}:{line}"}</code>
-                        {", "}
-                        <code>{"zed://file{path}:{line}"}</code>
-                        {", "}
-                        <code>{"idea://open?file={path}&line={line}"}</code>
-                        {", "}
-                        <code>{"subl://open?url=file://{path}&line={line}"}</code>
-                        .
-                    </p>
                 </div>
             </div>
         </section>
@@ -256,10 +251,13 @@ function LocalHelper() {
         <section id="settings-sec-helper" className="settings-section">
             <h3>Local helper</h3>
             <div className="setting">
-                <span className="setting-label">Status</span>
+                <SettingLabel label="Status">The helper strategy uses tangitweak-helper, a local proxy for Chrome. It can intercept every resource type without a debugger banner. The page strategy sees only the page’s own fetch and XHR calls. Other traffic keeps using your usual proxy.</SettingLabel>
                 <div className="setting-control">
                     <div id="process-row" className="setting-inline">
                         <span id="process-state">{view ? view.state : "…"}</span>
+                        {helper?.state === "ready" && helper.outdated && <span className="setting-warn">Update needed</span>}
+                        {helper?.state === "ready" && helper.routing?.reason && !helper.routing.active && <span className="setting-warn">Routing inactive</span>}
+                        {view?.detail && <InfoBadge label={view.installCommand ? "helper installation" : "helper status details"}>{view.detail}</InfoBadge>}
                         {" "}
                         <button id="btn-process-grant" hidden={!view?.grant} onClick={grantHelperPermission}>
                             Allow
@@ -281,8 +279,6 @@ function LocalHelper() {
                         {" "}
                         <button id="btn-process-trust" hidden={!view?.trust} onClick={() => chrome.runtime.sendMessage({ type: "processTrustCa" }, () => void chrome.runtime.lastError)}>Trust certificate</button>
                     </div>
-                    <pre id="process-detail" className="setting-pre">{view?.detail ?? ""}</pre>
-                    <p className="setting-help">Handlers using the <code>helper</code> strategy are intercepted by tangitweak-helper, a small local proxy — no debugger banner, every resource type, Chrome only. More robust than <code>page</code>, which only sees the page's own fetch/XHR calls. Your own proxy setting stays in effect for everything else.</p>
                 </div>
             </div>
         </section>
@@ -310,7 +306,7 @@ function Logging() {
         <section id="settings-sec-logging" className="settings-section">
             <h3>Logging</h3>
             <div className="setting" id="settings-log-row">
-                <label className="setting-label" htmlFor="settings-log-level">Default level</label>
+                <SettingLabel label="Default level" htmlFor="settings-log-level">Minimum level shown in the Log panel. Use its filter box to narrow the results further.</SettingLabel>
                 <div className="setting-control">
                     <select id="settings-log-level" ref={level}>
                         <option value="debug">Debug+</option>
@@ -318,21 +314,18 @@ function Logging() {
                         <option value="warn">Warn+</option>
                         <option value="error">Error only</option>
                     </select>
-                    <p className="setting-help">Minimum level shown in the Log panel (its filter box narrows further).</p>
                 </div>
             </div>
             <div className="setting">
-                <label className="setting-label" htmlFor="settings-log-cap">Panel history</label>
+                <SettingLabel label="Panel history" htmlFor="settings-log-cap">Keep between 100 and 10,000 log entries in the panel.</SettingLabel>
                 <div className="setting-control">
                     <div className="setting-inline"><input id="settings-log-cap" ref={cap} type="number" min="100" max="10000" step="100" title="Max log lines kept in the panel" />{" "}<span className="muted">entries</span></div>
-                    <p className="setting-help">Log lines kept in the panel (100–10000).</p>
                 </div>
             </div>
             <div className="setting">
-                <span className="setting-label">Panel counts</span>
+                <SettingLabel label="Panel counts">Problems counts drop as you fix them. Log counts errors and warnings; Network counts observed and modified requests once you open it to start recording. Both keep their counts until cleared. An observed request ran a handler; a modified request was changed by one.</SettingLabel>
                 <div className="setting-control">
-                    <label className="setting-check"><input id="settings-log-badge" ref={badge} type="checkbox" /> Count current problems in the Problems view, errors/warnings in the Log view and observed/modified requests in the Network view, in the status bar</label>
-                    <p className="setting-help">Problems counts follow the scripts — they drop as problems are fixed. Log and Network counts stay until the view is cleared. Network counts start once the Network view has been opened (that starts recording). Observed: a script handler ran on the request without changing it; modified: a handler changed it.</p>
+                    <label className="setting-check"><input id="settings-log-badge" ref={badge} type="checkbox" /> Show Problems, Log and Network counts in the status bar</label>
                 </div>
             </div>
         </section>
@@ -353,11 +346,10 @@ function TweakData() {
         <section id="settings-sec-tweaks" className="settings-section">
             <h3>Tweak data</h3>
             <div className="setting">
-                <label className="setting-label" htmlFor="settings-data-folder">Tweak data folder</label>
+                <SettingLabel label="Tweak data folder" htmlFor="settings-data-folder">Each tweak keeps its enable switch, changed parameters and saved stores in this folder. Builds and tests skip it; exports include it only when selected. Renaming it changes the folder name in every tweak.</SettingLabel>
                 <div className="setting-control">
                     <input id="settings-data-folder" ref={input} type="text" spellCheck={false} placeholder={DEFAULT_DATA_FOLDER} />
                     {error && <p id="settings-data-folder-error" className="setting-help error">{error}</p>}
-                    <p className="setting-help">The folder inside each tweak that holds its settings (enable switch, changed params) and saved stores. It isn't code: builds, tests and exports leave it out. Renaming it renames it in every tweak.</p>
                 </div>
             </div>
             <StoreCap />
@@ -378,25 +370,15 @@ function Debugging() {
         <section id="settings-sec-debugging" className="settings-section">
             <h3>Debugging</h3>
             <div className="setting">
-                <span className="setting-label">Overlays</span>
+                <SettingLabel label="Overlays">Draw overlays and toast panes in the page so debugger extensions such as Playwriter can attach without removing them. The page can see keys you type into these overlays. On Chrome MV3, Allow User Scripts must be on.</SettingLabel>
                 <div className="setting-control">
                     <label className="setting-check"><input id="settings-debugger-overlays" ref={debugSafe} type="checkbox" /> Debugger-friendly overlays</label>
-                    <p className="setting-help">
-                        Lets debugger extensions like Playwriter attach to a tab without removing overlays and toast panes.
-                        <br />
-                        They draw in the page instead of in an extension frame.
-                        <br />
-                        The page can see keys you type into them.
-                        <br />
-                        On Chrome MV3 this needs user scripts on.
-                    </p>
                 </div>
             </div>
             <div className="setting">
-                <span className="setting-label">Editor tracing</span>
+                <SettingLabel label="Editor tracing">Log editor navigation, definition lookups, and keyboard and mouse triggers to the Log panel.</SettingLabel>
                 <div className="setting-control">
                     <label className="setting-check"><input id="settings-monaco-verbose" ref={verbose} type="checkbox" /> Verbose Monaco logging</label>
-                    <p className="setting-help">Logs navigation, definition lookups and key/mouse triggers to the Log panel.</p>
                 </div>
             </div>
         </section>
@@ -433,7 +415,7 @@ function OptimizedCode({ open }: { open: boolean }) {
             <h3>Optimized code</h3>
             {b.error && <p className="setting-help error">{b.error}</p>}
             <div className="setting">
-                <label className="setting-label" htmlFor="settings-bundle-mode">onSite packages</label>
+                <SettingLabel label="onSite packages" htmlFor="settings-bundle-mode">Optimized code minifies npm packages so pages load less code. Your own code and library scripts stay readable. Auto optimizes after 30 minutes without edits and switches back to development as soon as you edit.</SettingLabel>
                 <div className="setting-control">
                     <select
                         id="settings-bundle-mode"
@@ -445,11 +427,6 @@ function OptimizedCode({ open }: { open: boolean }) {
                         <option value="dev">Always development</option>
                         <option value="optimized">Always optimized</option>
                     </select>
-                    <p className="setting-help">
-                        Optimized code is a tweak&apos;s npm packages minified, so pages load less code. Your own code and library scripts always run as written.
-                        <br />
-                        Auto keeps the code you&apos;re working on readable and optimizes a tweak once you leave it alone. Any edit takes it back to development at once.
-                    </p>
                     <details className="setting-more">
                     <summary>Development vs optimized: pros and cons</summary>
                     <table className="storage-table bundle-compare" id="settings-bundle-compare">
@@ -469,7 +446,7 @@ function OptimizedCode({ open }: { open: boolean }) {
                 <span className="setting-label">Tweaks</span>
                 <div className="setting-control">
                     {!rows.length ? (
-                        <p className="muted">No enabled tweak&apos;s onSite code imports npm packages: there&apos;s nothing to optimize.</p>
+                        <p className="muted">No enabled onSite tweaks import npm packages.</p>
                     ) : (
                         <table className="storage-table" id="settings-bundle-tweaks">
                             <thead>
@@ -551,15 +528,14 @@ function Toasts({ open }: { open: boolean }) {
             <h3>Toasts</h3>
             {error && <p className="setting-help error">{error}</p>}
             <div className="setting">
-                <span className="setting-label">Toasts</span>
+                <SettingLabel label="Toasts">Muted toasts still appear in the popup. Use the bell there to mute a single tweak. Using the same look keeps only each tweak’s accent color.</SettingLabel>
                 <div className="setting-control">
                     {check("settings-toasts-mute", "muteAll", !!p.muteAll, "Mute all toasts")}
                     {check("settings-toasts-same-look", "sameLook", !!p.sameLook, "Use the same look for all toasts")}
-                    <p className="setting-help">Muted toasts aren't shown; the popup still lists them. The same look keeps each tweak's accent color only. To mute one tweak, use the bell in the popup.</p>
                 </div>
             </div>
             <div className="setting">
-                <label className="setting-label" htmlFor="settings-toasts-corner">Corner</label>
+                <SettingLabel label="Corner" htmlFor="settings-toasts-corner">Dragging a toast to another corner remembers that corner for that site.</SettingLabel>
                 <div className="setting-control">
                     <select id="settings-toasts-corner" value={p.corner ?? ""} disabled={!prefs} onChange={(e) => patch({ corner: (e.target.value || null) as ToastPrefs["corner"] | null })}>
                         <option value="">Each tweak chooses</option>
@@ -573,7 +549,6 @@ function Toasts({ open }: { open: boolean }) {
                             <span className="muted">{sites === 1 ? "1 site" : `${sites} sites`}</span>
                         </div>
                     )}
-                    <p className="setting-help">Dragging toasts to another corner on a site keeps them there on that site.</p>
                 </div>
             </div>
             <div className="setting">
@@ -585,12 +560,11 @@ function Toasts({ open }: { open: boolean }) {
                 </div>
             </div>
             <div className="setting">
-                <span className="setting-label">Schedules</span>
+                <SettingLabel label="Schedules">Pausing stops every tweak.every schedule until you turn this off. Use the Editor’s Schedules view to pause one at a time.</SettingLabel>
                 <div className="setting-control">
                     <label className="setting-check">
                         <input id="settings-schedules-pause" type="checkbox" checked={paused} onChange={(e) => pauseAll(e.target.checked)} /> Pause all schedules
                     </label>
-                    <p className="setting-help">No tweak.every runs until you turn this off. The Schedules view in the Editor pauses one at a time.</p>
                 </div>
             </div>
         </section>
@@ -622,14 +596,13 @@ function Network() {
         <section id="settings-sec-network" className="settings-section">
             <h3>Network</h3>
             <div className="setting">
-                <label className="setting-label" htmlFor="settings-body-cap">Body capture</label>
+                <SettingLabel label="Body capture" htmlFor="settings-body-cap">Keep 16–16,384 kB of each request or response body in the Network view. Longer bodies are truncated. Changes apply to future captures; larger limits use more memory.</SettingLabel>
                 <div className="setting-control">
                     <div className="setting-inline"><input id="settings-body-cap" ref={cap} type="number" min="16" max="16384" step="64" title="Max kB of each body kept in the Network view" />{" "}<span className="muted">kB per body</span></div>
-                    <p className="setting-help">How much of each request/response body the Network view keeps (16–16384 kB); longer bodies are cut. Applies to requests captured afterwards. Large values use more memory.</p>
                 </div>
             </div>
             <div className="setting">
-                <label className="setting-label" htmlFor="settings-text-types">Text body types</label>
+                <SettingLabel label="Text body types" htmlFor="settings-text-types">Enter one Content-Type per line; * matches anything. Matching bodies reach onResponseBody as text. Other types reach handlers with binary: true as bytes. For example, add application/sql to read SQL files as text.</SettingLabel>
                 <div className="setting-control">
                     <textarea id="settings-text-types" ref={types} rows={4} spellCheck={false} title="One Content-Type glob per line" />
                     {custom && (
@@ -637,9 +610,6 @@ function Network() {
                             <button id="settings-text-types-reset" onClick={() => saveTypes([])}>Reset to default</button>
                         </div>
                     )}
-                    <p className="setting-help">
-                        One Content-Type per line; <code>*</code> matches anything. Bodies of these types reach onResponseBody as text, others as bytes (only to handlers with <code>binary: true</code>). Example: add <code>application/sql</code> to read SQL files as text.
-                    </p>
                 </div>
             </div>
         </section>
@@ -658,12 +628,11 @@ function StoreCap() {
     const bytes = storeCap * 1024 * 1024;
     return (
         <div className="setting">
-            <label className="setting-label" htmlFor="settings-store-cap">Store size limit</label>
+            <SettingLabel label="Store size limit" htmlFor="settings-store-cap">
+                {`One tweak.globalStore, tweak.tabStore or tweak.pageStore can hold ${STORE_CAP_MIN}–${STORE_CAP_MAX} MB. Writes past the limit are refused. Warnings start at ${formatBytes(bytes / 4)} and turn red at ${formatBytes(storeAlertBytes(bytes))}.\n\nEach tab keeps a copy: ${storeCap} MB in 20 tabs can use ${storeCap * 20} MB. tweak.siteStore stays at 1 MB.`}
+            </SettingLabel>
             <div className="setting-control">
                 <div className="setting-inline"><input id="settings-store-cap" ref={cap} type="number" min={STORE_CAP_MIN} max={STORE_CAP_MAX} step="1" title="Max MB of JSON in one tweak store" />{" "}<span className="muted">MB per store</span></div>
-                <p className="setting-help">
-                    How big one tweak.globalStore, tweak.tabStore or tweak.pageStore can grow ({STORE_CAP_MIN}–{STORE_CAP_MAX} MB); changes past it are refused. A store gets a warning at {formatBytes(bytes / 4)} and a red one at {formatBytes(storeAlertBytes(bytes))}. Every tab running the tweak keeps its own copy, so {storeCap} MB in 20 tabs can use {storeCap * 20} MB. tweak.siteStore stays at 1 MB.
-                </p>
             </div>
         </div>
     );
@@ -1096,7 +1065,7 @@ function StorageMemory({ open }: { open: boolean }) {
                                 <p className="muted">
                                     {activity.tweaks.length
                                         ? "No tweaks match that filter."
-                                        : `No active page scripts reporting across ${activity.tabCount} open ${activity.tabCount === 1 ? "tab" : "tabs"}. Open or reload a tab running an onPage/onSite tweak, then click Refresh.`}
+                                        : "No active page scripts reported."}
                                 </p>
                             ) : (
                                 <table className="storage-table">
@@ -1175,7 +1144,8 @@ function StorageMemory({ open }: { open: boolean }) {
                                 </table>
                             )}
                             <p className="setting-help">
-                                Snapshot across {activity?.tabCount ?? 0} open {activity?.tabCount === 1 ? "tab" : "tabs"} ({activity?.frameCount ?? 0} {activity?.frameCount === 1 ? "frame" : "frames"}). Click Refresh to re-measure; nothing is polled in the background.
+                                Snapshot: {activity?.tabCount ?? 0} {activity?.tabCount === 1 ? "tab" : "tabs"} · {activity?.frameCount ?? 0} {activity?.frameCount === 1 ? "frame" : "frames"}{" "}
+                                <InfoBadge label="page activity">Open or reload a tab running an onPage or onSite tweak, then click Refresh to measure again. Nothing is polled in the background.</InfoBadge>
                             </p>
                         </div>
                     ) : (
@@ -1337,12 +1307,13 @@ function About() {
                 </button>
                 {" "}
                 <button id="btn-diagnostics" disabled={diagnostics.busy} onClick={() => actions.runDiagnostics()}>Collect diagnostics…</button>
+                <InfoBadge label="collecting diagnostics">Set the Log level to Debug, open the Network tab, reproduce the problem, then collect the report. It includes scripts, settings and URLs; cookies and authorization headers are redacted.</InfoBadge>
                 {" "}
                 <span id="diagnostics-state" className="muted" title={diagnostics.title || undefined}>{diagnostics.text}</span>
                 {" "}
                 <button id="btn-diagnostics-copy" hidden={!diagnostics.report} onClick={() => void copy(settings.diagnostics.report, flashReport)}>{reportCopied ?? "Copy report"}</button>
             </div>
-            <p className="setting-help">Set Log level to debug and open the Network tab, reproduce the problem, then collect. Review before sharing — scripts, settings and URLs are included; cookies/authorization headers are redacted.</p>
+            <p className="setting-help">Review the diagnostics report before sharing it.</p>
         </section>
     );
 }

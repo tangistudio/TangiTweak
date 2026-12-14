@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { createBadgeCounter, badgeLook, withToastDot, BADGE_OK, BADGE_WARN, BADGE_ERROR } from "../src/background/badgeCounter";
+import { createBadgeCounter, toolbarLook, folderSyncIssue, BADGE_OK, BADGE_WARN, BADGE_ERROR } from "../src/background/badgeCounter";
 
 const net = (url: string, exclude: string[] = []) => ({ kind: "onRequest", url: [url], exclude });
 const page = (url: string, kind = "onDocument") => ({ kind, url: [url], exclude: [], when: "document_start" });
@@ -87,25 +87,78 @@ describe("badge counter", () => {
     });
 });
 
-describe("badge look", () => {
+describe("toolbar look", () => {
+    const none = { names: [], problems: [], notices: [], scriptProblems: [], waiting: [] };
+
     it("is the usual color with a list of the active scripts", () => {
-        expect(badgeLook([], [])).toEqual({ color: BADGE_OK, title: "TangiTweak" });
-        expect(badgeLook(["One"], [undefined])).toEqual({ color: BADGE_OK, title: "TangiTweak — 1 active script\n• One" });
+        expect(toolbarLook(none)).toEqual({ text: "", color: BADGE_OK, title: "TangiTweak", warn: false });
+        expect(toolbarLook({ ...none, names: ["One"], problems: [undefined] })).toEqual({ text: "1", color: BADGE_OK, title: "TangiTweak — 1 active script\n• One", warn: false });
     });
 
-    it("turns amber for warnings and red for errors, and says which", () => {
-        expect(badgeLook(["A", "B"], [undefined, "warning"]).color).toBe(BADGE_WARN);
-        const look = badgeLook(["A", "B", "C"], ["error", "warning", undefined]);
-        expect(look.color).toBe(BADGE_ERROR);
-        expect(look.title).toBe("TangiTweak — 3 active scripts\n✖ A\n⚠ B\n• C\n1 with errors, 1 with warnings — see Problems in the Editor");
+    it("turns amber for warnings and red for errors; the tooltip lists the scripts with problems first", () => {
+        expect(toolbarLook({ ...none, names: ["A", "B"], problems: [undefined, "warning"], scriptProblems: [{ name: "B", problem: "warning" }] }).color).toBe(BADGE_WARN);
+        const look = toolbarLook({
+            ...none,
+            names: ["A", "B", "C"],
+            problems: ["error", "warning", undefined],
+            scriptProblems: [
+                { name: "B", problem: "warning" },
+                { name: "A", problem: "error" },
+                { name: "elsewhere", problem: "error" },
+            ],
+        });
+        expect(look).toMatchObject({ text: "3", color: BADGE_ERROR, warn: false });
+        expect(look.title).toBe(
+            [
+                "TangiTweak — 3 issues",
+                "✖ A has errors",
+                "✖ elsewhere has errors",
+                "⚠ B has warnings",
+                "  See Problems in the Editor.",
+                "",
+                "3 active scripts here:",
+                "✖ A",
+                "⚠ B",
+                "• C",
+            ].join("\n")
+        );
     });
-});
 
-describe("withToastDot", () => {
-    it("adds a dot in the newest waiting toast's color and says where; nothing waiting leaves the badge alone", () => {
-        const b = { text: "2", color: BADGE_OK, title: "TangiTweak" };
-        expect(withToastDot(b, [])).toBe(b);
-        expect(withToastDot(b, ["#111", "#222"])).toEqual({ text: "2•", color: "#222", title: "TangiTweak\nA toast is waiting in 2 other tabs." });
-        expect(withToastDot({ ...b, text: "" }, ["#111"])).toMatchObject({ text: "•", title: "TangiTweak\nA toast is waiting in another tab." });
+    it("lists every issue: the tab's notice, folder sync, code problems; the triangle keeps the count", () => {
+        const sync = folderSyncIssue({ active: false, paused: true, path: "TangiTweak", activity: "idle" })!;
+        const look = toolbarLook({
+            names: ["tangiray/index"],
+            problems: ["error"],
+            notices: ["A tweak needs this tab to reload.", sync],
+            scriptProblems: [{ name: "tangiray/index", problem: "error" }],
+            waiting: [],
+        });
+        expect(look).toMatchObject({ text: "1", color: BADGE_ERROR, warn: true });
+        expect(look.title.split("\n").slice(0, 4)).toEqual([
+            "TangiTweak — 3 issues",
+            "⚠ A tweak needs this tab to reload.",
+            '⚠ Folder sync paused for "TangiTweak". Open the Editor and click Reconnect in Settings → Synced folder.',
+            "✖ tangiray/index has errors",
+        ]);
+    });
+
+    it("names at most five scripts with problems", () => {
+        const scriptProblems = Array.from({ length: 7 }, (_, k) => ({ name: `s${k}`, problem: "warning" as const }));
+        const title = toolbarLook({ ...none, scriptProblems }).title;
+        expect(title).toContain("TangiTweak — 7 issues");
+        expect(title).toContain("⚠ s4 has warnings\n  …and 2 more");
+        expect(title).not.toContain("s5");
+    });
+
+    it("warns about a paused folder, not an idle watcher or an intentionally disconnected folder", () => {
+        const off = { active: false, paused: false, path: "", activity: "idle" as const };
+        expect(folderSyncIssue(off)).toBeUndefined();
+        expect(folderSyncIssue({ ...off, active: true, path: "Tweaks" })).toBeUndefined();
+        expect(folderSyncIssue({ ...off, paused: true, path: "Tweaks" })).toContain('Folder sync paused for "Tweaks"');
+    });
+
+    it("adds a dot in the newest waiting toast's color and says where", () => {
+        expect(toolbarLook({ ...none, names: ["a", "b"], problems: [undefined, undefined], waiting: ["#111", "#222"] })).toMatchObject({ text: "2•", color: "#222" });
+        expect(toolbarLook({ ...none, waiting: ["#111"] })).toEqual({ text: "•", color: "#111", title: "TangiTweak\n\nA toast is waiting in another tab.", warn: false });
     });
 });

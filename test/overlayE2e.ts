@@ -424,18 +424,26 @@ export async function checkOverlays(ctx: any, mgr: any, origin: string, check: C
             () => false
         );
         check(t("user scripts off: the Editor's banner offers the permission"), banner);
-        // the toolbar icon: "!" on every tab while they're off (tab URLs aren't always visible to the worker: every tab's icon)
-        const icons = async (): Promise<{ text: string; title: string }[]> => {
+        // the toolbar icon: a warning triangle on every tab while they're off, no "!" badge (tab URLs aren't always visible to the worker: every tab's icon)
+        const icons = async (): Promise<{ text: string; title: string; warned: boolean }[]> => {
             const w = ctx.serviceWorkers().find((x: any) => new URL(x.url()).host === new URL(mgr.url()).host);
             return w
-                ? w.evaluate(async () => Promise.all((await chrome.tabs.query({})).map(async (tab) => ({ text: await chrome.action.getBadgeText({ tabId: tab.id }), title: await chrome.action.getTitle({ tabId: tab.id }) }))))
+                ? w.evaluate(async () =>
+                      Promise.all(
+                          (await chrome.tabs.query({})).map(async (tab) => ({
+                              text: await chrome.action.getBadgeText({ tabId: tab.id }),
+                              title: await chrome.action.getTitle({ tabId: tab.id }),
+                              warned: !!(globalThis as any).__ttToolbarIcon?.warned(tab.id),
+                          }))
+                      )
+                  )
                 : [];
         };
         const offIcons = await icons();
-        check(t("user scripts off: the toolbar icon shows ! on every tab and says why"), offIcons.length > 0 && offIcons.every((x) => x.text === "!" && x.title.includes("User scripts are off")), JSON.stringify(offIcons));
+        check(t("user scripts off: the toolbar icon shows a warning triangle on every tab and says why"), offIcons.length > 0 && offIcons.every((x) => x.warned && x.text !== "!" && x.title.includes("User scripts are off")), JSON.stringify(offIcons));
         await opts.userScripts.grant();
         const onIcons = await waitFor(icons, (xs) => xs.length > 0 && !xs.some((x) => x.title.includes("User scripts are off")), 8000);
-        check(t("granting user scripts clears the toolbar icon's !"), onIcons.length > 0 && !onIcons.some((x) => x.text === "!" || x.title.includes("User scripts are off")), JSON.stringify(onIcons));
+        check(t("granting user scripts clears the toolbar icon's warning"), onIcons.length > 0 && !onIcons.some((x) => x.warned || x.title.includes("User scripts are off")), JSON.stringify(onIcons));
         const gone = await mgr.waitForSelector("#userscripts-banner", { state: "detached", timeout: 8000 }).then(
             () => true,
             () => false

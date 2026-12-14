@@ -21,6 +21,10 @@ import {
     setFolderExpanded,
     setSel,
     setSubtreeExpanded,
+    setFilter,
+    endFilter,
+    speedSearch,
+    SETTINGS_LABEL,
     SETTINGS_ID,
     startRename,
     toggleSel,
@@ -39,6 +43,7 @@ import {
     type NewKind,
 } from "../state/explorer";
 import { showContextMenu } from "./ContextMenu";
+import { tabs } from "../state/tabs";
 import { NameInput } from "./NameInput";
 import { FileIcon, indent } from "./icons";
 import { isMacPlatform, keyHint } from "../shortcuts";
@@ -105,7 +110,14 @@ function packageMenu(p: InstalledPackage): MenuItem[] {
 const expandAllMenuItems = (folders: string[]): MenuItem[] => {
     const mac = isMacPlatform();
     return [
-        { label: "Expand All", key: keyHint(mac ? "Alt+→" : "Ctrl+→"), run: () => folders.forEach((f) => setSubtreeExpanded(f, true)) },
+        {
+            label: "Expand All",
+            key: keyHint(mac ? "Alt+→" : "Ctrl+→"),
+            run: () => {
+                explorer.sectionOpen = true;
+                folders.forEach((f) => setSubtreeExpanded(f, true));
+            },
+        },
         { label: "Fold All", key: keyHint(mac ? "Alt+←" : "Ctrl+←"), run: () => folders.forEach((f) => setSubtreeExpanded(f, false)) },
         null,
     ];
@@ -126,6 +138,17 @@ function installMenu(): MenuItem[] {
         { label: "Install Tweak…", run: () => openInstall() },
         ...(Object.values(packages.byId).some((p) => updateSource(p) && p.autoUpdate) ? [{ label: "Check for Tweak Updates", run: () => pkgAction(() => checkUpdates()) }] : []),
     ];
+}
+
+/** the root's menu: the empty space below the tree and the TangiTweak header */
+function rootMenu(): MenuItem[] {
+    return [...(everyFolder().length ? expandAllMenuItems([""]) : []), ...newItemsMenu(""), null, ...installMenu()];
+}
+
+function onHeaderContextMenu(e: MouseEvent<HTMLDivElement>): void {
+    e.preventDefault();
+    clearSel();
+    showContextMenu(e.clientX, e.clientY, rootMenu());
 }
 
 /** open `id` unless it's already the open file */
@@ -153,7 +176,7 @@ export function ExplorerSection() {
     };
     return (
         <>
-            <div id="explorer-section" role="button" tabIndex={-1} aria-expanded={snap.sectionOpen} title="TangiTweak scripts, data files and folders" onClick={() => void (explorer.sectionOpen = !explorer.sectionOpen)}>
+            <div id="explorer-section" role="button" tabIndex={-1} aria-expanded={snap.sectionOpen} title="TangiTweak scripts, data files and folders" onClick={() => void (explorer.sectionOpen = !explorer.sectionOpen)} onContextMenu={onHeaderContextMenu}>
                 <span className="chevron" aria-hidden="true" />
                 <span className="section-title">TangiTweak</span>
                 <div className="section-actions">
@@ -183,9 +206,31 @@ export function ExplorerSection() {
     );
 }
 
+/** IntelliJ's speed search: typing filters the tree; true when the key was the search's */
+function speedSearchKey(e: KeyboardEvent<HTMLUListElement>): boolean {
+    const q = explorer.filter;
+    const mod = e.metaKey || e.ctrlKey;
+    if (e.nativeEvent.isComposing) return false;
+    if (e.key.length === 1 && !mod && !e.altKey && (q || e.key !== " ")) setFilter(q + e.key);
+    else if (q && e.key === "Backspace" && !mod) setFilter(e.altKey ? q.replace(/\S*\s*$/, "") : q.slice(0, -1));
+    else if (q && e.key === "Escape") endFilter();
+    else {
+        if (!(q && e.key === "Enter")) return false;
+        // Enter: the whole tree again, with the match opened (a folder: shown open)
+        const row = treeRow(cursorId());
+        endFilter();
+        if (row?.kind !== "folder") return false;
+        setFolderExpanded(row.path, true);
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    return true;
+}
+
 /** the tree's keys (VS Code's) */
 function onKeyDown(e: KeyboardEvent<HTMLUListElement>): void {
     if (e.target !== e.currentTarget) return; // the inline name input handles its own keys
+    if (speedSearchKey(e)) return;
     const ids = explorerIds();
     const cur = cursorId() ?? ids[0];
     const i = Math.max(0, ids.indexOf(cur));
@@ -228,7 +273,11 @@ function onKeyDown(e: KeyboardEvent<HTMLUListElement>): void {
         if (row?.kind === "folder") setFolderExpanded(row.path, !row.expanded);
         else {
             open(cur);
-            if (e.key === "Enter") actions.focusEditor(); // Enter opens and focuses, Space just opens (preview)
+            // Enter: opens and focuses, in a tab that stays; Space just opens (preview)
+            if (e.key === "Enter") {
+                actions.pinTab(cur);
+                actions.focusEditor();
+            }
         }
     } else if (e.key === "F2" && row) startRename(cur, true);
     else if ((e.key === "Delete" || (e.key === "Backspace" && e.metaKey)) && row) actions.deleteRows(actionRows(cur));
@@ -301,14 +350,7 @@ function onContextMenu(e: MouseEvent<HTMLUListElement>): void {
     if (!id || isVirtualRootId(id)) {
         // settings.json and the empty space below the tree: the root
         if (id) moveFocus(id);
-        const hasDirs = !id && everyFolder().length > 0;
-        showContextMenu(e.clientX, e.clientY, [
-            ...(id ? [{ label: "Open", key: "Enter", run: () => open(id) }, null] : []),
-            ...(hasDirs ? expandAllMenuItems([""]) : []),
-            ...newItemsMenu(""),
-            null,
-            ...installMenu(),
-        ]);
+        showContextMenu(e.clientX, e.clientY, id ? [{ label: "Open", key: "Enter", run: () => open(id) }, null, ...newItemsMenu(""), null, ...installMenu()] : rootMenu());
         return;
     }
     const row = treeRow(id);
@@ -423,6 +465,7 @@ function useDnd() {
 /** The tree: settings.json, then the folders, scripts and data files (one tab stop; the rows aren't focusable). */
 export function ExplorerTree() {
     const snap = useSnapshot(explorer, { sync: true });
+    const tabSnap = useSnapshot(tabs);
     const list = useRef<HTMLUListElement>(null);
     const { dropFolder, handlers } = useDnd();
     const pkgSnap = useSnapshot(packages);
@@ -454,7 +497,8 @@ export function ExplorerTree() {
             </span>
         );
     };
-    const rows = explorerTree({ scripts: snap.scripts.map((s) => ({ id: s.id, name: s.meta.name })), dataFiles: [...snap.dataFiles], folders: [...snap.folders], collapsed: snap.collapsed });
+    const search = snap.filter ? speedSearch() : null;
+    const rows = search ? search.rows : explorerTree({ scripts: snap.scripts.map((s) => ({ id: s.id, name: s.meta.name })), dataFiles: [...snap.dataFiles], folders: [...snap.folders], collapsed: snap.collapsed });
     const { selectedId, dirty, sel, editing } = snap;
     const multi = sel.size > 1;
     const cursor = snap.focusedId ?? selectedId;
@@ -474,7 +518,7 @@ export function ExplorerTree() {
         return (
             <li
                 key={id}
-                className={"script-item" + cls + (id === shown ? " selected" : "") + tail + (id === cursor ? " focused" : "") + (id === selectedId && dirty ? " dirty" : "") + (multi && sel.has(id) ? " multi" : "") + (inDrop ? " drop-target" : "")}
+                className={"script-item" + cls + (id === shown ? " selected" : "") + tail + (id === cursor ? " focused" : "") + ((id === selectedId && dirty) || tabSnap.dirty.has(id) ? " dirty" : "") + (multi && sel.has(id) ? " multi" : "") + (inDrop ? " drop-target" : "")}
                 data-id={id}
                 id={`explorer-${encodeURIComponent(id)}`}
                 role="treeitem"
@@ -494,7 +538,7 @@ export function ExplorerTree() {
         ) : (
             <span className="script-name-wrap">
                 <span className={"script-name" + cls} title={title}>
-                    {text}
+                    {marked(text, search?.hits.get(row.id))}
                 </span>
             </span>
         );
@@ -565,19 +609,25 @@ export function ExplorerTree() {
         return out;
     };
     const items: ReactNode[] = [
-        li(
-            SETTINGS_ID,
-            "",
-            0,
-            <>
-                <FileIcon kind="settings" />
-                <span className="script-name-wrap">
-                    <span className="script-name" title="Settings file — TangiTweak's own settings (each tweak's are in its data folder)">settings.json</span>
-                </span>
-            </>,
-            { ...click(SETTINGS_ID, () => actions.select(SETTINGS_ID)) }
-        ),
-        ...tweakDataRows("", 0),
+        ...(!search || search.hits.has(SETTINGS_ID)
+            ? [
+                  li(
+                      SETTINGS_ID,
+                      "",
+                      0,
+                      <>
+                          <FileIcon kind="settings" />
+                          <span className="script-name-wrap">
+                              <span className="script-name" title="Settings file — TangiTweak's own settings (each tweak's are in its data folder)">
+                                  {marked(SETTINGS_LABEL, search?.hits.get(SETTINGS_ID))}
+                              </span>
+                          </span>
+                      </>,
+                      { ...click(SETTINGS_ID, () => actions.select(SETTINGS_ID)) }
+                  ),
+              ]
+            : []),
+        ...(search ? [] : tweakDataRows("", 0)),
     ];
     for (const r of rows) {
         if (r.kind === "folder") {
@@ -594,12 +644,12 @@ export function ExplorerTree() {
                     {
                         "aria-expanded": !!r.expanded,
                         draggable: true,
-                        ...click(r.id, (e) => (e.altKey ? setSubtreeExpanded(r.path, !r.expanded) : setFolderExpanded(r.path, !r.expanded))),
+                        ...click(r.id, (e) => (search ? undefined : e.altKey ? setSubtreeExpanded(r.path, !r.expanded) : setFolderExpanded(r.path, !r.expanded))),
                     },
                     r.expanded
                 )
             );
-            if (r.expanded) items.push(...tweakDataRows(r.path + "/", r.depth + 1));
+            if (r.expanded && !search) items.push(...tweakDataRows(r.path + "/", r.depth + 1));
         } else if (r.kind === "data") {
             const bad = snap.jsonErrorIds.has(r.id);
             const svg = isSvgPath(r.path);
@@ -688,27 +738,80 @@ export function ExplorerTree() {
     }
 
     return (
-        <ul
-            ref={list}
-            id="script-list"
-            className={dropFolder === "" ? "drop-root" : undefined}
-            role="tree"
-            tabIndex={0}
-            aria-label="Scripts, data files and folders"
-            aria-activedescendant={cursor && shownIds.has(cursor) ? `explorer-${encodeURIComponent(cursor)}` : undefined}
-            onKeyDown={onKeyDown}
-            // the rows aren't focusable themselves: a click focuses the tree
-            onMouseDown={(e) => {
-                if (!(e.target as HTMLElement).closest("input")) setTimeout(() => list.current?.focus());
-            }}
-            onClickCapture={onClickCapture}
-            onContextMenu={onContextMenu}
-            onDoubleClick={onDoubleClick}
-            {...handlers}
-        >
-            {items}
-        </ul>
+        <>
+            {search && <SpeedSearchBar query={snap.filter} matches={search.hits.size} list={list} />}
+            <ul
+                ref={list}
+                id="script-list"
+                className={dropFolder === "" ? "drop-root" : undefined}
+                role="tree"
+                tabIndex={0}
+                aria-label="Scripts, data files and folders"
+                aria-activedescendant={cursor && shownIds.has(cursor) ? `explorer-${encodeURIComponent(cursor)}` : undefined}
+                onKeyDown={onKeyDown}
+                // the rows aren't focusable themselves: a click focuses the tree
+                onMouseDown={(e) => {
+                    if (!(e.target as HTMLElement).closest("input")) setTimeout(() => list.current?.focus());
+                }}
+                onBlur={(e) => {
+                    // the search ends when the focus leaves the tree (not for its rename input or its menu)
+                    const to = e.relatedTarget as HTMLElement | null;
+                    if (!to?.closest("#script-list, .ctx-menu, .speed-search")) endFilter();
+                }}
+                onClickCapture={onClickCapture}
+                onContextMenu={onContextMenu}
+                onDoubleClick={onDoubleClick}
+                {...handlers}
+            >
+                {items}
+            </ul>
+        </>
     );
+}
+
+/** The speed search's line over the tree: what was typed and how many rows match (IntelliJ's). */
+function SpeedSearchBar({ query, matches, list }: { query: string; matches: number; list: { current: HTMLUListElement | null } }) {
+    return (
+        <div className={"speed-search" + (matches ? "" : " none")} role="search" aria-label="Filter the Explorer">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.2" />
+                <path d="M10.3 10.3l3.7 3.7" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+            </svg>
+            <span className="speed-search-query">{query}</span>
+            <span className="speed-search-count" role="status">
+                {matches ? `${matches} ${matches === 1 ? "match" : "matches"}` : "No matches"}
+            </span>
+            <button
+                className="speed-search-clear"
+                title="Clear the filter (Esc)"
+                aria-label="Clear the filter"
+                tabIndex={-1}
+                // keep the focus in the tree
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                    endFilter();
+                    list.current?.focus();
+                }}
+            >
+                ✕
+            </button>
+        </div>
+    );
+}
+
+/** `text` with the speed search's matched characters marked */
+function marked(text: string, hits: number[] | undefined): ReactNode {
+    if (!hits?.length) return text;
+    const at = new Set(hits);
+    const out: ReactNode[] = [];
+    for (let i = 0; i < text.length; ) {
+        const on = at.has(i);
+        let j = i;
+        while (j < text.length && at.has(j) === on) j++;
+        out.push(on ? <mark key={i}>{text.slice(i, j)}</mark> : text.slice(i, j));
+        i = j;
+    }
+    return out;
 }
 
 /** Inline rename (double-click a name, or F2); a / in the new name moves the item. */

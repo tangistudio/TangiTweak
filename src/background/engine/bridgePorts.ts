@@ -16,6 +16,8 @@ export interface BridgeLink {
     frameId: number;
     ep: Endpoint;
     port: chrome.runtime.Port;
+    /** Isolated code the browser couldn't start in this document. */
+    isoNeedsReload?: Set<string>;
 }
 
 const links = new Map<number, Map<number, BridgeLink>>();

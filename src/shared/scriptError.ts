@@ -61,7 +61,7 @@ export function scriptFilesIn(stack: string): string[] {
  * that file, and the innermost such frame decides. Errors without a script
  * frame (the page's, or a dependency's own callback) are left alone.
  */
-export function reportUncaught(win: Window, reportOf: (file: string) => ((e: unknown, context: string) => void) | undefined): void {
+export function reportUncaught(win: Window, reportOf: (file: string) => ((e: unknown, context: string) => void) | undefined, signal?: AbortSignal): void {
     const route = (e: unknown, where: string, context: string) => {
         const stack = e && typeof e === "object" && typeof (e as any).stack === "string" ? (e as any).stack : "";
         for (const file of scriptFilesIn(`${stack}\n${where}`)) {
@@ -69,8 +69,8 @@ export function reportUncaught(win: Window, reportOf: (file: string) => ((e: unk
             if (report) return report(e, context);
         }
     };
-    win.addEventListener("error", (ev) => route(ev.error ?? ev.message, ev.filename ? `${ev.filename}:${ev.lineno}:${ev.colno}` : "", "onPage (uncaught)"));
-    win.addEventListener("unhandledrejection", (ev) => route(ev.reason, "", "onPage (unhandled rejection)"));
+    win.addEventListener("error", (ev) => route(ev.error ?? ev.message, ev.filename ? `${ev.filename}:${ev.lineno}:${ev.colno}` : "", "onPage (uncaught)"), { signal });
+    win.addEventListener("unhandledrejection", (ev) => route(ev.reason, "", "onPage (unhandled rejection)"), { signal });
 }
 
 /** what replaced the `tt` global (removed in 0.40), for code that still uses it */

@@ -859,6 +859,21 @@ export interface WireOps {
     /** L6: scripts changed. The isolated runtime calls `iso.load` again and runs again when the code hash moved. */
     "iso.update": { push: {} };
     /**
+     * L2: scripts were turned on while this frame stayed open. The background
+     * starts the isolated runtime of each one that has onPage code for `url`
+     * and isn't linked yet. One the browser can't start makes the tab ask for
+     * a reload.
+     */
+    "iso.ensure": {
+        req: {
+            /** The scripts that just gained isolated handlers here. */
+            scriptIds: string[];
+            /** The frame's URL. */
+            url: string;
+        };
+        res: {};
+    };
+    /**
      * L2: a call between script `s`'s overlay (behind the top-frame bridge)
      * and its MV3 isolated code (behind the background). The background
      * relays it to and from L6 as `rpc.call`, waiting up to 5 s for the

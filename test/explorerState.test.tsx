@@ -211,6 +211,98 @@ describe("explorer tree", () => {
         expect(document.querySelector(".ctx-menu")).toBeNull();
     });
 
+    it("the TangiTweak header has the root's menu: Expand All reopens a folded section, New… creates at the root", async () => {
+        const s = await load();
+        const { actions } = await import("../src/ui/shell/actions");
+        const { ExplorerSection } = await import("../src/ui/explorer/Explorer");
+        const { ContextMenu } = await import("../src/ui/explorer/ContextMenu");
+        const r = render(
+            <>
+                <ExplorerSection />
+                <ContextMenu />
+            </>
+        );
+        const header = r.container.querySelector("#explorer-section") as HTMLElement;
+        const items = () => [...document.querySelectorAll(".ctx-menu li")].map((l) => (l.classList.contains("sep") ? "-" : l.textContent));
+        const pick = (label: string) => act(() => void fireEvent.click([...document.querySelectorAll(".ctx-menu li")].find((l) => l.textContent?.startsWith(label))!));
+        act(() => void (s.explorer.sel = new Set(["s_a"])));
+        act(() => void fireEvent.contextMenu(header, { clientX: 10, clientY: 10 }));
+        expect(items()).toEqual(["Expand AllCtrl+→", "Fold AllCtrl+←", "-", "New Tweak…", "New JSON File…", "New Folder…", "-", "Install Tweak…"]);
+        expect(s.explorer.sel.size).toBe(0);
+        expect(s.explorer.sectionOpen).toBe(true); // a right-click doesn't fold the section like a click does
+        pick("Fold All");
+        expect([...s.explorer.collapsed].sort()).toEqual(["empty", "mock", "mock/deep"]);
+        act(() => void fireEvent.click(header));
+        expect(s.explorer.sectionOpen).toBe(false);
+        act(() => void fireEvent.contextMenu(header));
+        pick("Expand All");
+        expect(s.explorer.sectionOpen).toBe(true);
+        expect([...s.explorer.collapsed]).toEqual([]);
+        const create = vi.spyOn(actions, "startCreate");
+        act(() => void fireEvent.contextMenu(header));
+        pick("New JSON File…");
+        expect(create).toHaveBeenCalledWith("data", "");
+    });
+
+    it("typing filters the tree (IntelliJ's speed search) without touching the folders' saved state", async () => {
+        localStorage.setItem("wtExplorerCollapsed", JSON.stringify(["mock"]));
+        const { s, actions, row, key, list, r } = await mount();
+        const focusEditor = vi.spyOn(actions, "focusEditor");
+        const select = vi.spyOn(actions, "select");
+        const shown = () => [...list.querySelectorAll("li.script-item")].map((li) => (li as HTMLElement).dataset.id);
+        const bar = () => r.container.querySelector(".speed-search");
+        key("g");
+        key("a");
+        // gamma.ts in its folders, open though mock/ is collapsed; the cursor is on it
+        expect(shown()).toEqual(["dir:mock", "dir:mock/deep", "s_c"]);
+        expect(row("dir:mock").getAttribute("aria-expanded")).toBe("true");
+        expect(s.explorer.focusedId).toBe("s_c");
+        expect(row("s_c").querySelector("mark")?.textContent).toBe("ga");
+        expect(bar()?.textContent).toContain("ga");
+        expect(bar()?.textContent).toContain("1 match");
+        expect([...s.explorer.collapsed]).toEqual(["mock"]);
+        // one letter less: settings.json matches too; the cursor stays on its match
+        key("Backspace");
+        expect(shown()).toEqual(["__settings__", "dir:mock", "dir:mock/deep", "s_c"]);
+        expect(s.explorer.focusedId).toBe("s_c");
+        // select all takes the matches, not the folders around them
+        key("a", { ctrlKey: true });
+        expect([...s.explorer.sel]).toEqual(["s_c"]);
+        key("z");
+        key("z");
+        expect(shown()).toEqual([]);
+        expect(bar()?.className).toContain("none");
+        expect(bar()?.textContent).toContain("No matches");
+        // Esc clears the search (not a jump to the editor) and shows the cursor row in the whole tree
+        key("Escape");
+        expect(bar()).toBeNull();
+        expect(focusEditor).not.toHaveBeenCalled();
+        expect(shown()).toContain("s_a");
+        expect(row("s_c")).not.toBeNull();
+        expect([...s.explorer.collapsed]).toEqual([]);
+        // Enter opens the match and focuses the editor
+        for (const k of "lim") key(k);
+        expect(s.explorer.focusedId).toBe("d_l");
+        key("Enter");
+        expect(select).toHaveBeenCalledWith("d_l");
+        expect(focusEditor).toHaveBeenCalled();
+        expect(s.explorer.filter).toBe("");
+        // a space opens the file when not searching; while searching it's part of the query
+        key("b");
+        key(" ");
+        expect(s.explorer.filter).toBe("b ");
+        // leaving the tree ends the search
+        act(() => void fireEvent.blur(list, { relatedTarget: document.body }));
+        expect(s.explorer.filter).toBe("");
+    });
+
+    it("a / in the search matches folders too", async () => {
+        const { row, key, list } = await mount();
+        for (const k of "deep/g") key(k);
+        expect([...list.querySelectorAll("li.script-item")].map((li) => (li as HTMLElement).dataset.id)).toEqual(["dir:mock", "dir:mock/deep", "s_c"]);
+        expect(row("s_c").querySelector("mark")?.textContent).toBe("g");
+    });
+
     it("F2 renames in place: the name is selected, bad characters are stripped, Enter moves it", async () => {
         const { actions, row, key, s } = await mount();
         let finish!: () => void;

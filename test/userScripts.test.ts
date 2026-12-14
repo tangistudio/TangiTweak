@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { busyNow } from "../src/background/engine/busy";
-import { syncUserScripts, runSiteUnits, runIsoScriptsInTab, userScriptsStatus, onUserScriptsStatus, resetUserScripts, ISO_WORLD_CSP } from "../src/background/userScripts";
+import { syncUserScripts, runSiteUnits, runIsoScriptsInTab, startIsoInFrame, userScriptsStatus, onUserScriptsStatus, resetUserScripts, ISO_WORLD_CSP } from "../src/background/userScripts";
 import { debuggerFriendly, debuggerPanesProblem, userScriptsProblem, USER_SCRIPTS_PROBLEM } from "../src/shared/userScriptsStatus";
 import type { RouteMeta } from "../src/shared/route";
 
@@ -396,6 +396,29 @@ describe("chrome.userScripts (MV3 isolated onPage)", () => {
         expect(old.us.execute.mock.calls[0][0].worldId).toBeUndefined();
         delete old.us.execute;
         await expect(runIsoScriptsInTab(7)).resolves.toBeUndefined();
+    });
+
+    it("startIsoInFrame starts one script in one document and reports when the browser can't", async () => {
+        const m = mockChrome();
+        m.us.execute = vi.fn(async () => []);
+        await syncUserScripts([
+            { id: "s1", routes: [route("https://a.example/*")] },
+            { id: "s2", routes: [route("https://a.example/*")] },
+        ]);
+        const target = { tabId: 4, documentIds: ["doc-1"] };
+        await expect(startIsoInFrame("s2", target)).resolves.toBe(true);
+        expect(m.us.execute).toHaveBeenCalledTimes(1);
+        expect(m.us.execute.mock.calls[0][0]).toMatchObject({ target, world: "USER_SCRIPT", worldId: "s2", injectImmediately: true });
+        expect(m.us.execute.mock.calls[0][0].js[0].code).toContain('"s":"s2"');
+        expect(m.us.execute.mock.calls[0][0].js[0].code).not.toContain('"s":"s1"');
+
+        // turned off again meanwhile: nothing to start, nothing to reload
+        await expect(startIsoInFrame("gone", target)).resolves.toBe(true);
+        expect(m.us.execute).toHaveBeenCalledTimes(1);
+
+        // no userScripts.execute (before Chrome 135): the tab must reload
+        delete m.us.execute;
+        await expect(startIsoInFrame("s1", target)).resolves.toBe(false);
     });
 
     it("userScriptsStatus probes with an id filter instead of fetching all registered scripts", async () => {

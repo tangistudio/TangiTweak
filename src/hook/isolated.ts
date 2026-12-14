@@ -41,23 +41,43 @@ import { SiteMirrors } from "../shared/siteStoreMirror";
 import { SITE_DOWN_KINDS } from "../shared/siteStoreHost";
 import { FrameShortcuts, withIframes } from "../shared/shortcut";
 import { FrameKeyOffers } from "../shared/frameKeys";
-import { instrumentIsolatedWorld, PageMetricsTracker } from "../shared/pageMetrics";
+import { instrumentIsolatedWorld, PageMetricsTracker, type RawTimers } from "../shared/pageMetrics";
 
 (() => {
     const me = ((globalThis as any).__ttIsoQ as { s: string; routes: RouteMeta[] }[] | undefined)?.shift();
     // (a runtime injected into an iframe that none of its handlers runs in, e.g. into an open tab's every frame, does nothing)
     if (!me || !me.routes.some((r) => routeMayMatch(r, location.href) && runsInFrame(r, isTopFrame()))) return;
     const s = me.s;
-    const top = window === window.top;
+    // One launcher per script in this document, even if document_start and a hot bootstrap race.
+    const launchers: Map<string, () => void> = ((globalThis as any).__ttIsoLaunchers ??= new Map());
+    const existing = launchers.get(s);
+    if (existing) return existing();
     const metrics = new PageMetricsTracker();
     // Instrument timers and MutationObserver in this script's dedicated USER_SCRIPT world.
     // Internal runtime timers use rawTimers so extension bookkeeping isn't billed to the tweak.
     const rawTimers = instrumentIsolatedWorld(metrics);
+    let active = false;
+    const start = () => {
+        if (active || !chrome.runtime?.id) return;
+        active = true;
+        startRun(s, metrics, rawTimers, () => { active = false; });
+    };
+    launchers.set(s, start);
+    window.addEventListener("message", (e) => {
+        // Only a hint; iso.load still checks the enabled script and the sender's frame.
+        if (!active && e.source === window && e.data?.source === "res-override-bridge" && e.data.kind === "iso.wake" && e.data.scriptIds?.includes(s)) start();
+    });
+    start();
+})();
+
+function startRun(s: string, metrics: PageMetricsTracker, rawTimers: RawTimers, stoppedRun: () => void): void {
+    const top = window === window.top;
+    const listeners = new AbortController();
     /** the script's name (from iso.load), for errors raised before or outside a run */
     let scriptName = s;
     /** the files its current code ran (its entry and the modules it imported): their errors are its own */
     let files = new Set<string>();
-    reportUncaught(window, (file) => (files.has(file) ? (e, context) => log("error", formatScriptError(scriptName, e, context)) : undefined));
+    reportUncaught(window, (file) => (files.has(file) ? (e, context) => log("error", formatScriptError(scriptName, e, context)) : undefined), listeners.signal);
 
     let current: Endpoint | null = null;
     let link: Promise<Endpoint> | null = null;
@@ -128,7 +148,7 @@ import { instrumentIsolatedWorld, PageMetricsTracker } from "../shared/pageMetri
         metrics,
     });
     /** handlers with `navigation`, and ctx.onNavigate: in-place URL changes */
-    const navs: NavRoutes<PageDocumentHandler> = new NavRoutes(() => watchUrl((url) => navs.nav(url)));
+    const navs: NavRoutes<PageDocumentHandler> = new NavRoutes(() => listeners.signal.addEventListener("abort", watchUrl((url) => navs.nav(url)), { once: true }));
     /** ctx.shortcut in cross-origin iframes: keep the link up while there are any */
     let keyHold = false;
     let linked = 0;
@@ -144,6 +164,7 @@ import { instrumentIsolatedWorld, PageMetricsTracker } from "../shared/pageMetri
     function stopAll(): void {
         if (stopped) return;
         stopped = true;
+        listeners.abort();
         if (timer) {
             rawTimers.clearTimeout(timer);
             timer = null;
@@ -156,8 +177,10 @@ import { instrumentIsolatedWorld, PageMetricsTracker } from "../shared/pageMetri
         life.stop();
         runtime.dispose();
         keys.stop();
+        hub?.retain([]);
         site?.dispose();
         for (const c of [client, local, pageClient]) c.abort("the script stopped");
+        stoppedRun();
     }
 
     window.addEventListener("message", (e: MessageEvent) => {
@@ -175,7 +198,7 @@ import { instrumentIsolatedWorld, PageMetricsTracker } from "../shared/pageMetri
         // the bridge, after a save: it reaches this world over its link, so without one (the service worker
         // restarted) it loads again. The page can post this too: that only loads the script's own code again
         if (d.source === "res-override-bridge" && d.kind === "iso.wake") {
-            if (!stopped && !link) linkUp().catch(() => {});
+            if (!stopped && !link && d.scriptIds?.includes(s)) linkUp().catch(() => {});
             return;
         }
         if (d.source === "res-override-bridge" && d.kind === "perf.req" && typeof d.reqId === "string") {
@@ -187,7 +210,7 @@ import { instrumentIsolatedWorld, PageMetricsTracker } from "../shared/pageMetri
         if (d.source !== "res-override-hook") return;
         if (d.kind === "rpc.result" && d.s === s) pageClient.receive(d.result);
         else if (SITE_DOWN_KINDS.has(d.kind)) site?.receive(d);
-    });
+    }, { signal: listeners.signal });
     // back from the back/forward cache: the browser closed the link when the page went in and this world isn't told.
     // A new one loads the code again and runs it when it changed meanwhile
     window.addEventListener("pageshow", (e) => {
@@ -198,7 +221,7 @@ import { instrumentIsolatedWorld, PageMetricsTracker } from "../shared/pageMetri
         current?.close("the page was in the back/forward cache");
         link = null;
         linkUp().catch(() => {});
-    });
+    }, { signal: listeners.signal });
 
     /** the bound link (opened and loaded on demand); rejects when the owner is unreachable or refused */
     function linkUp(): Promise<Endpoint> {
@@ -217,7 +240,7 @@ import { instrumentIsolatedWorld, PageMetricsTracker } from "../shared/pageMetri
             ep.on("rpc.call", (c) => isRpcCall(c) && exposer.answer(c, (r: RpcResult) => ep.push("rpc.result", r, s)));
             ep.on("rpc.result", (r) => client.receive(r));
             ep.on("overlay.closed", () => client.disconnect("the overlay closed"));
-            ep.on("iso.update", () => void load(ep));
+            ep.on("iso.update", () => void load(ep).catch(() => {}));
             ep.on("frameKeys.hit", (a) => offers.hit(a?.token));
             ep.onClose(() => {
                 if (current === ep) current = null;
@@ -264,13 +287,14 @@ import { instrumentIsolatedWorld, PageMetricsTracker } from "../shared/pageMetri
         try {
             init = await ep.call("iso.load", { url: location.href }, s);
         } catch (e: any) {
-            if (e?.name !== "DisconnectedError" && e?.name !== "TimeoutError") {
+            if (!ep.closed && e?.name !== "DisconnectedError" && e?.name !== "TimeoutError") {
                 // disabled, deleted or no longer isolated here
                 stopAll();
                 ep.close("refused");
             }
             throw e;
         }
+        if (stopped || ep.closed) return;
         eager = top && init.overlay;
         page = init.page;
         primed = { [s]: init.stores, ...init.libStores };
@@ -328,7 +352,7 @@ import { instrumentIsolatedWorld, PageMetricsTracker } from "../shared/pageMetri
         const { codes, packages } = shippedSources([init.src], init.libs);
         if (builtinsReady(codes, packages)) return exec(init, hot);
         ensureBuiltins(codes, packages).then(
-            () => codeHash === init.codeHash && exec(init, hot),
+            () => !stopped && codeHash === init.codeHash && exec(init, hot),
             (e: any) => log("error", formatScriptError(init.name, new Error(`the built-in React didn't load: ${e?.message || e}`), "onPage"))
         );
     }
@@ -430,4 +454,4 @@ import { instrumentIsolatedWorld, PageMetricsTracker } from "../shared/pageMetri
     }
 
     linkUp().catch(() => {});
-})();
+}

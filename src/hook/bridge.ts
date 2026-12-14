@@ -306,8 +306,14 @@ import { createToastPaneHost, viewportSurfaceCss } from "./surfaceHost";
         paneHost.setShadowPanes(window === top && resp.shadowPanes === true);
         syncOverlays(window === top ? resp.overlays || [] : [], hot);
         // content scripts can't eval: isolated code runs in user-script worlds; this frame only relays the overlay's calls
+        const previous = isoScripts;
         isoScripts = new Set(((resp.isoHandlers || []) as { scriptId: string }[]).map((h) => h.scriptId));
         isoOff = typeof resp.isoOff === "string" ? resp.isoOff : null;
+        if (hot && !isoOff) {
+            wakeIso();
+            const added = [...isoScripts].filter((s) => !previous.has(s));
+            if (added.length) void l2up("iso.ensure").then((ep) => ep.call("iso.ensure", { scriptIds: added, url: location.href })).catch(() => {});
+        }
     }
 
     /** the scripts whose onPage code runs in this frame (in chrome.userScripts worlds) */
@@ -522,13 +528,13 @@ import { createToastPaneHost, viewportSurfaceCss } from "./surfaceHost";
     /** onPage code whose link to the extension closed (the service worker restarted) loads again: a save reaches it only over that link */
     function wakeIso(): void {
         try {
-            window.postMessage({ source: MAIN_SOURCE, kind: "iso.wake" }, "/");
+            window.postMessage({ source: MAIN_SOURCE, kind: "iso.wake", scriptIds: [...isoScripts] }, "/");
         } catch {}
     }
 
     /** scripts changed: refresh hook status (onSite refires in the MAIN world, onPage in its user-script world) */
     function onBundleUpdate(): void {
-        frameSync.applyBundleUpdate(() => wakeIso());
+        frameSync.applyBundleUpdate();
     }
 
     // a page in the back/forward cache gets no updates: back from it, it takes what changed meanwhile

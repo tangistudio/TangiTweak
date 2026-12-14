@@ -103,9 +103,7 @@ export function log(message: string, o: LogOptions = {}): void {
             perf.scriptLog(scriptId, m ? m[1] : scriptId);
         }
     }
-    for (const port of uiPorts) {
-        port.postMessage({ type: "log", entry });
-    }
+    broadcastToUi({ type: "log", entry });
     if (scriptId) annotateFromLog(tabId, scriptId, message, level, netKind, url, requestId);
     if (scriptId && level === "error" && !/^\[[^\]]*\] console\.error/.test(message)) {
         recordScriptError(scriptId, message, ctx);
@@ -232,15 +230,13 @@ export function allLogs(): LogEntry[] {
 /** Push an arbitrary message to all connected manager/popup pages. */
 export function broadcastToUi(msg: any): void {
     for (const port of uiPorts) {
-        port.postMessage(msg);
+        try { port.postMessage(msg); } catch { uiPorts.delete(port); } // a closing Editor mustn't block updates to the others
     }
 }
 
 /** Stream an arbitrary entry (e.g. debug log mirror) to the UI ports. */
 export function broadcastEntry(entry: LogEntry): void {
-    for (const port of uiPorts) {
-        port.postMessage({ type: "log", entry });
-    }
+    broadcastToUi({ type: "log", entry });
 }
 
 export function clearTab(tabId: number): void {

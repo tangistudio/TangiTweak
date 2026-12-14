@@ -99,6 +99,26 @@ export function clearLog(): void {
     logState.version++;
 }
 
+/**
+ * Name the tweaks of lines that came before the Editor had its scripts
+ * (replayed when it opens or reconnects): they only had the tweak's id.
+ * Call it once the scripts are loaded.
+ */
+export function nameLogTweaks(): void {
+    let named = false;
+    for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        if (!e.tags?.tweakId || e.tags.tweak) continue;
+        const name = explorer.scripts.find((s) => s.id === e.tags!.tweakId)?.meta.name;
+        if (!name) continue;
+        // a new line object: the Log's line views are memoized
+        entries[i] = { ...e, tags: { ...e.tags, tweak: name } };
+        tweaks.add(name);
+        named = true;
+    }
+    if (named) logState.version++;
+}
+
 /** The lines the Log shows: the newest `cap` that pass the level and the filter. */
 export function shownLines(): LogItem[] {
     const min = LEVEL_ORDER[logState.level] ?? 1;

@@ -1,5 +1,6 @@
 import { RouteIndex, isNetKind, type RouteMeta } from "../shared/route";
 import type { Script } from "./engine/scriptStore";
+import type { FolderSyncStatus } from "../shared/folderSync";
 
 type NetRoute = { id: string; route: RouteMeta };
 const netIndexes = new WeakMap<readonly Script[], RouteIndex<NetRoute>>();
@@ -34,27 +35,67 @@ export const BADGE_ERROR = "#f14c4c";
 
 export type ScriptProblem = "error" | "warning";
 
-/** The badge's color and tooltip for a tab's active scripts and their problems. */
-export function badgeLook(names: string[], problems: (ScriptProblem | undefined)[]): { color: string; title: string } {
-    const errors = problems.filter((p) => p === "error").length;
-    const warnings = problems.filter((p) => p === "warning").length;
-    const color = errors ? BADGE_ERROR : warnings ? BADGE_WARN : BADGE_OK;
-    if (!names.length) return { color, title: "TangiTweak" };
-    const lines = names.map((n, i) => `${problems[i] === "error" ? "✖" : problems[i] === "warning" ? "⚠" : "•"} ${n}`);
-    const head = `TangiTweak — ${names.length} active script${names.length === 1 ? "" : "s"}`;
-    const tail = errors || warnings ? [`${[errors && `${errors} with errors`, warnings && `${warnings} with warnings`].filter(Boolean).join(", ")} — see Problems in the Editor`] : [];
-    return { color, title: [head, ...lines, ...tail].join("\n") };
+/** A saved folder is no longer being watched: the issue line the toolbar's tooltip shows. */
+export function folderSyncIssue(sync: FolderSyncStatus): string | undefined {
+    if (!sync.paused) return undefined;
+    const folder = sync.path ? ` for "${sync.path}"` : "";
+    return `Folder sync paused${folder}. Open the Editor and click Reconnect in Settings → Synced folder.`;
 }
 
+export interface ToolbarInput {
+    /** the scripts active on the tab, and their problems */
+    names: string[];
+    problems: (ScriptProblem | undefined)[];
+    /** what needs the user's attention, most urgent first (the tab's notice, user scripts off, folder sync…): one line each */
+    notices: string[];
+    /** every script with a problem, active here or not */
+    scriptProblems: { name: string; problem: ScriptProblem }[];
+    /** the accents of toasts waiting in other tabs, oldest first */
+    waiting: string[];
+}
+
+export interface ToolbarLook {
+    text: string;
+    color: string;
+    title: string;
+    /** a notice: the icon shows a warning triangle */
+    warn: boolean;
+}
+
+/** at most this many scripts with problems are named in the tooltip */
+const MAX_PROBLEM_LINES = 5;
+
 /**
- * The badge while toasts wait in other tabs (`waiting`: their accent colors,
- * oldest first): a dot after the count, in the newest toast's color, and a
- * line in the tooltip. The tab itself is left out: its toasts show in it.
+ * The toolbar button for a tab: the badge (the active scripts' count, colored
+ * by their problems; a dot for toasts waiting elsewhere), whether the icon
+ * shows the warning triangle, and a tooltip that lists every issue first —
+ * notices, then the scripts with errors or warnings — and then what's active.
  */
-export function withToastDot(badge: { text: string; color: string; title: string }, waiting: string[]): { text: string; color: string; title: string } {
-    if (!waiting.length) return badge;
-    const n = waiting.length;
-    return { text: `${badge.text}•`, color: waiting[n - 1], title: `${badge.title}\nA toast is waiting in ${n === 1 ? "another tab" : `${n} other tabs`}.` };
+export function toolbarLook(i: ToolbarInput): ToolbarLook {
+    const mark = (p: ScriptProblem | undefined) => (p === "error" ? "✖" : p === "warning" ? "⚠" : "•");
+    const issues = [...i.notices.map((n) => `⚠ ${n}`)];
+    const sorted = [...i.scriptProblems].sort((a, b) => (a.problem === b.problem ? 0 : a.problem === "error" ? -1 : 1));
+    for (const p of sorted.slice(0, MAX_PROBLEM_LINES)) issues.push(`${mark(p.problem)} ${p.name} has ${p.problem === "error" ? "errors" : "warnings"}`);
+    if (sorted.length > MAX_PROBLEM_LINES) issues.push(`  …and ${sorted.length - MAX_PROBLEM_LINES} more`);
+    if (sorted.length) issues.push("  See Problems in the Editor.");
+    const n = i.notices.length + sorted.length;
+    const sections: string[] = [];
+    if (n) sections.push([`TangiTweak — ${n} issue${n === 1 ? "" : "s"}`, ...issues].join("\n"));
+    const active = i.names.length;
+    if (active) {
+        const head = n ? `${active} active script${active === 1 ? "" : "s"} here:` : `TangiTweak — ${active} active script${active === 1 ? "" : "s"}`;
+        sections.push([head, ...i.names.map((name, k) => `${mark(i.problems[k])} ${name}`)].join("\n"));
+    } else if (!n) sections.push("TangiTweak");
+    let text = active ? String(active) : "";
+    let color = i.problems.includes("error") ? BADGE_ERROR : i.problems.includes("warning") ? BADGE_WARN : BADGE_OK;
+    // toasts waiting in other tabs: a dot after the count, in the newest one's color (the tab's own show in it)
+    if (i.waiting.length) {
+        const w = i.waiting.length;
+        text += "•";
+        color = i.waiting[w - 1];
+        sections.push(`A toast is waiting in ${w === 1 ? "another tab" : `${w} other tabs`}.`);
+    }
+    return { text, color, title: sections.join("\n\n"), warn: i.notices.length > 0 };
 }
 
 /**

@@ -32,8 +32,13 @@ export const actions = {
     /** ↗: open the file in VS Code (or the custom editor) */
     openInEditor(): void {},
     // ---- explorer ----
-    /** open a file (asks to discard unsaved changes) */
-    select(_id: string): void {},
+    /** open a file (`pin`: in a tab that stays, not the preview tab) */
+    select(_id: string, _pin?: boolean): void {},
+    // ---- the Code view's tabs ----
+    /** close these tabs (asks before dropping unsaved changes) */
+    closeTabs(_ids: string[]): void {},
+    /** keep a preview tab open */
+    pinTab(_id: string): void {},
     /** asks, then deletes */
     deleteRows(_rows: TreeRow[]): void {},
     /** Export Package…: download a tweak's package.json (path) and what it brings, as a .zip */

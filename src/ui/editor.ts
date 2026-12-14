@@ -17,6 +17,7 @@ import { writeZip } from "../shared/zip";
 import { buildExportZip, emptyFolders, EXPORT_ZIP_NAME, filesGoneFrom, readExportZip, type ExportContents } from "../shared/exportZip";
 import { isInFolder, movedPath } from "../shared/folders";
 import { progressText, type ProgressMessage } from "../shared/progress";
+import type { FolderSyncStatus } from "../shared/folderSync";
 import { baseName, folderPathOfRowId, folderRowId, isFolderRowId, movedCollapsed, type TreeRow } from "./explorerTree";
 import { dataPathOfDecl } from "./jsonTypes";
 import { dialogs, openHelp, openSettings, pickItems, resolveConflict } from "./state/dialogs";
@@ -43,11 +44,12 @@ import { touchCounts } from "./network/netFormat";
 import { ref, subscribe } from "valtio";
 import { flushSync } from "react-dom";
 import { layout, panelTabOf, type PanelTab } from "./state/layout";
-import { appendLog, clearLog, logState } from "./state/log";
+import { appendLog, clearLog, logState, nameLogTweaks } from "./state/log";
 import { badges, badgesChanged, panel, setNetStore, setProblems } from "./state/panel";
 import { actions } from "./shell/actions";
 import { clearSel, everyFolder, explorer, explorerIds, isTweakDataId, isTweakStorePath, isVirtualRootId, moveFocus, pruneCollapsed, revealInExplorer, revealTweakData, setCollapsed, setSel, SETTINGS_ID, startCreate as startCreateRow, syncExplorer, treeRow, treeRows, tweakDataId, tweakDataIn, tweakDataPathOf, visibleRows, type NewKind } from "./state/explorer";
 import { watchPackages } from "./state/packages";
+import { closeTab, loadTabs, openTab, pinTab, saveTabs, tabs } from "./state/tabs";
 import { createCodeEditor } from "./shell/codeEditor";
 import { toolbar, type SaveState } from "./state/toolbar";
 import { refreshUserScripts } from "./state/userScripts";
@@ -71,11 +73,12 @@ let dirty = false;
  * unsaved edits included, stays as it is underneath) */
 let typingsShown = false;
 
-/** Central dirty-state toggle: dims/undims Save. */
+/** Central dirty-state toggle (the open file's): dims/undims Save, marks its tab. */
 function setDirty(v: boolean): void {
     dirty = v;
     flushSync(() => void (explorer.dirty = v));
     setSaveState(v ? "unsaved" : "saved");
+    if (selectedId && !typingsShown && v !== tabs.dirty.has(selectedId)) syncDirtyTabs();
 }
 
 /** The Save button is the save indicator: ● unsaved, spinner while saving, ✓ saved. */
@@ -90,6 +93,24 @@ const baselines = new Map<string, string>();
 const setBaseline = (m: any, text: string): void => {
     baselines.set(m.uri.toString(), text);
 };
+
+/** a file's model: a script's, a data file's, settings.json's or a tweak's data folder file's */
+function modelOf(id: string): any {
+    return models.get(id) ?? dataModels.get(id) ?? tweakDataModels.get(id) ?? (id === SETTINGS_ID ? settingsModel : undefined);
+}
+
+/** a file's model has edits its last save doesn't (each tab keeps its own) */
+function modelDirty(m: any): boolean {
+    if (!m || m.isDisposed?.()) return false;
+    const base = baselines.get(m.uri.toString());
+    return base !== undefined && m.getValue() !== base;
+}
+
+/** which open tabs have unsaved edits */
+function syncDirtyTabs(): void {
+    const next = new Set(tabs.list.filter((t) => modelDirty(modelOf(t.id))).map((t) => t.id));
+    if (next.size !== tabs.dirty.size || [...next].some((id) => !tabs.dirty.has(id))) flushSync(() => void (tabs.dirty = ref(next)));
+}
 
 /** dirty = content differs from the file's baseline OR the name differs from the stored one */
 function updateDirty(): void {
@@ -132,11 +153,14 @@ function status(text: string, cls = "", onClick?: () => void): void {
 let settingsModel: any = null;
 let tweakData: TweakDataFile[] = [];
 const tweakDataModels = new Map<string, any>();
+/** the file lists came at least once: a tab whose file isn't in them is gone */
+let workspaceLoaded = false;
+let tweakDataLoaded = false;
 
 function syncTweakDataModel(f: TweakDataFile, force: boolean): void {
     const id = tweakDataId(f.path);
     const m = tweakDataModels.get(id);
-    if (!m || m.isDisposed() || m.getValue() === f.text || (!force && selectedId === id && dirty)) return;
+    if (!m || m.isDisposed() || m.getValue() === f.text || (!force && modelDirty(m))) return;
     applyingExternal = true;
     m.setValue(f.text);
     applyingExternal = false;
@@ -159,7 +183,7 @@ async function loadSettingsModel(force = false): Promise<void> {
     if (!settingsModel) {
         settingsModel = monaco.editor.createModel(text, "json", monaco.Uri.parse("file:///" + SETTINGS_FILE));
         setBaseline(settingsModel, text);
-    } else if (settingsModel.getValue() !== text && (force || !(selectedId === SETTINGS_ID && dirty))) {
+    } else if (settingsModel.getValue() !== text && (force || !modelDirty(settingsModel))) {
         applyingExternal = true;
         settingsModel.setValue(text);
         applyingExternal = false;
@@ -177,13 +201,14 @@ async function loadTweakData(force = false): Promise<void> {
     const monaco = (window as any).monaco;
     const { files } = (await send({ type: "getTweakDataFiles" })) ?? {};
     tweakData = files ?? [];
+    tweakDataLoaded = true;
     explorer.tweakData = ref(tweakData.map(({ path, root }) => ({ path, root })));
     for (const f of tweakData) {
         applySettingsSwitch(f);
         syncTweakDataModel(f, force);
     }
     for (const [id, m] of tweakDataModels) {
-        if (tweakData.some((f) => tweakDataId(f.path) === id) || (selectedId === id && dirty)) continue;
+        if (tweakData.some((f) => tweakDataId(f.path) === id) || modelDirty(m)) continue;
         if (selectedId === id) {
             selectedId = null;
             renderEditorEmpty();
@@ -198,12 +223,12 @@ async function loadTweakData(force = false): Promise<void> {
 }
 
 async function selectTweakData(id: string): Promise<void> {
-    const back = typingsShown && selectedId === id;
     leaveTypings();
     selectedId = id;
     explorer.focusedId = null;
     showWelcome(false);
-    if (!back) await loadTweakData(true);
+    // fresh from storage, unless this file has unsaved edits (they stay in its tab)
+    await loadTweakData();
     const f = tweakData.find((x) => tweakDataId(x.path) === id);
     let m = tweakDataModels.get(id);
     if (!m && f) {
@@ -219,11 +244,7 @@ async function selectTweakData(id: string): Promise<void> {
         editor.setModel(m);
         restoreViewState(m);
     }
-    if (back) updateDirty();
-    else {
-        setDirty(false);
-        status("");
-    }
+    updateDirty();
     updateOpenVscode();
 }
 
@@ -258,24 +279,19 @@ async function resetTweakData(path: string): Promise<void> {
 }
 
 async function selectSettings(): Promise<void> {
-    // back from the typings: settings.json's unsaved edits are still in its model
-    const back = typingsShown && selectedId === SETTINGS_ID;
     leaveTypings();
     selectedId = SETTINGS_ID;
     explorer.focusedId = null;
     showWelcome(false);
     renderList();
-    await loadSettingsModel(!back);
+    // fresh from storage, unless it has unsaved edits (they stay in its tab)
+    await loadSettingsModel();
     if (editor.getModel() !== settingsModel) {
         captureViewState();
         editor.setModel(settingsModel);
         restoreViewState(settingsModel);
     }
-    if (back) updateDirty();
-    else {
-        setDirty(false);
-        status("");
-    }
+    updateDirty();
     updateOpenVscode();
 }
 
@@ -322,16 +338,31 @@ async function refreshWorkspace(version: number): Promise<void> {
             status(`"${orphanData.path}" was deleted elsewhere — save to recreate it`, "error");
         }
     }
+    const firstLoad = !workspaceLoaded;
+    workspaceLoaded = true;
+    const saved = firstLoad ? loadTabs() : null;
+    const keep = (id: string): boolean => id === SETTINGS_ID || isTweakDataId(id) || known(id);
+    // the tabs open last time (before anything saves the list again)
+    if (saved) flushSync(() => void (tabs.list = saved.list.filter((t) => keep(t.id))));
     renderList();
     pruneCollapsed();
     syncWorkspace();
     void loadTweakData();
     scheduleDiagnostics();
+    // and the file that was showing
+    if (saved && !selectedId && saved.active && keep(saved.active)) return void (await select(saved.active));
     if (selectedId && !isVirtualRootId(selectedId) && !known(selectedId)) {
+        // deleted elsewhere: its tab's neighbor shows
+        const next = closeTab(
+            tabs.list.filter((t) => t.id === selectedId || t.id === SETTINGS_ID || isTweakDataId(t.id) || known(t.id)),
+            selectedId
+        ).next;
         selectedId = null;
+        if (next) return void (await select(next));
+        return showNoFile();
     }
     if (isVirtualRootId(selectedId)) return;
-    if (!selectedId && scripts.length > 0) {
+    if (!selectedId && firstLoad && scripts.length > 0) {
         selectReal(scripts[0].id);
     } else if (!selectedId) {
         renderEditorEmpty();
@@ -339,11 +370,24 @@ async function refreshWorkspace(version: number): Promise<void> {
     }
 }
 
-/** editor.ts's state → the explorer tree (rendered now) */
+/** editor.ts's state → the explorer tree (rendered now) and the tabs */
 function renderList(): void {
     updateEnabledToggle();
     scheduleProblems();
     flushSync(() => syncExplorer({ scripts, dataFiles, folders, selectedId, typingsShown, dirty }));
+    nameLogTweaks();
+    syncTabs();
+}
+
+/** the tabs follow the files: the open one has a tab, deleted ones lose theirs */
+function syncTabs(): void {
+    if (selectedId && !tabs.list.some((t) => t.id === selectedId)) openInTab(selectedId);
+    const gone = (id: string): boolean =>
+        id !== selectedId &&
+        (isTweakDataId(id) ? tweakDataLoaded && !tweakData.some((f) => tweakDataId(f.path) === id) : id !== SETTINGS_ID && workspaceLoaded && !scripts.some((s) => s.id === id) && !dataFiles.some((d) => d.id === id));
+    if (tabs.list.some((t) => gone(t.id))) flushSync(() => void (tabs.list = tabs.list.filter((t) => !gone(t.id))));
+    syncDirtyTabs();
+    persistTabs();
 }
 
 async function setScriptEnabled(script: Script, enabled: boolean): Promise<void> {
@@ -756,7 +800,7 @@ function syncModels(): void {
             m = monaco.editor.getModel(uri) || monaco.editor.createModel(s.code, "typescript", uri);
             models.set(s.id, m);
             setBaseline(m, s.code);
-        } else if (m.getValue() !== s.code && !(s.id === selectedId && dirty)) {
+        } else if (m.getValue() !== s.code && !modelDirty(m)) {
             applyingExternal = true;
             m.setValue(s.code);
             applyingExternal = false;
@@ -817,7 +861,7 @@ function syncDataModels(): void {
             setBaseline(m, d.text);
             m.onDidChangeContent(scheduleDataTypings);
             m.onDidChangeContent(scheduleManifestMarkers);
-        } else if (m.getValue() !== d.text && !(d.id === selectedId && dirty)) {
+        } else if (m.getValue() !== d.text && !modelDirty(m)) {
             applyingExternal = true;
             m.setValue(d.text);
             applyingExternal = false;
@@ -934,12 +978,10 @@ function setEditorValue(code: string): void {
 
 /** ↗ opens a file only while folder sync is active and one is open (the toolbar also needs a launch target). */
 function updateOpenVscode(): void {
-    toolbar.canOpen = syncActive && !!selectedId && !typingsShown;
+    toolbar.canOpen = fsBridge.isSyncing() && !!selectedId && !typingsShown;
 }
 
 function selectReal(id: string): void {
-    // back from the typings to the script under them: keep its unsaved edits
-    const back = typingsShown && id === selectedId;
     leaveTypings();
     selectedId = id;
     explorer.focusedId = null;
@@ -953,14 +995,12 @@ function selectReal(id: string): void {
     if (m && editor.getModel() !== m) {
         captureViewState();
         editor.setModel(m);
-        setDirty(false);
-        status("");
         restoreViewState(m);
-    } else {
+    } else if (!m) {
         setEditorValue(script ? script.code : data!.text);
     }
-    if (back) updateDirty();
-    else setDirty(false);
+    // its unsaved edits, if any, are still in its model
+    updateDirty();
     updateOpenVscode();
 }
 
@@ -1045,7 +1085,7 @@ function openNavEntry(e: NavEntry): boolean | "skip" {
         return true;
     }
     if (!(e.target === SETTINGS_ID || tweakData.some((f) => tweakDataId(f.path) === e.target)) && !scripts.some((s) => s.id === e.target) && !isDataId(e.target)) return "skip";
-    if (e.target !== selectedId && dirty && selectedId && !confirm("Discard unsaved changes?")) return false;
+    if (e.target !== selectedId) openInTab(e.target);
     if (e.target === SETTINGS_ID) {
         if (typingsShown || selectedId !== SETTINGS_ID) void selectSettings().then(restore);
         else restore();
@@ -1168,10 +1208,27 @@ async function saveDataFileNow(id: string): Promise<void> {
 }
 
 // ---- logs ----
+/** the newest log line received; a reconnect's replay skips what this page already shows */
+let lastLogAt = 0;
 function connectLogs(): void {
-    const port = chrome.runtime.connect({ name: "logs" });
+    let port: chrome.runtime.Port;
+    try {
+        port = chrome.runtime.connect({ name: "logs" });
+    } catch {
+        return; // the extension context was invalidated; startKeepAlive reloads this page
+    }
+    const seenUntil = lastLogAt;
+    port.onDisconnect.addListener(() => {
+        void chrome.runtime.lastError;
+        folderStatusRead++;
+        showProgress({ type: "progress", task: "sync", phase: null });
+        setTimeout(connectLogs, 500);
+    });
     port.onMessage.addListener((msg: any) => {
-        if (msg.type === "log") appendLog(msg.entry);
+        if (msg.type === "log" && msg.entry?.at > seenUntil) {
+            lastLogAt = Math.max(lastLogAt, msg.entry.at);
+            appendLog(msg.entry);
+        }
         if (msg.type === "processStatus") setHelperStatus(msg.status);
         if (msg.type === "scriptErrors") {
             for (const s of scripts) {
@@ -1201,17 +1258,10 @@ function connectLogs(): void {
         // a tweak's saved stores changed (they're in IndexedDB: no storage.onChanged)
         if (msg.type === "tweakDataChanged") void loadTweakData();
         if (msg.type === "progress") showProgress(msg);
-        if (msg.type === "sync") {
-            renderFolderSync(msg.status);
-            syncActive = msg.status.active;
-            fsBridge.setCachedActive(msg.status.active);
-            if (msg.status.active) {
-                markFolderSynced();
-            } else {
-                settings.folder.mode = "off";
-            }
-        }
+        if (msg.type === "sync") applyFolderStatus(msg.status);
     });
+    // Subscribe before reading the current state so a missed idle or pause is recovered after a worker restart.
+    void refreshFolderStatus();
 }
 
 // ---- Panel counts: Log errors/warnings, Network observed/modified requests
@@ -1553,6 +1603,7 @@ function setupSettings(): void {
         settings.textTypes = textTypes(d?.[TEXT_TYPES_KEY]);
         settings.debuggerOverlays = d?.[DEBUGGER_OVERLAYS_KEY] === true;
         if (d?.resVscodePath) settings.vscodePath = d.resVscodePath;
+        checkFolderPath();
         settings.launchMode = d?.resVscodeLaunch || "vscode";
         settings.editorUrl = d?.resEditorUrl || "";
         updateOpenVscode();
@@ -1576,6 +1627,10 @@ function setupSettings(): void {
         if (c[TEXT_TYPES_KEY]) settings.textTypes = textTypes(c[TEXT_TYPES_KEY].newValue);
         if (c[DEBUGGER_OVERLAYS_KEY]) settings.debuggerOverlays = c[DEBUGGER_OVERLAYS_KEY].newValue === true;
         if (c[DATA_FOLDER_KEY]) settings.dataFolder = dataFolderName(c[DATA_FOLDER_KEY].newValue);
+        if (c.resVscodePath) {
+            settings.vscodePath = c.resVscodePath.newValue || "";
+            checkFolderPath();
+        }
         if (c.resLogLevel?.newValue) logState.level = c.resLogLevel.newValue;
         if (c.resLogCap?.newValue) logState.cap = c.resLogCap.newValue;
         if (c.resParams || c[DATA_FOLDER_KEY]) void loadTweakData();
@@ -1625,10 +1680,7 @@ function showWelcome(open: boolean): void {
 }
 
 // ---- toolbar folder sync button: off / disconnected / connected / sending / receiving ----
-let folderNeedsGrant = false; // a saved folder waits for a permission click
-/** folder sync is on; syncPath: the synced folder's absolute path, for ↗ */
-let syncActive = false;
-let syncPath = "";
+let folderStatusRead = 0;
 /** shown once a pass lasts a moment (quick ones would only flash) */
 const PROGRESS_DELAY_MS = 300;
 let progressTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1651,45 +1703,36 @@ function showProgress(msg: ProgressMessage): void {
         }, PROGRESS_DELAY_MS);
 }
 
-function renderFolderSync(st: { active: boolean; path?: string; paused?: boolean; activity?: string }): void {
-    if (st.active) folderNeedsGrant = false;
-    else if (st.paused) folderNeedsGrant = true;
-    const state = st.active ? (st.activity === "sending" || st.activity === "receiving" ? st.activity : "connected") : folderNeedsGrant ? "disconnected" : "off";
-    toolbar.sync = { state, path: st.path ?? "" };
+function applyFolderStatus(st: FolderSyncStatus): void {
+    folderStatusRead++; // an older status request cannot overwrite this event
+    const state = st.active ? (st.activity === "idle" ? "connected" : st.activity) : st.paused ? "disconnected" : "off";
+    const wasPaused = settings.folder.mode === "reconnect";
+    fsBridge.setCachedActive(st.active);
+    settings.folder.mode = st.active ? "synced" : st.paused ? "reconnect" : "off";
+    settings.folder.path = st.path;
+    toolbar.sync = { state, path: st.path };
+    checkFolderPath();
+    updateOpenVscode();
+    if (st.paused && !wasPaused) status("Synced folder needs reconnect — click to reconnect", "dirty", reconnectFolder);
+    else if (!st.paused && toolbar.status.onClick === reconnectFolder) status("");
+}
+
+async function refreshFolderStatus(): Promise<void> {
+    const read = ++folderStatusRead;
+    const st = await fsBridge.queryStatus().catch(() => undefined);
+    if (st && read === folderStatusRead) applyFolderStatus(st);
+}
+
+async function reconnectFolder(): Promise<boolean> {
+    const ok = await fsBridge.reconnectClicked();
+    await refreshFolderStatus();
+    if (ok) status("synced folder reconnected ✓");
+    return ok;
 }
 
 async function folderSyncButtonClicked(): Promise<void> {
-    if (toolbar.sync.state === "disconnected" && (await fsBridge.reconnectClicked())) {
-        await markFolderSynced();
-        status("synced folder reconnected ✓");
-        return;
-    }
+    if (settings.folder.mode === "reconnect" && await reconnectFolder()) return;
     openSettings("settings-sec-folder");
-}
-
-// ---- dedicated scripts folder: pick once, edits sync both ways ----
-async function markFolderSynced(): Promise<void> {
-    settings.folder.mode = "synced";
-    syncActive = true;
-    fsBridge.setCachedActive(true);
-    updateOpenVscode();
-    const st = await fsBridge.queryStatus();
-    renderFolderSync(st);
-    settings.folder.path = st.path || "";
-    await refreshSyncPath();
-    await checkFolderPath();
-}
-
-/** Absolute path used by the ↗ VS Code button. The sync-reported path is
- * absolute when Chrome can read it (handle.getPath); otherwise fall back
- * to the user-provided path from Settings. */
-async function refreshSyncPath(): Promise<void> {
-    const st = await fsBridge.queryStatus();
-    if (st.path && st.path.startsWith("/")) {
-        syncPath = st.path;
-        return;
-    }
-    syncPath = settings.vscodePath;
 }
 
 /**
@@ -1697,14 +1740,13 @@ async function refreshSyncPath(): Promise<void> {
  * the folder that's synced (likely another folder's). `flash`: just picked —
  * draw the eye to it. `picked`: the folder just picked, while its sync hasn't started.
  */
-async function checkFolderPath(flash = false, picked?: string): Promise<boolean> {
-    const st = picked === undefined ? await fsBridge.queryStatus() : { active: true, path: picked };
+function checkFolderPath(flash = false, picked?: string): void {
     const typed = settings.vscodePath.trim();
-    const name = st.path && !st.path.startsWith("/") ? st.path : "";
-    const need = !!st.active && !st.path?.startsWith("/") && (!typed || (!!name && baseName(typed.replace(/\\/g, "/")).toLowerCase() !== name.toLowerCase()));
+    const path = picked ?? settings.folder.path;
+    const name = path.startsWith("/") ? "" : path;
+    const need = (picked !== undefined || fsBridge.isSyncing()) && !path.startsWith("/") && (!typed || (!!name && baseName(typed.replace(/\\/g, "/")).toLowerCase() !== name.toLowerCase()));
     settings.folder.pathWarning = !need ? "" : !typed ? `⚠ Paste the absolute path of${name ? ` "${name}"` : " the synced folder"} here — the ↗ button can't open files without it.` : `⚠ This path doesn't end in "${name}", the synced folder — update it so ↗ opens the right files.`;
     if (need && flash) settings.folder.flash++;
-    return need;
 }
 
 function newId(): string {
@@ -1714,74 +1756,43 @@ function newId(): string {
 /** Settings → Choose / Change Folder…: pick a folder to sync (cancelling keeps the current one); Reconnect: re-grant the saved one */
 async function folderButtonClicked(): Promise<void> {
     if (settings.folder.mode === "reconnect") {
-        if (await fsBridge.reconnectClicked()) {
-            await markFolderSynced();
-            status("synced folder reconnected ✓");
-        }
+        await reconnectFolder();
         return;
     }
     // a busy editor runs queued clicks late: one picker at a time
     if (fsBridge.isPicking()) return;
     try {
         // the first sync can take a while: flag Folder path now, not when it ends
-        await fsBridge.openFolder(async (path) => {
+        await fsBridge.openFolder((path) => {
             settings.folder.syncing = true;
-            await checkFolderPath(true, path);
+            checkFolderPath(true, path);
         });
     } catch (e: any) {
         if (e?.name === "AbortError") {
             managerLog(settings.folder.syncing ? "folder sync cancelled" : "folder pick cancelled", "warn");
             if (settings.folder.syncing) status("folder sync cancelled");
-            await checkFolderPath();
+            checkFolderPath();
             return;
         }
         if (e?.name === "NotAllowedError") {
             // the click was handled too late (the editor was busy): Chrome only opens a picker right after one
             managerLog("the folder picker didn't open because the editor was busy. Try again", "warn");
-            await checkFolderPath();
+            checkFolderPath();
             return;
         }
-        await checkFolderPath();
+        checkFolderPath();
         throw e;
     } finally {
         settings.folder.syncing = false;
     }
-    await markFolderSynced();
+    await refreshFolderStatus();
 }
 
 /** Settings → Disconnect: stop syncing and forget the folder (its files stay) */
 async function folderDisconnectClicked(): Promise<void> {
     await fsBridge.stopSync();
-    syncActive = false;
-    fsBridge.setCachedActive(false);
-    settings.folder.mode = "off";
-    settings.folder.path = "";
-    folderNeedsGrant = false;
-    renderFolderSync({ active: false });
-    updateOpenVscode();
-    void checkFolderPath();
+    await refreshFolderStatus();
     status("folder sync disconnected");
-}
-
-async function autoReconnectFolder(): Promise<void> {
-    if (!fsBridge.isSupported()) return;
-    const st = await fsBridge.autoReconnect();
-    if (st === "synced") {
-        await markFolderSynced();
-    } else if (st === "prompt") {
-        // one click re-grants (Chrome drops FS grants between restarts)
-        settings.folder.mode = "reconnect";
-        renderFolderSync({ active: false, paused: true });
-        const reconnect = async (): Promise<void> => {
-            if (fsBridge.isSyncing()) return;
-            const ok = await fsBridge.reconnectClicked();
-            if (ok) {
-                await markFolderSynced();
-                status("synced folder reconnected ✓");
-            }
-        };
-        status("synced folder needs reconnect — click to reconnect", "dirty", () => void reconnect());
-    }
 }
 
 // ---- movable panels ----
@@ -1834,10 +1845,10 @@ function clearPanel(): void {
 
 /** ↗: open the file in VS Code (or the custom editor) */
 function openInEditor(): void {
-    const folder = syncPath;
+    const folder = settings.folder.path.startsWith("/") ? settings.folder.path : settings.vscodePath;
     if (!folder) {
         openSettings("settings-sec-folder");
-        void checkFolderPath(true);
+        checkFolderPath(true);
         return;
     }
     if (!selectedId || typingsShown) return;
@@ -2081,7 +2092,9 @@ async function main(): Promise<void> {
         dismissError: (id: string) => void send({ type: "clearScriptError", scriptId: id }),
         focusEditor: () => editor?.focus(),
         status: (text: string, cls?: string) => status(text, cls),
-        select: (id: string) => void select(id),
+        select: (id: string, pin?: boolean) => void select(id, pin),
+        closeTabs,
+        pinTab: pinOpenTab,
         deleteRows: (rows: TreeRow[]) => void deleteRows(rows),
         moveRows,
         exportPackage: (start: string) => void exportPackage(start),
@@ -2126,8 +2139,8 @@ async function main(): Promise<void> {
         },
         setVscodePath: (path: string) => {
             settings.vscodePath = path;
-            chrome.storage.local.set({ resVscodePath: path }, () => void refreshSyncPath());
-            void checkFolderPath();
+            chrome.storage.local.set({ resVscodePath: path });
+            checkFolderPath();
         },
         setLaunchMode: (mode: LaunchMode) => {
             settings.launchMode = mode;
@@ -2215,6 +2228,8 @@ async function main(): Promise<void> {
     editor.onDidChangeModelContent(() => {
         if (applyingExternal) return;
         updateDirty();
+        // an edited file keeps its tab (no longer the preview)
+        if (selectedId && !typingsShown) pinOpenTab(selectedId);
     });
 
 
@@ -2222,7 +2237,6 @@ async function main(): Promise<void> {
     watchNetCounts();
     startKeepAlive();
     setupSettings();
-    void autoReconnectFolder();
 
     // remember the manager is open → the background reopens it after an
     // extension reload (the renderer itself cannot survive)
@@ -2237,7 +2251,12 @@ async function main(): Promise<void> {
     refreshUserScripts();
     // back from chrome://extensions (Allow User Scripts flipped): the background re-checks and re-registers
     window.addEventListener("focus", refreshUserScripts);
-    document.addEventListener("visibilitychange", () => !document.hidden && refreshUserScripts());
+    document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) {
+            refreshUserScripts();
+            void refreshFolderStatus();
+        }
+    });
     await refresh();
 
     // deep link from the popup: editor.html?script=<id>
@@ -2303,6 +2322,11 @@ function registerLayoutActions(): void {
     ];
     for (const [id, label, keybindings, run] of actions) editor.addAction({ id, label, keybindings, run });
     editor.addAction({ id: "tt.openSettings", label: "Preferences: Open Settings", run: () => openSettings() });
+    // ⌘W / Ctrl+W close the browser tab before a page sees them: these are F1 commands (and the tabs' menu)
+    editor.addAction({ id: "tt.closeEditor", label: "View: Close Editor", run: () => void (selectedId && closeTabs([selectedId])) });
+    editor.addAction({ id: "tt.closeOtherEditors", label: "View: Close Other Editors", run: () => closeTabs(tabs.list.map((t) => t.id).filter((id) => id !== selectedId)) });
+    editor.addAction({ id: "tt.closeAllEditors", label: "View: Close All Editors", run: () => closeTabs(tabs.list.map((t) => t.id)) });
+    editor.addAction({ id: "tt.keepEditor", label: "View: Keep Editor", run: () => void (selectedId && pinOpenTab(selectedId)) });
     registerSettingsCommand();
     editor.addAction({
         id: "tt.collectDiagnostics",
@@ -2314,12 +2338,74 @@ function registerLayoutActions(): void {
     });
 }
 
-function select(id: string): Promise<void> {
-    if (dirty && selectedId && !(typingsShown && id === selectedId)) {
-        if (!confirm("Discard unsaved changes?")) {
-            return Promise.resolve();
-        }
+// ---- tabs (state/tabs.ts) ----
+function persistTabs(): void {
+    saveTabs(tabs.list, selectedId);
+}
+
+/** put `id` in a tab: its own, else the preview tab (when it has no unsaved edits), else a new one after the active tab */
+function openInTab(id: string, pin = false): void {
+    const next = openTab(tabs.list, id, { pin, after: selectedId, dirty: tabs.dirty });
+    flushSync(() => void (tabs.list = next));
+    persistTabs();
+}
+
+function pinOpenTab(id: string): void {
+    if (!tabs.list.some((t) => t.id === id && t.preview)) return;
+    flushSync(() => void (tabs.list = pinTab(tabs.list, id)));
+    persistTabs();
+}
+
+/** the file name a tab or prompt shows */
+function fileNameOf(id: string): string {
+    if (id === SETTINGS_ID) return SETTINGS_FILE;
+    if (isTweakDataId(id)) return tweakDataPathOf(id);
+    const s = scripts.find((x) => x.id === id);
+    return s ? scriptFileName(s.meta.name) : (dataFiles.find((d) => d.id === id)?.path ?? id);
+}
+
+/** back to the last save (a closed tab's unsaved edits) */
+function revertModel(id: string): void {
+    const m = modelOf(id);
+    const base = m && baselines.get(m.uri.toString());
+    if (base === undefined || m.getValue() === base) return;
+    applyingExternal = true;
+    m.setValue(base);
+    applyingExternal = false;
+}
+
+/** no file open: an empty Code view */
+function showNoFile(): void {
+    selectedId = null;
+    renderEditorEmpty();
+    setDirty(false);
+    status("");
+    renderList();
+    updateOpenVscode();
+}
+
+/** close tabs, asking first when that drops unsaved edits; the active one's neighbor opens */
+function closeTabs(ids: string[]): void {
+    const losing = ids.filter((id) => tabs.dirty.has(id));
+    if (losing.length && !confirm(losing.length === 1 ? `Discard unsaved changes to ${fileNameOf(losing[0])}?` : `Discard unsaved changes to ${losing.length} files?\n\n${losing.map(fileNameOf).join("\n")}`)) return;
+    for (const id of losing) revertModel(id);
+    let list = tabs.list;
+    let next = selectedId;
+    for (const id of ids) {
+        const r = closeTab(list, id);
+        list = r.list;
+        if (id === next) next = r.next;
     }
+    flushSync(() => void (tabs.list = list));
+    syncDirtyTabs();
+    if (next === selectedId) return persistTabs();
+    if (next) void select(next);
+    else showNoFile();
+}
+
+/** Show file `id` in its tab (opened in the preview tab unless `pin`). Unsaved edits stay in their tabs. */
+function select(id: string, pin = false): Promise<void> {
+    openInTab(id, pin);
     if (id === SETTINGS_ID) return selectSettings();
     if (isTweakDataId(id)) {
         revealTweakData(tweakDataPathOf(id));
@@ -2423,11 +2509,8 @@ function openScriptAt(resource: Uri, selection?: IRange | IPosition): boolean {
         }
         const [id] = target;
         if (id !== selectedId || typingsShown) {
-            if (id !== selectedId && dirty && selectedId && !confirm("Discard unsaved changes?")) {
-                navLog("canceled by user (unsaved changes kept)");
-                return true;
-            }
             pushNav();
+            if (id !== selectedId) openInTab(id);
             const row = treeRow(id);
             if (row) revealInExplorer(row.path);
             selectReal(id);

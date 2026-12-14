@@ -54,6 +54,20 @@ beforeEach(async () => {
 });
 
 describe("scripts folder sync", () => {
+    it("reports a saved folder needing permission, then clears the warning on reconnect or disconnect", async () => {
+        const sync = await import("../src/background/folderSync");
+        const listener = vi.fn();
+        const off = sync.onStatusChange(listener);
+        Object.assign(dir, { queryPermission: async () => "prompt" });
+        try {
+            await sync.initFromStorage();
+            expect(listener).toHaveBeenLastCalledWith({ active: false, paused: true, path: "d", activity: "idle" });
+            await sync.startFromStoredHandle();
+            expect(sync.getStatus()).toMatchObject({ active: true, paused: false });
+            await sync.stop();
+            expect(listener).toHaveBeenLastCalledWith({ active: false, paused: false, path: "", activity: "idle" });
+        } finally { off(); Reflect.deleteProperty(dir, "queryPermission"); }
+    });
     it("Settings → Cancel stops a picked folder's first sync and forgets the folder", async () => {
         put("a.ts", "// a");
         put("b.ts", "// b");

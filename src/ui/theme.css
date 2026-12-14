@@ -98,6 +98,7 @@
     cursor: copy;
 }
 .tt-tip[hidden] { display: none; }
+.tt-tip.help-tip { max-width: min(440px, calc(100vw - 12px)); max-height: min(320px, 50vh); overflow-wrap: anywhere; }
 .tt-tip.has-icon:not([hidden]) {
     display: flex;
     align-items: center;

@@ -22,7 +22,7 @@ import { clearSaved, lastHeartbeat, saveHeartbeat, saveLine, startedAt } from ".
 import { getSettingsText, applySettingsText, applySettingsDoc } from "./settingsFile";
 import { applyTweakDataFile, getDataFolder, setDataFolder, tweakDataFiles } from "./tweakDataFiles";
 import { badgeSetText, badgeSetColor, actionSetTitle, tabsQueryAll, tabsGet } from "../shared/chromeApi";
-import { createBadgeCounter, badgeLook, withToastDot, BADGE_WARN } from "./badgeCounter";
+import { createBadgeCounter, toolbarLook, folderSyncIssue, BADGE_WARN } from "./badgeCounter";
 import { onUnreadToastsChanged, unreadToastTabs } from "./engine/toastCenter";
 import { frameHasHook } from "../shared/missedTap";
 import { tabStatus, isErrorFrame, TAB_NOTICE, type TabStatus } from "../shared/tabStatus";
@@ -100,7 +100,7 @@ storeOwner.onChange((scriptId, name, page, bytes) => {
     // bytes: a context's write (or an Editor edit), not a closed page's copies being dropped
     if (s && !s.enabled && bytes !== undefined) perf.storeWriteWhileOff(s.meta.name || scriptId, name, page);
 });
-void folderSync.initFromStorage();
+const folderSyncReady = folderSync.initFromStorage();
 chrome.runtime.onMessage.addListener((msg: any, _s, sendResponse) => {
     if (msg && msg.type === "getSettingsJson") {
         getSettingsText().then((text) => sendResponse({ text }));
@@ -162,8 +162,8 @@ chrome.runtime.onMessage.addListener((msg: any, _s, sendResponse) => {
         return true;
     }
     if (msg && msg.type === "folderSyncStatus") {
-        sendResponse(folderSync.getStatus());
-        return false;
+        void folderSyncReady.then(() => sendResponse(folderSync.getStatus()));
+        return true;
     }
     if (msg && msg.type === "folderSyncPreview") {
         folderSync.previewStoredHandle(msg.token).then((p) => sendResponse(p)).catch((e) => sendResponse({ error: String(e) }));
@@ -345,6 +345,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     clearTab(tabId);
     badge.forget(tabId);
     tabNotices.delete(tabId);
+    icon.forget(tabId);
     attemptedBootstrap.delete(tabId);
     bootstrapping.delete(tabId);
     saveBadge();
@@ -420,8 +421,11 @@ onScriptActivity((tabId, scriptId) => {
 });
 onScriptProblemsChanged(() => void updateAllTabs(false));
 
-// toolbar icon while a script change is compiled and hot-reloaded
-onBusyChange(createBusyIndicator(actionIconView()));
+// toolbar icon while a script change is compiled and hot-reloaded, and its warning triangle
+const icon = actionIconView();
+onBusyChange(createBusyIndicator(icon));
+// test/e2e seam: an icon's pixels can't be read back
+(globalThis as any).__ttToolbarIcon = icon;
 
 // the popup asks which scripts make up the badge number on its tab
 chrome.runtime.onMessage.addListener((msg: any, _s, sendResponse) => {
@@ -478,6 +482,7 @@ async function checkTab(tabId: number, tab: chrome.tabs.Tab | undefined, attach 
     if (s === "reload" && attach && !tab?.discarded && (await bootstrapTab(tabId))) {
         s = await tabStatus(tab, ping, hasSiteAccess, failed);
     }
+    if (s === "ok" && pipeline.needsTabReload(tabId)) s = "reload-tweak";
     if (s === "ok") tabNotices.delete(tabId);
     else tabNotices.set(tabId, s);
     return s;
@@ -491,22 +496,29 @@ chrome.runtime.onMessage.addListener((msg: any, _s, sendResponse) => {
     return true;
 });
 
-/** Redraw a tab's badge (`url`: the tab's page). */
+/** Redraw a tab's toolbar button (`url`: the tab's page): badge, warning triangle and the tooltip listing every issue. */
 async function updateTabBadge(tabId: number, url: string | undefined): Promise<void> {
     await badgeRestored;
     const ids = url && /^https?:/i.test(url) ? badge.ids(tabId) : [];
-    const problems = ids.length ? await getScriptProblems() : new Map();
-    const names = ids.map((id) => cachedScripts.find((s) => s.id === id)?.meta.name || id);
-    const look = badgeLook(names, ids.map((id) => problems.get(id)));
-    // the tab's own notice first (its fix is a reload); user scripts off holds on every tab (Chrome MV3)
+    const problems = await getScriptProblems();
+    const nameOf = (id: string) => cachedScripts.find((s) => s.id === id)?.meta.name;
+    const names = ids.map((id) => nameOf(id) || id);
+    // the tab's own notice first (its fix is a reload); user scripts off and folder sync hold on every tab
     const tabNotice = tabNotices.get(tabId);
     const us = await userScriptsStatus();
-    const notice = tabNotice ? TAB_NOTICE[tabNotice] : us !== "ok" ? USER_SCRIPTS_NOTICE[us] : undefined;
+    const globalNotices = [us !== "ok" ? USER_SCRIPTS_NOTICE[us].lines.join(" ") : undefined, folderSyncIssue(folderSync.getStatus())].filter((n): n is string => !!n);
+    const notices = [...(tabNotice ? [TAB_NOTICE[tabNotice].lines.join(" ")] : []), ...globalNotices];
+    const scriptProblems = [...problems].flatMap(([id, problem]) => {
+        const name = nameOf(id);
+        return name ? [{ name, problem }] : [];
+    });
     const waiting = [...unreadToastTabs()].filter(([id]) => id !== tabId).map(([, accent]) => accent);
-    const shown = notice ? { text: "!", color: BADGE_WARN, title: notice.lines.join("\n") } : withToastDot({ text: ids.length ? String(ids.length) : "", color: look.color, title: look.title }, waiting);
-    await badgeSetColor(shown.color, tabId);
-    await badgeSetText(shown.text, tabId);
-    await actionSetTitle(shown.title, tabId);
+    const look = toolbarLook({ names, problems: ids.map((id) => problems.get(id)), notices, scriptProblems, waiting });
+    // the warning triangle is drawn on the icon; where it can't be, a "!" badge as before
+    const shown = look.warn && !icon.canDraw ? { ...look, text: "!", color: BADGE_WARN } : look;
+    icon.setWarn(undefined, globalNotices.length > 0);
+    icon.setWarn(tabId, !!tabNotice);
+    await Promise.all([badgeSetColor(shown.color, tabId), badgeSetText(shown.text, tabId), actionSetTitle(shown.title, tabId)]);
 }
 
 /** `check`: ping every tab too (at startup: tabs open before TangiTweak started have no bridge) */
@@ -554,6 +566,12 @@ chrome.permissions?.onAdded?.addListener(() => {
 });
 onScriptsChanged(() => void updateAllTabs());
 onUnreadToastsChanged(() => void updateAllTabs(false));
+let folderWarning = false;
+folderSync.onStatusChange(({ paused }) => {
+    if (paused === folderWarning) return; // sending/receiving/idle don't redraw every tab's badge
+    folderWarning = paused;
+    void updateAllTabs(false);
+});
 // granted, allowed or taken back: noticed on permission changes and on tab events (the status is re-checked every 2 s at most)
 onUserScriptsStatus(() => void updateAllTabs(false));
 // wait for initial script analysis & snapshot before bootstrapping already-open tabs

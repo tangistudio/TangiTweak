@@ -38,7 +38,8 @@ const EXT_ROOT = path.join(new URL("..", import.meta.url).pathname, "dist-chrome
 // unpacked extension id = sha256 of the absolute path (hex digits → a-p)
 const EXT_ID = crypto.createHash("sha256").update(EXT_ROOT, "utf8").digest("hex").split("").map((c) => String.fromCharCode(parseInt(c, 16) + 97)).join("").slice(0, 32);
 
-const PORT = 8909;
+// E2E_PORT: another port, so two runs (two checkouts or worktrees) can share the machine
+const PORT = Number(process.env.E2E_PORT) || 8909;
 const ORIGIN = `http://127.0.0.1:${PORT}`;
 const server = http.createServer((req: http.IncomingMessage, res: http.ServerResponse) => {
     if (rulesServerRoute(req, res, ORIGIN)) return;
@@ -48,6 +49,15 @@ const server = http.createServer((req: http.IncomingMessage, res: http.ServerRes
     if (req.url?.startsWith("/data")) {
         res.writeHead(200, { "content-type": "application/json" });
         return res.end(JSON.stringify({ value: "ORIGINAL" }));
+    }
+    // a page with one same-origin iframe: how often each frame parses TangiTweak's page code
+    if (req.url?.startsWith("/framed-child")) {
+        res.writeHead(200, { "content-type": "text/html" });
+        return res.end("<!doctype html><title>child</title>child");
+    }
+    if (req.url?.startsWith("/framed")) {
+        res.writeHead(200, { "content-type": "text/html" });
+        return res.end('<!doctype html><title>framed</title><iframe src="/framed-child"></iframe>');
     }
     if (req.url?.startsWith("/app.js")) {
         res.writeHead(200, { "content-type": "text/javascript" });
@@ -206,6 +216,24 @@ try {
     await page.waitForFunction(() => document.title.startsWith("DONE:"), null, { timeout: 15000 });
     const result = await page.title();
     check("hook tier intercepts (onResponseBody via sandbox)", result === "DONE:MV3", result);
+
+    // the page hook is parsed once per frame: it's a MAIN-world content script, and nothing loads a
+    // second copy (bridge.js used to add <script src="hook.js"> to every frame: 260 KiB parsed twice)
+    {
+        const framed = await ctx.newPage();
+        const cdp = await ctx.newCDPSession(framed);
+        const hookParses: string[] = [];
+        cdp.on("Debugger.scriptParsed", (ev: any) => {
+            if (/\/hook\.js$/.test(ev.url)) hookParses.push(String(ev.executionContextId));
+        });
+        await cdp.send("Debugger.enable");
+        await framed.goto(`${ORIGIN}/framed`, { waitUntil: "load" });
+        await framed.waitForTimeout(1500);
+        const frames = framed.frames().length;
+        check("the page hook is parsed once per frame (top and iframe)", frames === 2 && hookParses.length === frames && new Set(hookParses).size === frames, JSON.stringify({ frames, hookParses }));
+        await cdp.detach().catch(() => {});
+        await framed.close();
+    }
 
     // offscreen document + sandbox actually created
     const swHasOffscreen = await mgr.evaluate(() => new Promise<any>((r) => chrome.runtime.sendMessage({ type: "folderSyncStatus" }, () => r(chrome.runtime.lastError ? null : true))));
@@ -624,14 +652,14 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
     await mgr.click("#log-header-title");
 
     // ---- script error indicators: compile error + runtime error ----
-    await saveTweak(mgrSend, "s_throws", "Thrower", `import { tweak } from "tangitweak"; tweak.onRequest({ url: "http://localhost:8909/kaboom*", strategy: "page" }, () => { throw new Error("kaboom"); });`);
+    await saveTweak(mgrSend, "s_throws", "Thrower", `import { tweak } from "tangitweak"; tweak.onRequest({ url: "http://localhost:${PORT}/kaboom*", strategy: "page" }, () => { throw new Error("kaboom"); });`);
     await saveTweak(mgrSend, "s_broken", "Broken", "import { tweak } from 'tangitweak'; tweak.onRequest([ ;");
     await mgr.waitForTimeout(1200);
     const errPage = await ctx.newPage();
     await errPage.goto(`${ORIGIN}/page`);
     await errPage.waitForFunction(() => document.title.startsWith("DONE:"), null, { timeout: 15000 }).catch(() => {});
     // localhost: no other test script matches it (Param gated responds on 127.0.0.1)
-    await errPage.evaluate(() => fetch("http://localhost:8909/kaboom").catch(() => {}));
+    await errPage.evaluate((port: number) => fetch(`http://localhost:${port}/kaboom`).catch(() => {}), PORT);
     await errPage.waitForTimeout(500);
     await errPage.close();
     await mgr.waitForSelector('#script-list li[data-id="s_throws"] .err-ind.runtime', { timeout: 8000 }).catch(() => {});
@@ -830,10 +858,57 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
     const logLeft = await mgr.evaluate(() => document.querySelectorAll("#log-entries > *").length);
     check("⌥⇧K clears the Log (even from the editor)", logLeft === 0, JSON.stringify({ logLeft }));
     await mgr.locator("#log-header-title").click();
+    // editor tabs: a file opened from the Explorer takes the preview tab; edited, it stays, and its unsaved edits survive switching tabs
+    {
+        const tab = (id: string) => `#editor-tabs .editor-tab#editor-tab-${id}`;
+        const value = (): Promise<string> => mgr.evaluate(() => (window as any).monaco.editor.getEditors()[0].getValue() as string);
+        const tabIds = (): Promise<string[]> => mgr.evaluate(() => [...document.querySelectorAll("#editor-tabs .editor-tab")].map((t) => `${t.classList.contains("preview") ? "~" : ""}${decodeURIComponent(t.id.slice("editor-tab-".length))}${t.classList.contains("dirty") ? "*" : ""}`));
+        const asked: string[] = [];
+        const onDialog = (d: any) => {
+            asked.push(d.message());
+            void d.accept();
+        };
+        mgr.on("dialog", onDialog);
+        await saveTweak(mgrSend, "s_tabA", "TabA", "// a\n");
+        await saveTweak(mgrSend, "s_tabB", "TabB", "// b\n");
+        await openScript("s_tabA", "TabA");
+        await mgr.waitForSelector(`${tab("s_tabA")}.preview.active`, { timeout: 8000 }).catch(() => {});
+        await openScript("s_tabB", "TabB");
+        await mgr.waitForSelector(`${tab("s_tabB")}.active`, { timeout: 8000 }).catch(() => {});
+        const replaced = await tabIds();
+        check("tabs: the next file opened from the Explorer replaces the preview tab", !replaced.some((t) => t.includes("s_tabA")) && replaced.includes("~s_tabB"), JSON.stringify(replaced));
+        await mgr.evaluate(() => (window as any).monaco.editor.getEditors()[0].trigger("t", "type", { text: "// edited\n" }));
+        await openScript("s_tabA", "TabA");
+        await mgr.waitForFunction(() => (window as any).monaco.editor.getEditors()[0].getValue() === "// a\n", null, { timeout: 8000 }).catch(() => {});
+        const both = await tabIds();
+        await mgr.click(tab("s_tabB"));
+        await mgr.waitForFunction(() => (window as any).monaco.editor.getEditors()[0].getValue().startsWith("// edited"), null, { timeout: 8000 }).catch(() => {});
+        const kept = await value();
+        const saveState = await mgr.getAttribute("#btn-save", "data-state");
+        check(
+            "tabs: an edited file keeps its tab, and its unsaved edits when switching (no prompt)",
+            both.includes("s_tabB*") && both.includes("~s_tabA") && kept.startsWith("// edited") && saveState === "unsaved" && !asked.length,
+            JSON.stringify({ both, kept, saveState, asked })
+        );
+        await mgr.click(`${tab("s_tabB")} .editor-tab-close`);
+        await mgr.waitForFunction(() => !document.querySelector("#editor-tab-s_tabB"), null, { timeout: 5000 }).catch(() => {});
+        const afterClose = { tabs: await tabIds(), value: await value(), asked: [...asked] };
+        const stored = ((await mgrSend({ type: "listScripts" })) as any[]).find((s) => s.id === "s_tabB")?.code;
+        await openScript("s_tabB", "TabB");
+        await mgr.waitForSelector(`${tab("s_tabB")}.active`, { timeout: 8000 }).catch(() => {});
+        const reopened = await value();
+        check(
+            "tabs: closing a tab with unsaved edits asks, drops them and shows its neighbor",
+            /Discard unsaved changes to TabB\/index\.ts\?/.test(afterClose.asked.join()) && !afterClose.tabs.some((t) => t.includes("s_tabB")) && afterClose.value === "// a\n" && stored === "// b\n" && reopened === "// b\n",
+            JSON.stringify({ ...afterClose, stored, reopened })
+        );
+        mgr.off("dialog", onDialog);
+        await deleteTweak(mgrSend, "TabA");
+        await deleteTweak(mgrSend, "TabB");
+    }
     // save conflict: the stored copy changes while the editor holds unsaved edits
     await mgr.bringToFront();
     await saveTweak(mgrSend, "s_conf", "Conflicted", "// v1\n");
-    mgr.once("dialog", (d: any) => void d.accept()); // earlier probes may leave the open buffer dirty
     await openScript("s_conf", "Conflicted");
     await mgr.waitForFunction(() => (window as any).monaco.editor.getEditors()[0].getValue() === "// v1\n", null, { timeout: 8000 }).catch(() => {});
     await mgr.evaluate(() => (window as any).monaco.editor.getEditors()[0].trigger("t", "type", { text: "// mine\n" }));
@@ -1157,28 +1232,30 @@ tweak.onRequest({ url: "${ORIGIN}/sf-data", strategy: "page" }, async () => {
     );
     check("getHookBundle served from the session analyze cache (no sandbox round-trip)", cacheHit);
 
-    // ---- MV3 badge: isolated onPage code saved while a page is open isn't
-    // injected into it, so it doesn't count until it runs (the next load);
-    // one that fails there turns the badge red ----
+    // ---- MV3 badge: isolated onPage code saved while a page is open starts
+    // there without a reload and counts once it ran; turned off and on, it
+    // runs again in the same document; one that fails turns the badge red ----
     {
         const bp = await ctx.newPage();
         await bp.goto(`${ORIGIN}/page-badge`);
         const tabId: number | undefined = await warm.evaluate((u: string) => new Promise((r) => chrome.tabs.query({}, (all) => r(all.find((t) => t.url === u)?.id))), `${ORIGIN}/page-badge`);
         const ids = (): Promise<string[]> => warm.evaluate((tabId: number | undefined) => new Promise((r) => chrome.runtime.sendMessage({ type: "activeScripts", tabId }, r)), tabId);
         const save = (id: string, folder: string, code: string, file?: string) => saveTweak(warmSend, id, folder, code, file ? { file } : {});
-        await save("s_badgeiso", "Badge iso", `import { tweak } from "tangitweak"; tweak.onPage({ url: "*://*:*/page-badge*", when: "document_start" }, () => { document.documentElement.dataset.badgeIso = "1"; });`);
-        await warm.waitForTimeout(1500);
-        const before = await ids();
-        const injected = await bp.evaluate(() => document.documentElement.dataset.badgeIso);
-        check("badge: a document_start onPage script saved while the page is open isn't counted (not injected there)", !before.includes("s_badgeiso") && !injected, JSON.stringify({ before, injected }));
-        await bp.reload();
-        await bp.waitForFunction(() => document.documentElement.dataset.badgeIso === "1", null, { timeout: 15000 }).catch(() => {});
+        await save("s_badgeiso", "Badge iso", `import { tweak } from "tangitweak"; tweak.onPage({ url: "*://*:*/page-badge*", when: "document_start" }, (ctx) => { const el = document.documentElement; el.dataset.badgeIso = String(Number(el.dataset.badgeIso || 0) + 1); ctx.signal.addEventListener("abort", () => { el.dataset.badgeIsoOff = String(Number(el.dataset.badgeIsoOff || 0) + 1); }); });`);
+        const hotRan = await bp.waitForFunction(() => document.documentElement.dataset.badgeIso === "1", null, { timeout: 15000 }).then(() => true, () => false);
         let after: string[] = [];
         for (let i = 0; i < 25 && !after.includes("s_badgeiso"); i++) {
             await warm.waitForTimeout(200);
             after = await ids();
         }
-        check("badge: it counts once it ran on the page (the next load)", after.includes("s_badgeiso"), JSON.stringify(after));
+        check("onPage: a script saved while the page is open starts there without a reload, and counts", hotRan && after.includes("s_badgeiso"), JSON.stringify({ hotRan, after }));
+        await warmSend({ type: "setEnabled", id: "s_badgeiso", enabled: false });
+        const stoppedRun = await bp.waitForFunction(() => document.documentElement.dataset.badgeIsoOff === "1", null, { timeout: 15000 }).then(() => true, () => false);
+        await warmSend({ type: "setEnabled", id: "s_badgeiso", enabled: true });
+        const rerun = await bp.waitForFunction(() => document.documentElement.dataset.badgeIso === "2", null, { timeout: 15000 }).then(() => true, () => false);
+        const tab = await warm.evaluate((tabId: number | undefined) => new Promise((r) => chrome.runtime.sendMessage({ type: "tabStatus", tabId }, r)), tabId);
+        check("onPage: turned off it stops; turned on again it runs in the same document, no reload asked", stoppedRun && rerun && tab === "ok", JSON.stringify({ stoppedRun, rerun, tab, d: await bp.evaluate(() => ({ ...document.documentElement.dataset })) }));
+        await bp.reload();
         await save("s_badgebad", "Badge bad", `import { tweak } from "tangitweak"; tweak.onPage("*://*:*/page-badge*", () => { throw new Error("badge-boom"); });`);
         let look: any = null;
         // (its user script registers in the background: reload until it ran)

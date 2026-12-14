@@ -4,6 +4,27 @@ import { installTooltips } from "../src/ui/tooltip";
 const over = (el: Element) => el.dispatchEvent(new MouseEvent("pointerover", { bubbles: true }));
 
 describe("tooltips", () => {
+    it("shows a help badge on focus or tap, including when focus scrolls it into view", () => {
+        document.body.innerHTML = `<div id="scroller"><button data-tt-help title="Help text">i</button></div>`;
+        installTooltips();
+        const badge = document.querySelector<HTMLButtonElement>("[data-tt-help]")!;
+        const scroller = document.getElementById("scroller")!;
+        badge.getBoundingClientRect = () => new DOMRect(50, 60, 18, 18);
+        scroller.getBoundingClientRect = () => new DOMRect(10, 10, 200, 200);
+        badge.focus();
+        scroller.dispatchEvent(new Event("scroll"));
+        const tip = document.querySelector<HTMLElement>(".tt-tip")!;
+        expect(tip.hidden).toBe(false);
+        expect(tip.textContent).toBe("Help text");
+        const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+        badge.dispatchEvent(escape);
+        expect(tip.hidden).toBe(true);
+        expect(escape.defaultPrevented).toBe(true);
+        badge.click();
+        expect(tip.hidden).toBe(false);
+        badge.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+
     it("park titled ancestors while a nested title is shown, so no native tooltip stacks on ours", async () => {
         document.body.innerHTML = `<div id="header" title="Drag to dock"><span id="tools"><button id="b" title="Clear">clear</button></span></div><p id="out">x</p>`;
         installTooltips();

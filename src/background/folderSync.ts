@@ -27,7 +27,7 @@
  *    and saved stores: `dataSigs` tracks those files apart from `known`,
  *    and the scan skips the folder.
  */
-import { computeEvents, contentHash, describeHandle, loadSavedHandle, clearSavedHandle, saveHandle, type FileSig } from "../shared/folderSync";
+import { computeEvents, contentHash, describeHandle, loadSavedHandle, clearSavedHandle, saveHandle, type FileSig, type FolderSyncStatus } from "../shared/folderSync";
 import {
     saveScript, saveScriptsBatch, holdingChanges, deleteScript, newId, listScripts, onScriptsChanged, type Script,
     listDataFiles, saveDataFile, deleteDataFile, newDataFileId, listFolders, createFolder, deleteFolder,
@@ -131,17 +131,26 @@ function serial<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 // What the folder link is doing right now, for the Editor's sync button.
-export type SyncActivity = "idle" | "sending" | "receiving";
+type SyncActivity = FolderSyncStatus["activity"];
 let activity: SyncActivity = "idle";
 let activityTimer: ReturnType<typeof setTimeout> | null = null;
 let paused = false;
+const statusListeners = new Set<(status: FolderSyncStatus) => void>();
+
+export function onStatusChange(fn: (status: FolderSyncStatus) => void): () => void {
+    statusListeners.add(fn);
+    return () => void statusListeners.delete(fn);
+}
 
 function broadcastStatus(): void {
-    broadcastToUi({ type: "sync", status: getStatus() } as any);
+    const status = getStatus();
+    for (const fn of statusListeners) fn(status);
+    broadcastToUi({ type: "sync", status });
 }
 
 /** Flag a write to (sending) or a pull from (receiving) the folder; falls back to idle shortly after. */
 function signal(kind: Exclude<SyncActivity, "idle">): void {
+    if (!dirHandle) return;
     if (activityTimer) clearTimeout(activityTimer);
     activityTimer = setTimeout(() => {
         activityTimer = null;
@@ -1845,11 +1854,8 @@ function markSyncActive(): void {
 
 /** stop watching but keep the saved handle so the manager can re-grant */
 function pause(reason: string): void {
+    halt();
     paused = true;
-    stopObserver();
-    stopPolling();
-    dirHandle = null;
-    stopKeepAlive();
     const alarms = alarmsApi();
     if (alarms) alarms.clear(SYNC_ALARM);
     broadcastStatus();
@@ -1922,6 +1928,11 @@ export function startFromStoredHandle(opts: { fresh?: boolean; token?: string } 
             if (e?.name === "AbortError") {
                 await stopNow();
                 syncLog().warn("Folder sync: cancelled, the folder is no longer synced");
+            } else if (opts.fresh) {
+                // This new pick failed. Keep its files, but don't leave a phantom saved link or watcher.
+                await stopNow();
+            } else {
+                pause(`Folder sync could not resume "${displayPath}": ${e?.message || e}`);
             }
             throw e;
         }
@@ -1930,7 +1941,13 @@ export function startFromStoredHandle(opts: { fresh?: boolean; token?: string } 
 
 async function start(opts: { fresh?: boolean }): Promise<boolean> {
     const handle = await loadSavedHandle();
-    if (!handle) return false;
+    if (!handle) {
+        halt();
+        paused = false;
+        displayPath = "";
+        broadcastStatus();
+        return false;
+    }
     const resumingSame = !opts.fresh && dirHandle !== null && (timer !== null || observerMode !== "none");
     if (resumingSame) {
         paused = false;
@@ -2058,6 +2075,9 @@ async function startWork(handle: FileSystemDirectoryHandle, opts: { fresh?: bool
 /** Stop timers and detach handle, keeping persisted state — as when the worker dies (test seam). */
 export function halt(): void {
     dirHandle = null;
+    if (activityTimer) clearTimeout(activityTimer);
+    activityTimer = null;
+    activity = "idle";
     stopObserver();
     stopPolling();
     quietPolls = 0;
@@ -2075,17 +2095,8 @@ export function stop(): Promise<void> {
 }
 
 async function stopNow(): Promise<void> {
-    stopObserver();
-    stopPolling();
-    quietPolls = 0;
-    if (reconcileTimer) clearTimeout(reconcileTimer);
-    reconcileTimer = null;
-    pendingReconcile = null;
-    if (dataTimer) clearTimeout(dataTimer);
-    dataTimer = null;
-    pendingDataScripts = null;
+    halt();
     invalidateTweakTargets();
-    dirHandle = null;
     paused = false;
     displayPath = "";
     settingsSig = null;
@@ -2100,33 +2111,32 @@ async function stopNow(): Promise<void> {
     echoTracker.clear();
     rewrite.clear();
     await clearPersistedState();
-    stopKeepAlive();
     const alarms = alarmsApi();
     if (alarms) alarms.clear(SYNC_ALARM);
     await clearSavedHandle();
     broadcastStatus();
 }
 
-export function getStatus(): { active: boolean; path: string; paused: boolean; activity: SyncActivity } {
+export function getStatus(): FolderSyncStatus {
     return { active: !!dirHandle, path: displayPath, paused: !dirHandle && paused, activity: dirHandle ? activity : "idle" };
 }
 
 /** On background start: reconnect silently if the grant is still valid. */
-export async function initFromStorage(): Promise<void> {
-    const handle = await loadSavedHandle();
-    if (!handle) return;
-    try {
-        const perm = await handle.queryPermission({ mode: "readwrite" });
-        if (perm !== "granted") {
-            syncLog().warn(`Folder sync paused: the browser needs permission for "${handle.name}" again — open the Editor and click the folder button to re-grant`);
-            paused = true;
-            broadcastStatus();
-            return;
+export function initFromStorage(): Promise<void> {
+    return serial(async () => {
+        const handle = await loadSavedHandle();
+        if (!handle) return;
+        displayPath = await describeHandle(handle);
+        try {
+            if ((await handle.queryPermission({ mode: "readwrite" })) !== "granted") {
+                pause(`Folder sync paused: the browser needs permission for "${displayPath}" again — open the Editor and click the folder button to re-grant`);
+                return;
+            }
+            await whileBusy(() => startWork(handle, {}), "folderSync:start");
+        } catch (e: any) {
+            pause(`Folder sync could not resume "${displayPath}": ${e?.message || e}`);
         }
-        await startFromStoredHandle();
-    } catch (e: any) {
-        syncLog().warn(`Folder sync could not resume: ${e?.message || e}`);
-    }
+    });
 }
 
 /** Test/e2e seam: adopt an arbitrary directory handle (e.g. OPFS). */
